@@ -77,6 +77,7 @@ async fn candidates_table_with_mock_provider_returns_summary(pool: PgPool) {
         limit: None,
         scope: ClaimScope::PublicCurrent,
         verbose: false,
+        rate_limit: Default::default(),
     };
 
     let summary = rerank_candidates_table(&pool, "bridge_test_candidates", &config)
@@ -118,6 +119,7 @@ async fn candidates_table_rejects_unsafe_identifier(pool: PgPool) {
         limit: None,
         scope: ClaimScope::PublicCurrent,
         verbose: false,
+        rate_limit: Default::default(),
     };
 
     let result = rerank_candidates_table(&pool, "foo; DROP TABLE claims", &config).await;

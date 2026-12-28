@@ -92,6 +92,7 @@ fn memorize(content: &str) -> MemorizeParams {
 
 fn evidence_for(claim: Uuid) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         claim_id: claim.to_string(),
         canonical_name: None,
         step_index: None,

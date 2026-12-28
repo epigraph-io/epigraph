@@ -515,7 +515,7 @@ impl EgoRepository {
         }
 
         // `properties->>'caption'` / `'doi'` mirror the label rules in
-        // `routes/graph_query_utils.rs::load_subgraph`, so the two graph
+        // `routes/graph_query_utils.rs::load_subgraph_conn`, so the two graph
         // surfaces name the same evidence the same way.
         let evidence_sql = viewer.splice(
             "SELECT ev.id, ev.properties->>'caption' AS caption, \
@@ -555,7 +555,7 @@ impl EgoRepository {
         // `validate_edge_reference` (migrations/001_initial_schema.sql:270-291)
         // has no `frame` branch, so no edge can point at a frame, while
         // claim→trace edges are the ordinary provenance shape. Label rule
-        // copied from `routes/graph_query_utils.rs::load_subgraph`.
+        // copied from `routes/graph_query_utils.rs::load_subgraph_conn`.
         let traces_sql = viewer.splice(
             "SELECT rt.id, rt.reasoning_type, rt.confidence \
              FROM reasoning_traces rt WHERE rt.id = ANY($1) /* {VISIBILITY:rt} */",

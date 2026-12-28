@@ -570,6 +570,7 @@ pub const SYMMETRIC_RELATIONSHIPS: [&str; 1] = ["contradicts"];
 #[cfg(feature = "db")]
 mod db {
     use super::{AppliedEntry, RetargetItem, RetargetPlanEntry};
+    use crate::enrichment::api_token::ApiToken;
     use epigraph_db::repos::decomposition_priority::DecompositionPriorityRepository as R;
     use epigraph_db::MassFunctionRepository;
     use sqlx::PgPool;
@@ -648,7 +649,7 @@ mod db {
         pub http: reqwest::Client,
         /// e.g. `http://127.0.0.1:8080`, no trailing slash needed.
         pub api_base: String,
-        pub token: String,
+        pub token: ApiToken,
     }
 
     impl EdgeApiClient {
@@ -672,7 +673,7 @@ mod db {
             let resp = self
                 .http
                 .post(&url)
-                .bearer_auth(&self.token)
+                .bearer_auth(self.token.bearer().await?)
                 .json(&serde_json::json!({
                     "source_id": source_id,
                     "target_id": target_id,
@@ -710,7 +711,7 @@ mod db {
             let resp = self
                 .http
                 .patch(&url)
-                .bearer_auth(&self.token)
+                .bearer_auth(self.token.bearer().await?)
                 .json(&serde_json::json!({ "properties": properties }))
                 .send()
                 .await?;

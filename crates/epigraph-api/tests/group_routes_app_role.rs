@@ -205,6 +205,7 @@ fn member_body(agent: Uuid, role: &str, seed: &str) -> Value {
     json!({
         "agent_id": agent,
         "wrapped_key_share": wrapped_share(seed),
+        "expected_epoch": 0,
         "role": role,
     })
 }
@@ -270,6 +271,53 @@ async fn a_creator_creates_a_group_and_adds_a_member_on_the_application_role(poo
     ];
     want.sort();
     assert_eq!(live_roster(&pool, group).await, want);
+}
+
+/// The application role takes the same locks and makes the same comparison: a
+/// share wrapped for an epoch the group has left is refused and not stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_for_a_retired_epoch_is_refused_on_the_application_role(pool: PgPool) {
+    let admin = seed_agent(&pool, "add-epoch-admin").await;
+    let member = seed_agent(&pool, "add-epoch-new").await;
+    let group = seeded_group(&pool, admin, "add-epoch").await;
+    for sql in [
+        "UPDATE group_key_epochs SET status = 'retired', retired_at = now() WHERE group_id = $1",
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 1, 'active')",
+    ] {
+        sqlx::query(sql)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("advance the epoch");
+    }
+    let before = live_roster(&pool, group).await;
+
+    let uri = format!("/api/v1/groups/{group}/members");
+    let mut body = member_body(member, "reader", "add-epoch-share");
+    let (status, answer) = send(
+        app_role_router(&pool).await,
+        Method::POST,
+        &uri,
+        admin,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(live_roster(&pool, group).await, before, "no row written");
+
+    body["expected_epoch"] = json!(1);
+    let (status, answer) = send(
+        app_role_router(&pool).await,
+        Method::POST,
+        &uri,
+        admin,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert!(live_roster(&pool, group)
+        .await
+        .contains(&(member, "reader".to_string(), 1)));
 }
 
 /// The member route on its own, for an admin whose group was created out of
@@ -743,7 +791,7 @@ async fn seeded_verb_made_group(pool: &PgPool, creator: Uuid, member: Uuid) -> U
 }
 
 /// When the DATABASE refuses the removal (SQLSTATE 42501), the route answers a
-/// clean 403 with `removal_db_error`'s reason and commits nothing. A verb-made
+/// clean 403 with `roster_db_error`'s reason and commits nothing. A verb-made
 /// team group's roster and group row are written only by migration 164's
 /// maintenance verbs, so its own admin's REST removal is refused by the
 /// database itself; that refusal used to surface as a 500.
@@ -777,7 +825,7 @@ async fn a_database_refusal_of_the_removal_is_a_403_on_the_application_role(pool
         assert!(
             body.to_string()
                 .contains("the database refused this membership change for the caller"),
-            "{who}: the 403 is removal_db_error's, not another layer's: {body}"
+            "{who}: the 403 is roster_db_error's, not another layer's: {body}"
         );
         assert_eq!(
             live_roster(&pool, group).await,
@@ -895,6 +943,356 @@ async fn a_non_member_removal_marks_nothing_on_the_application_role(pool: PgPool
 /// (migration 164), and a bare status would pass for that refusal too.
 const NOT_A_MEMBER: &str = "Not a member of this group";
 
+/// How many sessions of this test's database wait for a lock, and whether one
+/// of them waits for another one of them.
+async fn lock_waits(pool: &PgPool) -> (i64, bool) {
+    sqlx::query_as(
+        "SELECT count(*), COALESCE(bool_or(EXISTS ( \
+                    SELECT 1 FROM unnest(pg_blocking_pids(w.pid)) b \
+                      JOIN pg_stat_activity o ON o.pid = b \
+                     WHERE o.wait_event_type = 'Lock')), false) \
+           FROM pg_stat_activity w \
+          WHERE w.datname = current_database() AND w.wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("pg_stat_activity")
+}
+
+/// Wait until `reached` holds of [`lock_waits`].
+async fn until_waits(pool: &PgPool, step: &str, reached: impl Fn((i64, bool)) -> bool) {
+    for _ in 0..400 {
+        if reached(lock_waits(pool).await) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{step}: the requests did not reach the expected lock waits");
+}
+
+async fn answer(request: tokio::task::JoinHandle<(StatusCode, Value)>) -> (StatusCode, Value) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), request)
+        .await
+        .expect("the request never unblocked")
+        .expect("request task")
+}
+
+/// Make the group's epoch key recoverable, so a rotation passes that check.
+async fn name_an_escrow(pool: &PgPool, group: Uuid) {
+    sqlx::query(
+        "UPDATE groups SET properties = COALESCE(properties, '{}'::jsonb) \
+                || '{\"kms_key_ref\": \"test-escrow\"}'::jsonb WHERE id = $1",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("name an escrow");
+}
+
+fn rotation_body(members: &[Uuid], expected_epoch: i32) -> Value {
+    json!({
+        "expected_epoch": expected_epoch,
+        "shares": members
+            .iter()
+            .map(|a| json!({
+                "agent_id": a,
+                "wrapped_key_share": wrapped_share(&format!("rotated-{a}")),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// An admin who is removed while their own request waits for the removal is no
+/// longer an admin when the request goes on: every form of it is a 403 that
+/// writes nothing, also one that would have been refused for its epoch or its
+/// roster.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admin_removed_while_their_request_waits_is_refused_as_a_non_admin(pool: PgPool) {
+    let stays = seed_agent(&pool, "removed-waiting-stays").await;
+    let newcomer = seed_agent(&pool, "removed-waiting-new").await;
+    for case in [
+        "add",
+        "add, stale epoch",
+        "rotate",
+        "rotate, own share included",
+        "rotate, stale epoch",
+    ] {
+        let caller = seed_agent(&pool, &format!("removed-waiting {case}")).await;
+        let group = seeded_group(&pool, stays, case).await;
+        seed_member(&pool, group, caller, "admin").await;
+        name_an_escrow(&pool, group).await;
+        let (path, body) = match case {
+            "add" => ("members", member_body(newcomer, "reader", case)),
+            "add, stale epoch" => {
+                let mut body = member_body(newcomer, "reader", case);
+                body["expected_epoch"] = json!(7);
+                ("members", body)
+            }
+            "rotate" => ("rotate", rotation_body(&[stays], 0)),
+            "rotate, own share included" => ("rotate", rotation_body(&[stays, caller], 0)),
+            _ => ("rotate", rotation_body(&[stays], 7)),
+        };
+
+        let mut removal = pool.begin().await.expect("begin");
+        let outcome = epigraph_db::GroupMembershipRepository::revoke_member_unless_last_admin_conn(
+            &mut removal,
+            group,
+            caller,
+        )
+        .await
+        .expect("remove the caller");
+        assert_eq!(outcome, epigraph_db::RevokeOutcome::Revoked, "{case}");
+
+        let router = app_role_router(&pool).await;
+        let uri = format!("/api/v1/groups/{group}/{path}");
+        let request =
+            tokio::spawn(async move { send(router, Method::POST, &uri, caller, Some(body)).await });
+        until_waits(&pool, case, |(waiting, _)| waiting == 1).await;
+        removal.commit().await.expect("commit the removal");
+
+        let (status, body) = answer(request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+        assert_eq!(
+            live_roster(&pool, group).await,
+            vec![(stays, "admin".to_string(), 0)],
+            "{case}: nothing written"
+        );
+        assert_eq!(
+            group_mark_and_epoch(&pool, group).await,
+            (true, Some("rotating".to_string())),
+            "{case}: only the removal's own mark"
+        );
+    }
+}
+
+/// A member removed since the last key rotation cannot be added again before the
+/// next one, and is no live member either: the 409 says what the state is and
+/// what ends it. After the rotation the same member is added.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_removed_since_the_last_rotation_is_told_to_wait_for_the_next(pool: PgPool) {
+    let admin = seed_agent(&pool, "readd-admin").await;
+    let member = seed_agent(&pool, "readd-member").await;
+    let group = seeded_group(&pool, admin, "readd").await;
+    seed_member(&pool, group, member, "reader").await;
+    name_an_escrow(&pool, group).await;
+    let router = app_role_router(&pool).await;
+    let members = format!("/api/v1/groups/{group}/members");
+    let mut body = member_body(member, "reader", "readd-share");
+
+    let one = format!("{members}/{member}");
+    let (status, answer) = send(router.clone(), Method::DELETE, &one, admin, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        &members,
+        admin,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    let reason = answer["details"]["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("was removed from it since its last key rotation")
+            && reason.contains("once the group's key has been rotated"),
+        "{reason}"
+    );
+
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        &format!("/api/v1/groups/{group}/rotate"),
+        admin,
+        Some(rotation_body(&[admin], 0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    body["expected_epoch"] = json!(1);
+    let (status, answer) = send(router, Method::POST, &members, admin, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+}
+
+/// A live member whose row is at an earlier epoch is told only that it is one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_member_at_an_earlier_epoch_is_told_it_is_one(pool: PgPool) {
+    let admin = seed_agent(&pool, "live-older-admin").await;
+    let member = seed_agent(&pool, "live-older-member").await;
+    let group = seeded_group(&pool, admin, "live-older").await;
+    seed_member(&pool, group, member, "reader").await;
+    sqlx::query("UPDATE group_key_epochs SET epoch = 1 WHERE group_id = $1")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("advance the epoch");
+    let mut body = member_body(member, "reader", "live-older-share");
+    body["expected_epoch"] = json!(1);
+    let (status, answer) = send(
+        app_role_router(&pool).await,
+        Method::POST,
+        &format!("/api/v1/groups/{group}/members"),
+        admin,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(
+        answer["details"]["reason"],
+        "Agent is already a live member of this group"
+    );
+}
+
+/// What `docs/deploy.md` advises for a community whose last admin has to go:
+/// that admin adds another one through the group route, and is then removable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_communitys_last_admin_can_be_replaced_through_the_group_routes(pool: PgPool) {
+    let last = seed_agent(&pool, "community-last-admin").await;
+    let next = seed_agent(&pool, "community-next-admin").await;
+    let router = app_role_router(&pool).await;
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        "/api/v1/communities",
+        last,
+        Some(json!({
+            "name": "replace the last admin",
+            "governance_type": "open",
+            "ownership_type": "public",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let id = answer["id"].as_str().expect("community id").to_string();
+    let members = format!("/api/v1/groups/{id}/members");
+    let one = format!("{members}/{last}");
+
+    let (status, answer) = send(router.clone(), Method::DELETE, &one, last, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        &members,
+        last,
+        Some(member_body(next, "admin", "community-share")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let (status, answer) = send(router, Method::DELETE, &one, next, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+}
+
+/// An agent with a chosen id: rows of a roster are locked in agent order.
+async fn seed_agent_with_id(pool: &PgPool, id: u128) -> Uuid {
+    let id = Uuid::from_u128(id);
+    sqlx::query("INSERT INTO agents (id, public_key, display_name) VALUES ($1, $2, 'ordered')")
+        .bind(id)
+        .bind(blake3::hash(id.as_bytes()).as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("seed agent");
+    id
+}
+
+/// Hold `agent`'s row of `group`, as a change to it under way does.
+async fn hold_row(
+    pool: &PgPool,
+    group: Uuid,
+    agent: Uuid,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM group_memberships WHERE group_id = $1 AND agent_id = $2 FOR UPDATE")
+        .bind(group)
+        .bind(agent)
+        .execute(&mut *tx)
+        .await
+        .expect("hold the row");
+    tx
+}
+
+/// A removal and a second request that wait for each other: the removal holds
+/// the members it saw when it began and wants one added since, the second
+/// request holds that one and wants the others. Returns the answers of the
+/// removal and of the second request.
+///
+/// PostgreSQL looks for a deadlock once per wait, `deadlock_timeout` (1 s)
+/// after it began, so the request whose wait closes the circle is the one it
+/// ends. `second_loses` picks which that is.
+async fn deadlocked_with_a_removal(
+    pool: &PgPool,
+    second: &'static str,
+    second_loses: bool,
+) -> ((StatusCode, Value), (StatusCode, Value)) {
+    let past_the_deadlock_check = std::time::Duration::from_millis(2500);
+    let added = seed_agent_with_id(pool, 1).await;
+    let also_added = seed_agent_with_id(pool, 2).await;
+    let admin = seed_agent_with_id(pool, 3).await;
+    let older = seed_agent_with_id(pool, 4).await;
+    let newcomer = seed_agent_with_id(pool, 5).await;
+    let group = seeded_group(pool, admin, second).await;
+    seed_member(pool, group, older, "reader").await;
+    name_an_escrow(pool, group).await;
+
+    let held_older = hold_row(pool, group, older).await;
+    let router = app_role_router(pool).await;
+    let uri = format!("/api/v1/groups/{group}/members/{added}");
+    let removal =
+        tokio::spawn(async move { send(router, Method::DELETE, &uri, admin, None).await });
+    until_waits(pool, "the removal", |(waiting, _)| waiting == 1).await;
+
+    seed_member(pool, group, added, "reader").await;
+    let mut roster = vec![added, admin, older];
+    let mut held_added = None;
+    if second_loses {
+        seed_member(pool, group, also_added, "reader").await;
+        roster.push(also_added);
+        held_added = Some(hold_row(pool, group, also_added).await);
+    }
+    let body = match second {
+        "members" => member_body(newcomer, "reader", second),
+        _ => rotation_body(&roster, 0),
+    };
+    let router = app_role_router(pool).await;
+    let uri = format!("/api/v1/groups/{group}/{second}");
+    let request =
+        tokio::spawn(async move { send(router, Method::POST, &uri, admin, Some(body)).await });
+    until_waits(pool, "the second request", |(waiting, _)| waiting == 2).await;
+    tokio::time::sleep(past_the_deadlock_check).await;
+
+    held_older.commit().await.expect("release the older row");
+    if let Some(held) = held_added {
+        until_waits(pool, "the removal, again", |(_, chained)| chained).await;
+        tokio::time::sleep(past_the_deadlock_check).await;
+        held.commit().await.expect("release the added row");
+    }
+    (answer(removal).await, answer(request).await)
+}
+
+fn assert_told_to_retry((status, body): &(StatusCode, Value)) {
+    assert_eq!(*status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["details"]["code"], "lock_conflict", "{body}");
+    assert_eq!(body["details"]["retryable"], true, "{body}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_that_loses_a_deadlock_with_an_addition_is_told_to_retry(pool: PgPool) {
+    let (removal, addition) = deadlocked_with_a_removal(&pool, "members", false).await;
+    assert_told_to_retry(&removal);
+    assert_eq!(addition.0, StatusCode::CREATED, "{}", addition.1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_addition_that_loses_a_deadlock_with_a_removal_is_told_to_retry(pool: PgPool) {
+    let (removal, addition) = deadlocked_with_a_removal(&pool, "members", true).await;
+    assert_told_to_retry(&addition);
+    assert_eq!(removal.0, StatusCode::NO_CONTENT, "{}", removal.1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rotation_that_loses_a_deadlock_with_a_removal_is_told_to_retry(pool: PgPool) {
+    let (removal, rotation) = deadlocked_with_a_removal(&pool, "rotate", true).await;
+    assert_told_to_retry(&rotation);
+    assert_eq!(removal.0, StatusCode::NO_CONTENT, "{}", removal.1);
+}
+
 /// A lapsed ADMIN of a verb-made team group (its human's registration revoked,
 /// its admin row left unrevoked) is refused by every REST group admin route by
 /// the admin check itself, reads no group info, and changes nothing; the
@@ -956,7 +1354,7 @@ async fn a_lapsed_admin_is_refused_by_every_group_admin_route(pool: PgPool) {
         (
             Method::POST,
             format!("/api/v1/groups/{group}/rotate"),
-            Some(json!({ "shares": [
+            Some(json!({ "expected_epoch": 0, "shares": [
                 { "agent_id": owner, "wrapped_key_share": wrapped_share("93ed2ec3-r1") },
                 { "agent_id": lapsed, "wrapped_key_share": wrapped_share("93ed2ec3-r2") },
                 { "agent_id": member, "wrapped_key_share": wrapped_share("93ed2ec3-r3") },

@@ -29,10 +29,9 @@ pub struct SourceKey {
     pub agent_id: Uuid,
     /// Root of the claim's `derived_from` chain (`None` when it has no
     /// `derived_from` parent). SCOPE: this is claim-to-claim derivation
-    /// lineage only. The intra-source closure of migration 041's
-    /// `same_source_papers()` (`same_source`, `section_follows`,
-    /// `continues_argument`, `decomposes_to`) is folded into `paper_dois`
-    /// instead, see [`derive_source_key`].
+    /// lineage only. The intra-source edges (`same_source`,
+    /// `section_follows`, `continues_argument`, `decomposes_to`) are folded
+    /// into `paper_dois` instead, see [`derive_source_key`].
     pub derivation_root: Option<Uuid>,
 }
 
@@ -107,8 +106,9 @@ pub fn is_same_source(a: &SourceKey, b: &SourceKey, cfg: SourceFilterConfig) -> 
 ///
 /// Walk 2 is what catches a claim that reaches a paper only through
 /// `section_follows` / `continues_argument` / `same_source` edges. Its edge set
-/// is migration 041's `same_source_papers()`, but it deliberately differs from
-/// 041 in two ways, both so the matcher never merges two papers' hierarchies:
+/// is that of migration 041's `same_source_papers()`, which 531 dropped because
+/// nothing called it, but it deliberately differs from 041 in two ways, both so
+/// the matcher never merges two papers' hierarchies:
 ///
 /// - It never walks `decomposes_to` parent -> child. Atoms dedupe on content
 ///   hash, so one atom can sit under compounds of two papers; 041's undirected

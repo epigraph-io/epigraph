@@ -1,6 +1,7 @@
 //! Repository for the `group_memberships` table
 
 use crate::errors::DbError;
+use crate::repos::group_key_epoch::GroupKeyEpochRepository;
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 use tracing::instrument;
@@ -19,6 +20,26 @@ pub struct MembershipRow {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// Outcome of [`GroupMembershipRepository::add_member_conn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddMemberOutcome {
+    /// The membership was inserted at the epoch the caller named.
+    Added {
+        /// The new row's id.
+        membership_id: Uuid,
+    },
+    /// The group has no current key epoch to hold a share for (409).
+    NoCurrentEpoch,
+    /// The share was wrapped for an epoch that is not the group's current one;
+    /// nothing was written (409).
+    EpochMismatch {
+        /// The epoch the caller wrapped the share for.
+        expected: i32,
+        /// The group's current epoch.
+        current: i32,
+    },
+}
+
 /// Outcome of [`GroupMembershipRepository::revoke_member_unless_last_admin`].
 ///
 /// Three-valued because the route maps each case to a different HTTP status,
@@ -29,8 +50,9 @@ pub enum RevokeOutcome {
     Revoked,
     /// The agent held no live membership in this group (404).
     NotAMember,
-    /// The agent is the group's only live admin; revoking would leave the group
-    /// permanently unadministrable (409).
+    /// The agent holds an admin row and no OTHER live admin exists; revoking
+    /// would leave the group permanently unadministrable (409). An unrevoked
+    /// admin row that has lapsed is not a live admin.
     LastAdmin,
 }
 
@@ -108,7 +130,11 @@ pub enum TeamAuthorityOutcome {
 pub struct GroupMembershipRepository;
 
 impl GroupMembershipRepository {
-    /// Add an agent to a group
+    /// Insert a membership row as given, with no check of `epoch`.
+    ///
+    /// No route or tool calls this: it seeds rosters. A path that stores a
+    /// share a caller wrapped uses [`Self::add_member_conn`], which compares
+    /// the epoch the share was wrapped for with the group's current one.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -122,7 +148,7 @@ impl GroupMembershipRepository {
         role: &str,
     ) -> Result<Uuid, DbError> {
         let mut conn = pool.acquire().await?;
-        Self::add_member_conn(
+        Self::insert_member(
             &mut conn,
             group_id,
             agent_id,
@@ -133,7 +159,7 @@ impl GroupMembershipRepository {
         .await
     }
 
-    /// [`Self::add_member`] over a borrowed connection.
+    /// Add an agent to a group with a key share wrapped for `expected_epoch`.
     ///
     /// `POST /api/v1/groups/:id/members` calls this on the caller's
     /// `ScopedPool::begin_as` transaction (backlog 323773fe), the same one its
@@ -142,10 +168,52 @@ impl GroupMembershipRepository {
     /// `epigraph_is_group_admin(group_id)`, which reads the CONNECTION's
     /// stamped principal; an unstamped connection is refused.
     ///
+    /// # The epoch the share was wrapped for
+    ///
+    /// A wrapped share is bound to its epoch (the wrap AAD) and the server
+    /// holds no key to check that with, so the caller states the epoch. It is
+    /// compared with the current one under the locks a rotation takes
+    /// (`GroupKeyEpochRepository::lock_current_epoch`), which are held until
+    /// the caller's transaction ends: a rotation cannot land between the
+    /// comparison and the row. A mismatch writes nothing.
+    ///
+    /// The locks last only as long as a transaction, so `conn` must be in one.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(conn, wrapped_key_share))]
     pub async fn add_member_conn(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+        agent_id: Uuid,
+        wrapped_key_share: &[u8],
+        expected_epoch: i32,
+        role: &str,
+    ) -> Result<AddMemberOutcome, DbError> {
+        let Some((_, current_epoch, _)) =
+            GroupKeyEpochRepository::lock_current_epoch(conn, group_id).await?
+        else {
+            return Ok(AddMemberOutcome::NoCurrentEpoch);
+        };
+        if expected_epoch != current_epoch {
+            return Ok(AddMemberOutcome::EpochMismatch {
+                expected: expected_epoch,
+                current: current_epoch,
+            });
+        }
+        let membership_id = Self::insert_member(
+            conn,
+            group_id,
+            agent_id,
+            wrapped_key_share,
+            current_epoch,
+            role,
+        )
+        .await?;
+        Ok(AddMemberOutcome::Added { membership_id })
+    }
+
+    async fn insert_member(
         conn: &mut sqlx::PgConnection,
         group_id: Uuid,
         agent_id: Uuid,
@@ -276,10 +344,11 @@ impl GroupMembershipRepository {
     ///
     /// So the transaction OPENS by locking the group's ENTIRE live roster —
     /// `WHERE group_id = $1 AND revoked_at IS NULL ORDER BY agent_id
-    /// FOR UPDATE`. That set contains every row the guard subsequently touches:
-    /// the rows its `EXISTS` can match (the subquery only narrows the roster
-    /// further, with `agent_id <> $2` and `role = 'admin'`) AND the target row
-    /// the `UPDATE` writes. Any two concurrent removals in the same group
+    /// FOR UPDATE`. Of the members there when it began, that set contains every
+    /// row the guard subsequently touches: the rows its `EXISTS` can match (the
+    /// subquery only narrows the roster further, with `agent_id <> $2` and
+    /// `role = 'admin'`) AND the target row the `UPDATE` writes. (A member added
+    /// since is not in it; see the lock-order section.) Any two concurrent removals in the same group
     /// therefore ask for the same rows before either decides, so the second
     /// cannot reach the guard until the first commits. When it unblocks, READ
     /// COMMITTED re-applies the lock statement's own qual to the newly
@@ -304,6 +373,24 @@ impl GroupMembershipRepository {
     ///
     /// The follow-up read runs in the same transaction and only discriminates
     /// *why* zero rows changed.
+    ///
+    /// # LIVE is migration 273's roster, not `revoked_at IS NULL` alone
+    ///
+    /// An admin row can LAPSE without being revoked (migrations 164 and 235),
+    /// and its holder administers nothing: `require_group_admin` refuses it. So
+    /// the guard's `EXISTS` reads `epigraph_group_live_roster`, and a lapsed
+    /// admin row beside the target does not permit the removal. Only the
+    /// `EXISTS` does: the opening lock still takes every unrevoked row, lapsed
+    /// ones included (the lock-order section says why it must). An admin row is
+    /// kept, lapsed or not, while no other live admin exists; migration 235's
+    /// team-group verb decides the same way (GRP02). That function answers only
+    /// a session that reads the group's roster (one stamped with the group, a
+    /// maintenance session or a superuser); any other would be told
+    /// `LastAdmin`, but the re-key mark below refuses such a session first.
+    ///
+    /// Membership rows are locked, the registrations and allowances a lapse
+    /// depends on are not: an admin that lapses after the guard has read the
+    /// roster is counted as live.
     ///
     /// # PR-20: the removal MARKS the rotation obligation
     ///
@@ -364,19 +451,19 @@ impl GroupMembershipRepository {
     /// `add_member` twin DO take a `groups` row lock, but only AFTER the same
     /// roster lock, so the order is unchanged. Taking the `groups` mark before
     /// the guard `UPDATE` does not change it either: that `UPDATE` acquires no
-    /// new `group_memberships` lock (its target is in the roster already
-    /// held), so the acquisitions are still roster, then `groups`, then
+    /// new `group_memberships` lock when its target is in the roster already
+    /// held, so the acquisitions are still roster, then `groups`, then
     /// `group_key_epochs`. `GroupKeyEpochRepository::rotate_conn` takes the same
     /// two it needs in the same relative order — roster first, epoch row
     /// second — for exactly this reason: the reverse would let a rotation
     /// holding the epoch row wait on a removal holding the roster while the
     /// removal waited on the epoch row.
     ///
-    /// WITHIN `group_memberships`, EVERY row this transaction locks is acquired
-    /// by that one opening statement, and it selects the same rows in the same
+    /// WITHIN `group_memberships`, every row of a member who was there when that
+    /// one opening statement began is acquired by it, and it selects the same rows in the same
     /// order as `rotate_conn`'s roster lock: same table, same predicate, same
     /// `ORDER BY` (the two literals differ only in line breaks). The
-    /// guard `UPDATE`'s own row lock is not an additional acquisition: the
+    /// guard `UPDATE`'s own row lock is then not an additional acquisition: the
     /// target is already in the roster, so the `UPDATE` re-takes a lock the
     /// transaction holds. That is what makes the ordering argument true rather
     /// than merely plausible — a rotation and a removal on one group request
@@ -387,12 +474,21 @@ impl GroupMembershipRepository {
     /// still succeed; they serialise on the shared roster, and neither is
     /// refused.
     ///
-    /// `FOR UPDATE` does not prevent an `INSERT`, so a concurrent `add_member`
-    /// can still add an admin the lock set never saw. That direction is safe
-    /// here — it can only make the guard's `EXISTS` true, i.e. permit a removal
-    /// that leaves the group with the admin just added — and it is the same
-    /// pre-existing check-then-act in `add_member` that `rotate_conn` names.
-    /// This function does not close it and does not claim to.
+    /// The exception is a target ADDED while the opening statement waited: it is
+    /// not in that statement's snapshot, so the `UPDATE` locks it last, after
+    /// rows that may sort above it. A rotation or an addition that began later
+    /// can hold that row and wait for the others, and PostgreSQL ends one of
+    /// the two (`40P01`) with nothing written. A lock of its own
+    /// per group would order these three functions, not the community and team
+    /// definers that lock the same rows, so the error stays possible and the
+    /// routes answer it as a refusal to retry ([`DbError::is_lock_conflict`]).
+    ///
+    /// [`Self::add_member_conn`] takes the same roster lock, so it queues with
+    /// this function. `FOR UPDATE` does not prevent an `INSERT` by a path that
+    /// takes no such lock (the team-group verbs), which can still add an admin
+    /// the lock set never saw. That direction is safe here: it can only make
+    /// the guard's `EXISTS` true, i.e. permit a removal that leaves the group
+    /// with the admin just added.
     ///
     /// # The operator-link lock comes first (backlog f1438bfb)
     ///
@@ -490,7 +586,8 @@ impl GroupMembershipRepository {
         // THE ROWS THE GUARD READS AND WRITES, LOCKED BEFORE IT READS THEM.
         // The `UPDATE` below locks only the row it writes; this locks the whole
         // live roster, which contains both that row and every row its `EXISTS`
-        // consults. The predicate and the `ORDER BY` are IDENTICAL to
+        // consults, except a member added while this statement waits (see the
+        // doc comment). The predicate and the `ORDER BY` are IDENTICAL to
         // `GroupKeyEpochRepository::rotate_conn`'s roster lock — same table,
         // same qual, same order — so the two functions request the same rows in
         // the same sequence. Keep them identical: this is the whole of the
@@ -544,11 +641,9 @@ impl GroupMembershipRepository {
               AND (
                     role <> 'admin'
                  OR EXISTS (
-                        SELECT 1 FROM group_memberships m2
-                        WHERE m2.group_id = $1
-                          AND m2.agent_id <> $2
-                          AND m2.role = 'admin'
-                          AND m2.revoked_at IS NULL
+                        SELECT 1 FROM public.epigraph_group_live_roster($1) r
+                        WHERE r.agent_id <> $2
+                          AND r.role = 'admin'
                     )
               )
             "#,

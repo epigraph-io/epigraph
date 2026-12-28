@@ -3734,6 +3734,62 @@ fn a_refs_line_is_read_wherever_the_commit_lint_accepts_it() {
     );
 }
 
+// -------------------------------------------------------------------------
+// The wait of an enriching run after a rate limit
+// -------------------------------------------------------------------------
+
+/// Answers after one rate limit that states 11 minutes.
+#[derive(Default)]
+struct LimitedOnce(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl epigraph_cli::enrichment::llm_client::LlmProvider for LimitedOnce {
+    fn name(&self) -> &str {
+        "limited-once"
+    }
+    fn model_name(&self) -> &str {
+        "limited-once"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    async fn complete_json(
+        &self,
+        _: &str,
+    ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(
+                epigraph_cli::enrichment::llm_client::LlmError::RateLimited {
+                    retry_after_secs: 11 * 60,
+                },
+            );
+        }
+        Ok(serde_json::json!([]))
+    }
+}
+
+/// A run that submits does not wait beyond its token, of which 15 minutes leave
+/// less than 11 for waiting. A dry run and one without a token submit nothing
+/// with it, and wait.
+#[tokio::test(start_paused = true)]
+async fn an_enriching_run_waits_as_long_as_its_token_allows() {
+    let token = Some("of unknown age".to_string());
+    for (token, dry_run, answered) in [
+        (token.clone(), false, false),
+        (token, true, true),
+        (None, false, true),
+    ] {
+        epigraph_interfaces::register_llm_provider(std::sync::Arc::new(LimitedOnce::default()));
+        let args = Args {
+            token,
+            dry_run,
+            ..pr_ingest_args(&ScratchRepo::new(), String::new(), Uuid::nil())
+        };
+        let client = enrichment_client("limited-once", &args).unwrap();
+        assert_eq!(client.complete_json("p").await.is_ok(), answered);
+    }
+}
+
 #[test]
 fn only_addresses_are_taken_out_of_the_text_of_a_run() {
     let own = [

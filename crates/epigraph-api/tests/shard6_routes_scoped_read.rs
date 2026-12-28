@@ -485,7 +485,7 @@ async fn graph_edges_serves_the_viewers_own_group_private_edge(pool: PgPool) {
 }
 
 /// `GET /api/v1/graph/full` — the arm that drives `load_subgraph_conn`, the
-/// route-layer primitive this shard split out of `load_subgraph`.
+/// route-layer primitive.
 ///
 /// Both halves of that function's node/edge consistency argument run on the one
 /// stamped connection: the node projections and the final edge fetch narrowed to
