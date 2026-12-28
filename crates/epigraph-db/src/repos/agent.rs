@@ -820,6 +820,64 @@ impl AgentRepository {
             .into())
     }
 
+    /// The public node of the organization `org_name`, and whether this call
+    /// created it. The node is stored under a key of the organization's own
+    /// (`did_key::group_organization_key`), by the name's
+    /// `did_key::author_name_identity`.
+    ///
+    /// A node from before that key was used here is under the key derived from
+    /// `org:<name>`, which is one key for several names and an author's key for
+    /// others: it is taken only when it is an identifier labelled
+    /// `organization` that has exactly this name.
+    ///
+    /// # Errors
+    /// As [`Self::create_seed_derived_conn`], or `DbError::QueryFailed` if a
+    /// read or the lock fails.
+    pub async fn find_or_create_public_organization_conn(
+        conn: &mut sqlx::PgConnection,
+        org_name: &str,
+    ) -> Result<(Uuid, bool), DbError> {
+        use epigraph_crypto::did_key;
+        let stored = format!("org:{}", did_key::author_name_identity(org_name));
+        let key = did_key::group_organization_key(org_name);
+        if let Some(id) = Self::public_organization_conn(conn, &key, &stored).await? {
+            return Ok((id, false));
+        }
+        // Another request may be creating it: wait for that one, and look again.
+        let lock = crate::repos::IngestAuthorRepository::name_lock(None, &stored);
+        crate::repos::IngestAuthorRepository::lock_identities_conn(conn, &[lock]).await?;
+        if let Some(id) = Self::public_organization_conn(conn, &key, &stored).await? {
+            return Ok((id, false));
+        }
+        let mut agent = Agent::new(key, Some(stored));
+        agent.labels = vec!["organization".to_string()];
+        Ok((
+            Self::create_public_identifier_conn(conn, agent).await?,
+            true,
+        ))
+    }
+
+    async fn public_organization_conn(
+        conn: &mut sqlx::PgConnection,
+        key: &[u8; 32],
+        stored: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        if let Some(id) = Self::public_identifier_conn(conn, key).await? {
+            return Ok(Some(id));
+        }
+        let derived = epigraph_crypto::did_key::keypair_from_name(stored).public_key();
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM agents \
+              WHERE public_key = $1 AND scope_group_id IS NULL AND key_kind = $2 \
+                AND display_name = $3 AND 'organization' = ANY(labels)",
+        )
+        .bind(derived.as_slice())
+        .bind(KEY_KIND_SEED_DERIVED)
+        .bind(stored)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
     /// The id of `owner_group_id`'s own author node for the name whose
     /// name-derived key (`did_key_for_author(None, name)`) is `name_key`
     /// (migration 405), or `None` when the group has none, or the session on

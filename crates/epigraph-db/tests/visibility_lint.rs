@@ -3613,6 +3613,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "find_or_create_public_organization_conn",
+        "WRITE, with the find around it: an organization's public node by \
+         `public_organization_conn`, or `create_public_identifier_conn` under the name lock.",
+    ),
+    (
+        "agent.rs",
+        "public_organization_conn",
+        "UNTENANTED. An organization's public `agents` row by its keys, unscoped rows only (as \
+         `public_identifier_conn`). The name is compared, never returned.",
+    ),
+    (
+        "agent.rs",
         "create_or_get_declaring_conn",
         "WRITE, with the find-by-key around it: the existing `agents` row holding the key, or \
          the INSERT of `create_conn` / `create_seed_derived_conn` in a savepoint. `agents` is \

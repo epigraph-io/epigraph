@@ -225,6 +225,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "epigraph-db/src/repos/agent.rs",
+        "public_organization_conn",
+        "a lookup by the name the caller itself gave: the column is only compared with it, and an \
+         id is returned",
+    ),
+    (
+        "epigraph-db/src/repos/agent.rs",
         "get_by_public_key",
         "whole-`Agent` row fetcher keyed on a public key: `create_agent`'s find-hit applies the \
          disclosure; the provenance, conventions, edge-signer and operator bind callers use the \

@@ -374,8 +374,9 @@ pub fn group_author_key(orcid: Option<&str>, name: &str) -> [u8; 32] {
 /// The key a GROUP's own node for an organization is stored under
 /// (`agents.scoped_name_key`), by the [`author_name_identity`] of its name. In
 /// a domain of its own: one group holds author and organization nodes under one
-/// unique index. (The public key of an organization is [`keypair_from_name`]'s,
-/// which is an author's key and drops every letter outside ASCII.)
+/// unique index. It is also the `public_key` of the organization's PUBLIC node;
+/// one stored before that has [`keypair_from_name`]'s of `org:<name>`, which is
+/// an author's key and drops every letter outside ASCII.
 #[must_use]
 pub fn group_organization_key(name: &str) -> [u8; 32] {
     let identity = author_name_identity(name);
