@@ -31,7 +31,8 @@
 -- TAKING BACK (`epigraph_lock_claims_for_narrowing`). A take-back that hides author
 -- records locks the table `edges` against writers (516). When there are such records,
 -- that lock and the ones 516 takes before it are taken in the same turn, ahead of the
--- claims: a writer waiting inside its INSERT for a claim already holds the table.
+-- claims: a writer waiting inside its INSERT for a claim already holds the table. Only
+-- claims the caller could take back are locked; any other one refuses the act.
 --
 -- WHAT CHANGES IN THE FIVE FUNCTIONS. Only the statements that lock:
 -- `epigraph_lock_claims_for_share` (479), `epigraph_publicize_claims` (482),
@@ -204,14 +205,30 @@ DECLARE
     v_from uuid[];
     v_to uuid[];
     v_groups uuid[];
+    v_principal CONSTANT uuid := public.epigraph_principal_id();
 BEGIN
+    -- What the caller could move (455): their own claims, and those they published or
+    -- shared themselves inside the undo window. One claim beyond that refuses the whole
+    -- act, so it is not waited for, nor kept from anybody.
     SELECT array_agg(c.id), array_agg(c.owner_group_id),
            array_agg(CASE WHEN p_to = 'private' THEN COALESCE(p_home, c.owner_group_id)
                           ELSE c.owner_group_id END)
       INTO v_claims, v_from, v_to
       FROM public.claims c
      WHERE c.id = ANY (p_claims)
-       AND (c.visibility::text = 'public' OR c.owner_group_id = ANY (p_readable));
+       AND (c.visibility::text = 'public' OR c.owner_group_id = ANY (p_readable))
+       AND p_person
+       AND (c.agent_id = v_principal
+            OR public.epigraph_human_of(c.agent_id, false) = v_principal
+            OR EXISTS (
+                SELECT 1 FROM public.security_events e
+                 WHERE e.agent_id = v_principal
+                   AND e.success
+                   AND e.created_at >= pg_catalog.now()
+                       - (SELECT s.undo_window FROM public.share_settings s WHERE s.singleton)
+                   AND e.event_type = CASE WHEN p_to = 'group' THEN 'claim.publicized'
+                                           ELSE 'claim.shared_with_team' END
+                   AND (e.details -> 'claim_ids') @> pg_catalog.jsonb_build_array(c.id)));
     -- Only a person's take-back can move anything (455), so nobody else's locks the
     -- table. 516 asks the same question again once the claims are held.
     IF p_person AND NOT public.epigraph_narrowing_rehearsed()
@@ -224,7 +241,8 @@ BEGIN
 END $$;
 COMMENT ON FUNCTION public.epigraph_lock_claims_for_narrowing(
     uuid[], text, uuid[], uuid, boolean) IS
-    'Migration 545: the locks epigraph_narrow_claims takes before it reads its claims.';
+    'Migration 545: the locks epigraph_narrow_claims takes before it reads its claims, on those '
+    'its caller could take back.';
 
 DO $do$
 DECLARE

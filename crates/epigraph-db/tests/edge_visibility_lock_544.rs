@@ -663,6 +663,56 @@ async fn an_act_that_cannot_have_its_claim_asks_for_a_retry(pool: PgPool) {
     }
 }
 
+/// A take-back locks the claims its caller could move and no other: somebody else's
+/// claim refuses it at once, held or not, and stays free for everybody while the
+/// refused session is open. A claim that somebody else wrote and the caller published
+/// is locked. Mutation: lock every claim the caller reads.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_take_back_locks_only_what_its_caller_could_move(pool: PgPool) {
+    let p = person(&pool, "545-own").await;
+    let q = person(&pool, "545-own-q").await;
+    member(&pool, p.team, q.agent, "admin").await;
+    let theirs = an_end(&pool, &p, "public").await;
+    let far = an_end(&pool, &p, "public").await;
+    let mut writer = session(&pool, p.agent).await;
+    writer.execute("BEGIN").await.expect("begin");
+    run(&mut writer, &Act::Link((far, "claim"), (theirs, "claim")))
+        .await
+        .expect("the link");
+    let mut actor = session(&pool, q.agent).await;
+    actor.execute("BEGIN").await.expect("begin");
+    let from = std::time::Instant::now();
+    let said = run(&mut actor, &Act::Narrow(vec![theirs], "group"))
+        .await
+        .expect("an answer");
+    assert_eq!(said, ["refused_not_own"]);
+    assert!(from.elapsed() < Duration::from_secs(2), "it waited");
+    writer.execute("COMMIT").await.expect("commit");
+    let free = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR KEY SHARE NOWAIT")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .is_ok()
+        }
+    };
+    assert!(free(theirs).await, "the refused session keeps a lock");
+    actor.execute("ROLLBACK").await.expect("rollback");
+
+    let opened = an_end(&pool, &p, "team").await;
+    let said = alone(&pool, q.agent, Act::Publicize(vec![opened])).await;
+    assert_eq!(said, ["publicized"], "PREMISE: the caller's own act");
+    actor.execute("BEGIN").await.expect("begin");
+    let said = run(&mut actor, &Act::Narrow(vec![opened], "group"))
+        .await
+        .expect("an answer");
+    assert_eq!(said, ["narrowed"]);
+    assert!(!free(opened).await, "what it takes back is held");
+    actor.execute("COMMIT").await.expect("commit");
+}
+
 /// A privatization batch takes the same locks: it waits for an open link and the
 /// link follows its end. The batch runs on the privileged connection.
 #[sqlx::test(migrations = "../../migrations")]
