@@ -2159,7 +2159,9 @@ async fn reverse_batch(
     // A clustering row written since stands on its claim's tuple and goes back
     // with it (`tables::CLUSTERING_TABLES`), and so does a row a belief recompute
     // wrote anew, which is refolded below.
-    let belief_rows = tables::belief_rows(conn, &attached, |k| res.rows.contains_key(k)).await?;
+    // A community may have set its masses on a recorded row since.
+    let recorded = |k: &RowKey| res.rows.contains_key(k);
+    let belief_rows = tables::belief_rows(conn, &attached, recorded, ran_after).await?;
     let follows = |k: &RowKey, a: &Attached| {
         !res.rows.contains_key(k)
             && now.get(&a.claim).is_some_and(|c| {
@@ -2173,7 +2175,7 @@ async fn reverse_batch(
         let cur = RowState::of(a);
         let why = match res.rows.get(k) {
             Some(_) if decl.contains(k) => decl.refusal(k),
-            Some(prior) => {
+            Some(prior) => belief_rows.set_since(k).or_else(|| {
                 let p = RowState::of_record(prior);
                 let q = res.row_posts.get(k).map(RowState::of_record);
                 (cur != p && q.as_ref() != Some(&cur)).then(|| {
@@ -2186,7 +2188,7 @@ async fn reverse_batch(
                             .map_or_else(|| "unchanged".to_string(), ToString::to_string)
                     )
                 })
-            }
+            }),
             None if follows(k, a) => None,
             None if a.tenancy.visibility != "public" => Some(format!(
                 "{} {} is {cur} and was written after the restriction; restoring the claim would \

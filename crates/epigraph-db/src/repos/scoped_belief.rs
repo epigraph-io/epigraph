@@ -117,7 +117,10 @@ impl ScopedBeliefRepository {
                 conflict_k = EXCLUDED.conflict_k,
                 strategy_used = EXCLUDED.strategy_used,
                 pignistic_prob = EXCLUDED.pignistic_prob,
-                computed_at = NOW()
+                -- When a community's own masses were set, not when the transaction
+                -- began: an operator's reversal asks whether that was since a move.
+                computed_at = CASE WHEN EXCLUDED.strategy_used = 'override'
+                                   THEN clock_timestamp() ELSE NOW() END
             RETURNING id
             "#,
         )
