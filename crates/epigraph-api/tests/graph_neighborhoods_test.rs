@@ -548,8 +548,15 @@ async fn neighborhoods_expand_compound_bounds_its_structural_edges(pool: PgPool)
     .unwrap();
     let (addr, _shutdown) = common::spawn_app(&url).await;
 
-    // 100 siblings make 4950 pairs, which fit; 101 make 5050, which do not.
-    for (siblings, links, cut) in [(100, 4950, false), (101, 5000, true)] {
+    // Siblings under one parent make a pair each: 100 make 4950, which fit; with
+    // 45 + 3 + 1 + 1 more there are exactly as many as fit; 101 make 5050,
+    // which do not.
+    for (families, links, cut) in [
+        (vec![100], 4950, false),
+        (vec![100, 10, 3, 2, 2], 5000, false),
+        (vec![101], 5000, true),
+    ] {
+        let siblings: usize = families.iter().sum();
         let near: Uuid = sqlx::query_scalar(
             "INSERT INTO graph_neighborhoods (id, run_id, theme_id, label, size) \
              VALUES (gen_random_uuid(), $1, $2, 'bound', 1) RETURNING id",
@@ -559,10 +566,15 @@ async fn neighborhoods_expand_compound_bounds_its_structural_edges(pool: PgPool)
         .fetch_one(&pool)
         .await
         .unwrap();
-        let parent = fixture::seed_public_claim(&pool, agent, "bound parent").await;
+        let mut parents = Vec::new();
+        for (p, size) in families.iter().enumerate() {
+            let name = format!("bound parent {siblings}/{p}");
+            let parent = fixture::seed_public_claim(&pool, agent, &name).await;
+            parents.extend(vec![parent; *size]);
+        }
         let (mut from, mut to) = (Vec::new(), Vec::new());
         let mut atoms = Vec::new();
-        for i in 0..siblings {
+        for (i, parent) in parents.into_iter().enumerate() {
             let name = format!("bound {siblings}/{i}");
             let compound = fixture::seed_public_claim(&pool, agent, &name).await;
             let atom = fixture::seed_public_claim(&pool, agent, &format!("{name} atom")).await;
@@ -611,7 +623,7 @@ async fn neighborhoods_expand_compound_bounds_its_structural_edges(pool: PgPool)
                 body["truncated"].as_bool().unwrap()
             ),
             (links, cut),
-            "{siblings} siblings"
+            "{families:?} siblings"
         );
     }
 }

@@ -495,6 +495,61 @@ fn link(a: Uuid, b: Uuid, kind: &str, count: i64) -> Link {
     (a.min(b), a.max(b), kind.to_string(), count)
 }
 
+/// A compound is linked through a parent only by edges the viewer can read, also
+/// when it reads the parent and both compounds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_structural_link_needs_readable_edges_to_the_parent(pool: PgPool) {
+    let c = cast(&pool, "ev-parent-edge").await;
+    let run = seed_run(&pool).await;
+    let mut compounds = Vec::new();
+    for name in ["a", "b", "c"] {
+        let compound = claim(&pool, &c, &format!("ev parent edge {name}")).await;
+        let atom = claim(&pool, &c, &format!("ev parent edge atom {name}")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        join_neighborhood(&pool, &run, atom).await;
+        compounds.push(compound);
+    }
+    let parent = claim(&pool, &c, "ev parent edge parent").await;
+    public_edge(&pool, parent, compounds[0], "decomposes_to").await;
+    mine(&pool, &c, parent, compounds[1], "decomposes_to").await;
+    hidden(&pool, &c, parent, compounds[2], "decomposes_to").await;
+    assert_eq!(
+        links(&pool, &c, &run, 100).await,
+        [link(compounds[0], compounds[1], "shared_ancestor", 1)]
+    );
+}
+
+/// Links of one count and kind are cut by id, so the same ones are always kept.
+#[sqlx::test(migrations = "../../migrations")]
+async fn structural_links_of_one_count_are_cut_by_id(pool: PgPool) {
+    let c = cast(&pool, "ev-ties").await;
+    let run = seed_run(&pool).await;
+    let parent = claim(&pool, &c, "ev ties parent").await;
+    let mut compounds = Vec::new();
+    for i in 0..12 {
+        let compound = claim(&pool, &c, &format!("ev ties compound {i}")).await;
+        let atom = claim(&pool, &c, &format!("ev ties atom {i}")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        public_edge(&pool, parent, compound, "decomposes_to").await;
+        join_neighborhood(&pool, &run, atom).await;
+        compounds.push(compound);
+    }
+    compounds.sort();
+    let mut want = Vec::new();
+    for (i, a) in compounds.iter().enumerate() {
+        for b in &compounds[i + 1..] {
+            want.push(link(*a, *b, "shared_ancestor", 1));
+        }
+    }
+    for limit in [7, 30, 66] {
+        assert_eq!(
+            links(&pool, &c, &run, limit as i64).await,
+            want[..limit],
+            "limit {limit}"
+        );
+    }
+}
+
 /// Links are cut at `limit`, highest count first, atoms before ancestors at the
 /// same count; each distinct common ancestor counts once however many edges
 /// store it. A compound or an ancestor the viewer cannot read makes no link, so
