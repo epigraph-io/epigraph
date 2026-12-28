@@ -3141,7 +3141,8 @@ the two do not amount to:
 
 - **Other kinds of evidence are not embedded.** A testimony, an observation or a
   document that had a vector from an operator's re-embedding run
-  (`epigraph-cli reembed`) gets it back from the next such run.
+  (`epigraph-cli reembed`) gets it back from the next such run, unless a seal
+  holds its claim's text.
 
 - **The handlers are registered CONDITIONALLY.**
   `crates/epigraph-api/src/jobs_drain.rs::build_job_runner` does register a

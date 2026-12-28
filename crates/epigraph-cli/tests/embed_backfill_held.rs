@@ -451,8 +451,9 @@ async fn reembed_holds_a_claim_and_its_evidence(pool: PgPool) {
 /// text neither sent nor printed, whatever is named. So is one whose claim is
 /// sealed, or comes to be planned for a seal, after its batch was selected.
 ///
-/// Mutation: the rule dropped from the selection -> the sealed claim's row is
-/// sent; dropped from the last read -> the late seals are missed.
+/// Mutation: the rule dropped from the last read -> the late seals are missed.
+/// Dropped from the selection alone, nothing more is sent: the last read asks
+/// it of every row again.
 #[sqlx::test(migrations = "../../migrations")]
 async fn reembed_holds_the_evidence_of_a_sealed_claim(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "reembed-sealed").await;

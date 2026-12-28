@@ -1240,8 +1240,9 @@ fn planned_seal_until_sql(claim: &str) -> String {
 ///
 /// Due to be sealed, for the group that owns the claim, is either of: a re-seal
 /// opened it and has not sealed it again; or it is in an applied seal plan
-/// younger than [`PLAN_TTL_HOURS`], which may still seal it. While it is, its
-/// text goes to no embedding provider unless an operator names the claim.
+/// younger than [`PLAN_TTL_HOURS`], which may still seal it. The API's
+/// embedding jobs do not send its text; a back-fill to an outside provider sends
+/// it only if an operator names the claim.
 ///
 /// Run on a connection that reads every privatization row (the maintenance
 /// login): under row security a hidden plan would not hold its claims.

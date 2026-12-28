@@ -1852,7 +1852,7 @@ receives nothing.
   found, and one it may read but not write is refused with nothing written.
   None of them uses the maintenance DSN. `experiment design --llm` and
   `experiment search-methods` run `protocol_gen` and `method_search` as the same
-  agent, so the four are deployed together: an `experiment` of this version
+  agent, so those three are deployed together: an `experiment` of this version
   passes `--agent-id`, which an older `protocol_gen` or `method_search` refuses.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
