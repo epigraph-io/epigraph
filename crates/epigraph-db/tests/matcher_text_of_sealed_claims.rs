@@ -680,7 +680,25 @@ const HANDLERS: &[(&str, &str)] = &[
         "crates/epigraph-cli/src/bin/retire_match_candidates.rs",
         "writes whole rows to the operator's undo file",
     ),
+    ("crates/epigraph-db/src/lib.rs", "re-exports the row's type"),
+    (
+        "crates/epigraph-db/src/repos/mod.rs",
+        "re-exports the row's type",
+    ),
+    // Whole rows of other tables, in a file that also names this one.
+    (
+        "crates/epigraph-db/src/repos/workflow.rs",
+        "whole rows of workflow searches",
+    ),
     // A person's or another program's reason, not the matcher's.
+    (
+        "services/explorer/src/pages/rulings.rs",
+        "a docket recommendation",
+    ),
+    (
+        "services/explorer/src/upstream/rulings.rs",
+        "a docket recommendation",
+    ),
     (
         "crates/epigraph-api/src/routes/edges.rs",
         "an example edge in a test",
@@ -772,15 +790,52 @@ const HANDLERS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Code lines (comments dropped) that name the words or take a whole row.
+/// Whether the code (comments dropped) names the words, the notes made from the
+/// text or the type of a whole row, or reads whole rows and names the table.
 fn handles(source: &str) -> bool {
-    source.lines().map(str::trim_start).any(|l| {
-        !l.starts_with("//")
-            && !l.starts_with('#')
-            && (l.contains("rationale")
-                || l.contains("* FROM match_candidates")
-                || (l.contains("to_jsonb(") && l.contains("match_candidates")))
-    })
+    let code: String = source
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//") && !l.trim_start().starts_with('#'))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let any = |names: &[&str]| names.iter().any(|n| code.contains(n));
+    any(&[
+        "rationale",
+        "MatchCandidateRow",
+        "_BASIS_KEY",
+        VERDICT_BASIS_KEY,
+        DECLINED_BASIS_KEY,
+        FAILED_BASIS_KEY,
+    ]) || (code.contains("match_candidates")
+        && any(&["to_jsonb(", "row_to_json(", "* FROM", ".*", "RETURNING *"]))
+}
+
+#[test]
+fn the_scan_sees_whole_rows_and_notes() {
+    for (what, source) in [
+        ("the row type", "fn f(rows: Vec<MatchCandidateRow>) {}"),
+        (
+            "a note",
+            "\"SELECT m.features -> 'verdict_basis'\n FROM match_candidates m\"",
+        ),
+        ("a note by its constant", "features.get(FAILED_BASIS_KEY)"),
+        (
+            "a whole row",
+            "\"SELECT to_jsonb(m)\n FROM match_candidates m\"",
+        ),
+        ("the column", "row.verifier_rationale"),
+    ] {
+        assert!(handles(source), "{what}");
+    }
+    for (what, source) in [
+        ("a comment", "// verifier_rationale"),
+        (
+            "other columns",
+            "\"SELECT id, status FROM match_candidates\"",
+        ),
+    ] {
+        assert!(!handles(source), "{what}");
+    }
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -805,8 +860,11 @@ fn every_file_that_handles_the_matchers_words_is_listed() {
     let root = root().canonicalize().expect("the workspace");
     let mut files = Vec::new();
     walk(&root.join("scripts"), &mut files);
-    for krate in std::fs::read_dir(root.join("crates")).expect("crates") {
-        walk(&krate.expect("a crate").path().join("src"), &mut files);
+    walk(&root.join("experiments"), &mut files);
+    for top in ["crates", "services"] {
+        for part in std::fs::read_dir(root.join(top)).expect(top) {
+            walk(&part.expect("a crate").path().join("src"), &mut files);
+        }
     }
     assert!(files.len() > 200, "CONTROL: {} files read", files.len());
     let found: BTreeSet<String> = files

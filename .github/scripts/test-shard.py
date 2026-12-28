@@ -382,6 +382,13 @@ WALKERS = {
     # (four crates' src, 47576915).
     "crates/epigraph-db/tests/rust_source/mod.rs": ("crates/*.rs", "tests/*.rs"),
     "crates/epigraph-db/tests/schema_contract.rs": (),
+    # Every source file that handles the matcher's words about a claim.
+    "crates/epigraph-db/tests/matcher_text_of_sealed_claims.rs": (
+        "crates/*/src/*",
+        "services/*/src/*",
+        "scripts/*",
+        "experiments/*",
+    ),
     # Every vector writer in every crate's src.
     "crates/epigraph-db/tests/sealed_vector_writer_ratchet.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/system_agent_single_resolver.rs": ("crates/*/src/*",),
