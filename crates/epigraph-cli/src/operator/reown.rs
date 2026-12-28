@@ -783,6 +783,12 @@ impl From<sqlx::Error> for BatchError {
     }
 }
 
+impl From<epigraph_engine::visibility_act::VisibilityActError> for BatchError {
+    fn from(e: epigraph_engine::visibility_act::VisibilityActError) -> Self {
+        Self::Db(e.into())
+    }
+}
+
 /// Fixed inputs to every batch.
 pub struct Ctx<'a> {
     pub specs: &'a [TableSpec],

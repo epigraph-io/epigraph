@@ -789,6 +789,14 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "admin_cascade.rs",
+        "record_operator_move",
+        "INSERT INTO `security_events` through `record`, twice: that one batch of an operator \
+         command moved claims, naming the command and no claim, and the claims the replay starts \
+         from, in a row only the maintenance connection reads (migration 514). Maintenance \
+         connection only.",
+    ),
+    (
         "run.rs",
         "create_conn",
         "WRITE: one `experiments` INSERT and its `provenance_log` row on the caller's stamped \
@@ -5511,22 +5519,24 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "admin_cascade.rs",
         "unchanged_while_held",
         "READ of `claims` and `privatization_audit`: which of the given claims, those of one \
-         plan's revert, have a cached belief folded before the plan moved them. Maintenance \
-         connection only (the revert job and the replay); it returns ids the caller passed in.",
+         plan's revert or of an operator's reversal, have a cached belief folded before they were \
+         moved. Maintenance connection only (the revert job, the replay and the operator CLI); it \
+         returns ids the caller passed in.",
     ),
     (
         "admin_cascade.rs",
         "reverted_and_showing_their_cache",
         "READ of `claims` and `privatization_audit`: which of the given claims an earlier batch \
-         of one plan's revert gave back and show their cached belief as `truth_value`. \
-         Maintenance connection only (the revert job and the replay); it returns ids the caller \
-         passed in.",
+         of one plan's revert gave back, or of all the given ones, show their cached belief as \
+         `truth_value`. Maintenance connection only (the revert job, the replay and the operator \
+         CLI); it returns ids the caller passed in.",
     ),
     (
         "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
-         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`. \
+         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`; \
+         for one of an operator command, from the progress row written with it. \
          Maintenance connection only, like `pending_replays`; no tenant content.",
     ),
     (

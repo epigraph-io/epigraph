@@ -319,6 +319,27 @@ async fn scope_reaches_audience(
     .map_err(|e| format!("scope_reaches_claim_audience: {e}"))
 }
 
+/// Whether every `perspective` and `community` scope among `keys` is at least as
+/// widely readable as the claim is now ([`scope_reaches_audience`]).
+///
+/// # Errors
+/// A failed read.
+pub(crate) async fn scopes_reach_audience(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    claim_id: Uuid,
+    keys: &[ScopeKey],
+) -> Result<bool, String> {
+    for (_, scope_type, scope_id) in keys {
+        if let Some(scope_id) = scope_id {
+            if !scope_reaches_audience(&mut *conn, viewer, claim_id, scope_type, *scope_id).await? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Whether a community's `mass_override` holds masses for `frame_id` (the
 /// override is keyed by the frame id's string form).
 fn overrides_frame(mass_override: Option<&serde_json::Value>, frame_id: Uuid) -> bool {

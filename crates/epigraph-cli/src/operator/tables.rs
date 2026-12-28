@@ -464,10 +464,58 @@ pub fn is_clustering_table(table: &str) -> bool {
 /// there by something else, and the caller holds it like every other
 /// unrecorded row.
 #[must_use]
-pub fn follows_its_claim(row: &Attached, (owner, visibility): (Uuid, &str)) -> bool {
-    is_clustering_table(&row.table)
-        && row.tenancy.owner == owner
-        && row.tenancy.visibility == visibility
+pub fn follows_its_claim(row: &Attached, claim: (Uuid, &str)) -> bool {
+    is_clustering_table(&row.table) && stands_with_its_claim(row, claim)
+}
+
+/// Whether `row` stands exactly where its claim (`owner`, `visibility`) stands
+/// now.
+#[must_use]
+pub fn stands_with_its_claim(row: &Attached, (owner, visibility): (Uuid, &str)) -> bool {
+    row.tenancy.owner == owner && row.tenancy.visibility == visibility
+}
+
+/// Of the `attached` rows that are not `recorded`, those a belief recompute
+/// writes anew under another key, from what the claim holds anyway: a stored
+/// scoped fold, and the BBA of an edge that IS recorded. A move of claims
+/// refolds them itself (`epigraph_engine::visibility_act`, "The operator
+/// commands"), and so does its replay. A reversal lets one that stands with its
+/// claim ([`stands_with_its_claim`]) go back with it, then refolds it for the
+/// readers the claim has again. Evidence filed since is none of them.
+///
+/// # Errors
+/// A failed query.
+pub async fn refolded_rows(
+    conn: &mut PgConnection,
+    attached: &Snapshot,
+    recorded: impl Fn(&RowKey) -> bool,
+) -> anyhow::Result<BTreeSet<RowKey>> {
+    let new_in = |table: &str| -> Vec<RowKey> {
+        (attached.keys().filter(|k| k.0 == table && !recorded(k)))
+            .cloned()
+            .collect()
+    };
+    let mut found: BTreeSet<RowKey> = new_in("ds_combined_beliefs").into_iter().collect();
+    let bbas: Vec<Uuid> = new_in("mass_functions")
+        .iter()
+        .filter_map(|k| Uuid::parse_str(&k.1).ok())
+        .collect();
+    if bbas.is_empty() {
+        return Ok(found);
+    }
+    let of_edges: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, slot_id FROM mass_functions \
+          WHERE id = ANY($1) AND slot_kind = 'edge' AND slot_id IS NOT NULL",
+    )
+    .bind(&bbas)
+    .fetch_all(&mut *conn)
+    .await?;
+    found.extend(
+        (of_edges.into_iter())
+            .filter(|(_, edge)| recorded(&("edges".to_string(), edge.to_string())))
+            .map(|(id, _)| ("mass_functions".to_string(), id.to_string())),
+    );
+    Ok(found)
 }
 
 /// Map key: `(table, canonical pk)`.

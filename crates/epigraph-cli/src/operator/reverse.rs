@@ -79,7 +79,7 @@ use epigraph_db::visibility::Viewer;
 use serde_json::json;
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Everything `reown-reverse` was told.
@@ -663,6 +663,9 @@ pub struct Report {
     /// Restrict, regroup and reown-workflows manifests: clustering rows written
     /// since the act that followed their claim (`tables::CLUSTERING_TABLES`).
     pub clustering_followed: usize,
+    /// Restrict and regroup manifests: claims whose belief was refolded for the
+    /// readers a claim has again, counted per batch.
+    pub beliefs_refolded: usize,
     pub batch_failures: Vec<(usize, String)>,
     /// Hide manifests: rows unpinned and put back on their prior tenancy.
     pub evidence_unhidden: usize,
@@ -720,6 +723,25 @@ fn tally(
     }
 }
 
+/// When the manifest was opened (header `created_at`): before its run moved a
+/// claim.
+///
+/// # Errors
+/// The header has no such time.
+pub(super) fn created_at(
+    m: &manifest::Manifest,
+    path: &Path,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    let at = m
+        .header
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("{}: header has no created_at", path.display()))?;
+    Ok(chrono::DateTime::parse_from_rfc3339(at)
+        .with_context(|| format!("{}: created_at {at:?}", path.display()))?
+        .with_timezone(&chrono::Utc))
+}
+
 /// Read every manifest and order them newest-first by header `created_at`.
 /// With `allow_truncated_tail`, each is read with
 /// [`manifest::read_tolerating_truncated_tail`]; what it dropped is in each
@@ -759,15 +781,7 @@ pub fn read_ordered(
         } else {
             manifest::read(p)?
         };
-        let at = m
-            .header
-            .get("created_at")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("{}: header has no created_at", p.display()))
-            .and_then(|s| {
-                chrono::DateTime::parse_from_rfc3339(s)
-                    .with_context(|| format!("{}: created_at {s:?}", p.display()))
-            })?;
+        let at = created_at(&m, p)?;
         ms.push((at, p.clone(), m));
     }
     ms.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -1035,6 +1049,9 @@ pub async fn run(
             "  regroup manifests: {} audit row(s) written",
             report.regroup_audit_rows
         )?;
+    }
+    if report.beliefs_refolded > 0 {
+        writeln!(out, "  beliefs refolded: {}", report.beliefs_refolded)?;
     }
     if report.clustering_followed > 0 {
         writeln!(

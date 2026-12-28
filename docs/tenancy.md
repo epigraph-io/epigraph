@@ -2504,8 +2504,10 @@ own advisory lock (a concurrent run does nothing), and
 `--report-only` prints
 `{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s","waiting","oldest_waiting_age_s"}`
 read-only for the staleness alert. `unwalked` counts the publicize and share
-acts, and the batches of a privatization plan's revert
-(`cascade.plan_reverted`), that the replay has not finished following up
+acts, the batches of a privatization plan's revert
+(`cascade.plan_reverted`), and those of `restrict-claims`, `regroup-claims` and
+their reversal that refolded a belief (`cascade.operator_moved`), that the replay
+has not finished following up
 (`share-with-team.md`, section 4.6); they are not among `pending`. The replay repairs up to 2,000 claims of an
 act per run. An act that reaches more goes on in the next run from where the
 last one stopped (a `cascade.widening_continued` row, `continued` in the run's

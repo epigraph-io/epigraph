@@ -693,6 +693,32 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "scoped_keys",
         &["scoped_belief::lock_community_scopes"],
     ),
+    // maintenance: the same for one batch of an operator command: the role of the
+    // claims concerned, which of them showed their cache, and after the write what
+    // is stored for the readers of before, and the batch's own audit row.
+    (
+        "visibility_act.rs",
+        "before_operator_move",
+        &[
+            "admin_cascade::reverted_and_showing_their_cache",
+            "compound_write_guard::is_compound",
+        ],
+    ),
+    (
+        "visibility_act.rs",
+        "after_operator_move",
+        &[
+            "DivergenceRepository::delete_for_claim",
+            "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::record_operator_move",
+            "admin_cascade::unchanged_while_held",
+        ],
+    ),
+    (
+        "visibility_act.rs",
+        "may_count",
+        &["DerivationScopeRepository::cache_admissible"],
+    ),
     // session: clears, then reads, the transaction setting migration 476's act
     // leaves its author report in. The names it adds are read on the caller's
     // stamped session, under the row security of `agents`; the act in between

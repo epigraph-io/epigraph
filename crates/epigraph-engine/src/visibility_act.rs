@@ -150,6 +150,41 @@
 //! own batch, by what is readable then: fed by a claim of a later batch, it goes
 //! to full ignorance, and stays there until evidence is added.
 //!
+//! # The operator commands
+//!
+//! `restrict-claims`, `regroup-claims` and their reversal (`reown-reverse`) move
+//! claims on the maintenance connection, batch by batch. [`before_operator_move`]
+//! and [`after_operator_move`] go around each batch's tenancy write, in its
+//! transaction. A command can take readers away as well as add some, so it can
+//! touch the belief of a claim that did not move: a public claim fed by one that
+//! is restricted may no longer count it.
+//!
+//! What is refolded is therefore decided by what each claim may count, before
+//! and after the write, for the moved claims and the claims their edges give a
+//! BBA:
+//!
+//! * a claim that may count other BBAs than before is refolded from those it may
+//!   count now, whichever way the difference goes, so the order of moves and
+//!   batches does not show in the result;
+//! * a claim that may count the same ones keeps its cache, unless it has new
+//!   readers and the cache is no fold of them. One given back by a reversal, not
+//!   written since the act, is what those readers had, and stays;
+//! * a compound has no fold of its own to go back to. Its cache goes to full
+//!   ignorance when it was a fold that counted a BBA it may not count now, or is
+//!   no fold its new readers may be served; else it stays.
+//!
+//! With a refolded cache go the claim's scoped folds and its divergence records,
+//! and a moved claim's Beta track (which counts no edge's BBA, so a claim that did
+//! not move keeps its own). Its `truth_value` follows only where it showed the cache
+//! before: one set by hand stays. A claim a regroup hands to another group loses
+//! its VOI score, which its reversal does not bring back.
+//!
+//! The claims downstream of the refolded ones are refolded with them, up to
+//! [`retraction_cascade::MAX_ACT_DOWNSTREAM`]; the maintenance replay does the
+//! rest, and the stored scoped folds of all of them, normally within two minutes
+//! (`epigraph_db::repos::admin_cascade::EVENT_OPERATOR_MOVED`). A reader sees
+//! the earlier value of those until then.
+//!
 //! # Fail closed when the session cannot write the moved claim
 //!
 //! The refold writes `claims` on the caller's stamped session, under row
@@ -372,6 +407,7 @@ use std::collections::{HashMap, HashSet};
 
 use epigraph_db::errors::RefusalKind;
 use epigraph_db::repos::admin_cascade;
+use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::{
     AuthorOutcome, ClaimRepository, DbError, DivergenceRepository, EdgeRepository,
     EvidenceRepository, HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
@@ -941,6 +977,206 @@ pub async fn after_plan_revert(
     }
     admin_cascade::record_plan_revert(&mut *conn, plan_id).await?;
     Ok(())
+}
+
+/// Who reads the claims an operator command's batch moved, for
+/// [`after_operator_move`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovedReaders {
+    /// A subset of those who read them before (`restrict-claims`).
+    Fewer,
+    /// Some who did not read them before (`regroup-claims`).
+    New,
+    /// Those a command took them from, given back by its reversal. The command
+    /// ran after this moment.
+    Restored(chrono::DateTime<chrono::Utc>),
+}
+
+/// What [`before_operator_move`] read and locked, for [`after_operator_move`].
+#[derive(Debug)]
+pub struct OperatorMove {
+    /// The claims of the batch and those their edges give a BBA.
+    concerned: Vec<Uuid>,
+    scoped: HashMap<Uuid, Vec<ScopeKey>>,
+    reach: Downstream,
+    counted: HashMap<Uuid, HashSet<Uuid>>,
+    /// The compounds among them, with whether the cache was a fold.
+    compounds: HashMap<Uuid, bool>,
+    /// Those whose `truth_value` showed the cache.
+    shown: HashSet<Uuid>,
+}
+
+/// The first half of an operator command's batch (module doc, "The operator
+/// commands"): lock the batch's claims, those downstream of them and their
+/// edges, and read what the claims concerned may count. Call it before the batch
+/// locks or writes any claim, in its transaction on the maintenance connection.
+///
+/// # Errors
+/// [`VisibilityActError`] on a failed read or lock; the batch must not commit.
+pub async fn before_operator_move(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+) -> Result<OperatorMove, VisibilityActError> {
+    // The holders count as starting claims, so none is over the walk's limit.
+    let mut concerned = with_holders(&mut *conn, viewer, claim_ids).await?;
+    let reach = retraction_cascade::lock_downstream(&mut *conn, viewer, &concerned, None).await?;
+    // Again now that no edge of the batch's claims can gain a BBA unseen.
+    concerned = with_holders(&mut *conn, viewer, claim_ids).await?;
+    let scoped = scoped_keys(&mut *conn, viewer, &concerned).await?;
+    let mut counted = HashMap::new();
+    let mut compounds = HashMap::new();
+    for &claim_id in &concerned {
+        counted.insert(claim_id, may_count(&mut *conn, viewer, claim_id).await?.0);
+        if crate::compound_write_guard::is_compound(&mut *conn, claim_id).await? {
+            let fold = crate::edge_factor::cache_is_a_fold(&mut *conn, viewer, claim_id)
+                .await
+                .map_err(refold_error)?;
+            compounds.insert(claim_id, fold);
+        }
+    }
+    let shown = admin_cascade::reverted_and_showing_their_cache(&mut *conn, None, &concerned)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(OperatorMove {
+        concerned,
+        scoped,
+        reach,
+        counted,
+        compounds,
+        shown,
+    })
+}
+
+/// The second half: refold what the batch's tenancy write changed for the claims
+/// `moved` and those they feed, and record the batch for the replay. `command`
+/// names it there. Call it once the claims, their rows and their edges have the
+/// tenancy the batch gives them, in the same transaction. Returns the claims
+/// refolded, those further downstream left out.
+///
+/// # Errors
+/// As [`publicize_claims`]; the batch must not commit.
+pub async fn after_operator_move(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    command: &str,
+    moved: &[Uuid],
+    readers: MovedReaders,
+    before: &OperatorMove,
+) -> Result<Vec<Uuid>, VisibilityActError> {
+    let has_new_readers = |c: &Uuid| readers != MovedReaders::Fewer && moved.contains(c);
+    let unchanged: HashSet<Uuid> = match readers {
+        MovedReaders::Restored(since) => {
+            let held = admin_cascade::HeldSince::Moment(since);
+            admin_cascade::unchanged_while_held(&mut *conn, held, moved)
+                .await?
+                .into_iter()
+                .collect()
+        }
+        MovedReaders::Fewer | MovedReaders::New => HashSet::new(),
+    };
+
+    let nothing = HashSet::new();
+    let mut refold: Vec<Uuid> = Vec::new();
+    let mut stored_anew: HashSet<Uuid> = HashSet::new();
+    for claim_id in &before.concerned {
+        let had = before.counted.get(claim_id).unwrap_or(&nothing);
+        let (may, all_may) = may_count(&mut *conn, viewer, *claim_id).await?;
+        let other = match before.compounds.get(claim_id) {
+            Some(was_fold) => *was_fold && !had.is_subset(&may),
+            None => *had != may,
+        };
+        let judged = has_new_readers(claim_id) && !unchanged.contains(claim_id);
+        let compound = before.compounds.contains_key(claim_id);
+        let stale = if other && !compound {
+            true
+        } else if other || judged {
+            crate::edge_factor::cache_may_not_be_served(&mut *conn, viewer, *claim_id)
+                .await
+                .map_err(refold_error)?
+        } else {
+            false
+        };
+        if stale {
+            refold.push(*claim_id);
+        }
+        // The Beta track counts what the claim's readers could read, admitted to
+        // the cache or not.
+        if stale || *had != may || (has_new_readers(claim_id) && !all_may) {
+            stored_anew.insert(*claim_id);
+        }
+    }
+
+    let done = retraction_cascade::cascade_after_widening(
+        &mut *conn,
+        viewer,
+        &refold,
+        &before.reach,
+        WideningWalk::Act,
+    )
+    .await
+    .map_err(refold_error)?;
+    if readers == MovedReaders::New {
+        HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, moved).await?;
+    }
+    for claim_id in &before.concerned {
+        if done.refolded.get(claim_id).copied().unwrap_or(false) && before.shown.contains(claim_id)
+        {
+            ClaimRepository::mirror_refolded_cache_into_truth_conn(&mut *conn, viewer, *claim_id)
+                .await?;
+        }
+        if stored_anew.contains(claim_id) && moved.contains(claim_id) {
+            crate::ds_divergence::rebuild_beta_track(&mut *conn, viewer, *claim_id)
+                .await
+                .map_err(|e| refold_error(format!("Beta track: {e}")))?;
+        }
+        let keys = before.scoped.get(claim_id).map_or(&[][..], Vec::as_slice);
+        let mut rewrite = stored_anew.contains(claim_id);
+        if !rewrite && has_new_readers(claim_id) {
+            rewrite = !scoped_belief::scopes_reach_audience(&mut *conn, viewer, *claim_id, keys)
+                .await
+                .map_err(refold_error)?;
+        }
+        if rewrite {
+            ScopedBeliefRepository::delete_folds_of_claim(&mut *conn, *claim_id).await?;
+            DivergenceRepository::delete_for_claim(&mut *conn, *claim_id).await?;
+            scoped_belief::refresh_scoped_beliefs(&mut *conn, viewer, *claim_id, keys)
+                .await
+                .map_err(refold_error)?;
+        }
+    }
+    if !refold.is_empty() {
+        admin_cascade::record_operator_move(&mut *conn, command, &refold).await?;
+    }
+    Ok(refold)
+}
+
+/// `claim_ids` and the claims their edges give a live BBA, each once, in id
+/// order.
+async fn with_holders(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+) -> Result<Vec<Uuid>, VisibilityActError> {
+    let mut all: std::collections::BTreeSet<Uuid> = claim_ids.iter().copied().collect();
+    let given = EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, claim_ids).await?;
+    all.extend(given.into_iter().map(|r| r.holder_id));
+    Ok(all.into_iter().collect())
+}
+
+/// The BBAs of `claim_id` its cached belief may count now, and whether those are
+/// all it holds.
+async fn may_count(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<(HashSet<Uuid>, bool), VisibilityActError> {
+    let held = DerivationScopeRepository::combine_input_ids_for_claim(&mut *conn, viewer, claim_id)
+        .await?;
+    let may = DerivationScopeRepository::cache_admissible(&mut *conn, &held).await?;
+    let all = may.len() == held.len();
+    Ok((may, all))
 }
 
 /// [`refold_for_new_audience`] for every claim the act reported
