@@ -539,3 +539,48 @@ async fn only_the_targets_are_locked_while_the_factors_are_written(pool: PgPool)
     let locked = locked_while_waiting(&pool, "targets", doc, gate).await;
     assert_eq!(locked, ['B', 'C']);
 }
+
+/// A document's link that is stored twice has one factor. Whichever copy holds
+/// it, a re-ingest adds none to the other and reports none missing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_stored_twice_keeps_one_factor(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let doc = document("twice", &between_atoms(&[('A', 'B')]));
+    let first = ingest(&server, &viewer, &doc).await;
+    assert_eq!(first["edges_missing_factor"], 0, "{first}");
+    let source = id_of(&pool, &atom("twice", 'A')).await;
+    let target = id_of(&pool, &atom("twice", 'B')).await;
+    let link: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+                                AND relationship = 'supports'",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("the document's link");
+    let copy: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("store the link again");
+    for (holder, other) in [(link, copy), (copy, link)] {
+        sqlx::query(
+            "UPDATE mass_functions SET slot_id = $1 WHERE slot_kind = 'edge' AND slot_id = $2",
+        )
+        .bind(holder)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("move the factor");
+        let before = ds_state(&pool).await;
+        let again = ingest(&server, &viewer, &doc).await;
+        assert_eq!(again["edges_missing_factor"], 0, "{again}");
+        assert_eq!(ds_state(&pool).await, before, "{again}");
+    }
+}

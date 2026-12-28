@@ -780,12 +780,14 @@ pub fn edge_evidence_type(relationship: &str, profile: &BeliefProfile) -> String
 /// already exists, regardless of `was_created`. This makes the wake-up
 /// idempotent — once wired, further re-hits on the same edge are no-ops
 /// again, matching the pre-fix behavior for the common (believed-source)
-/// case.
+/// case. An edge that repeats another edge in force which holds the BBA is not
+/// woken either: its BBA would count one fact twice
+/// (`EdgeRepository::counted_repeat_locked_conn`).
 ///
 /// Best-effort: failures are logged at `warn` and swallowed. Returns `None`
-/// when sources/targets aren't claims, a BBA already exists for this edge,
-/// or the auto-wire call failed. Returns `Some(outcome)` when the trigger
-/// fired.
+/// when sources/targets aren't claims, a BBA already exists for this edge or
+/// for one it repeats, or the auto-wire call failed. Returns `Some(outcome)`
+/// when the trigger fired.
 #[allow(clippy::too_many_arguments)]
 pub async fn auto_wire_edge_if_epistemic(
     conn: &mut sqlx::PgConnection,
@@ -915,7 +917,8 @@ pub async fn auto_wire_edge_if_epistemic_with(
 /// [`auto_wire_edge_if_epistemic_with`] without the best-effort contract: the
 /// same gates and the same wire, with no savepoint, and a failure is the
 /// caller's. `Ok(None)` when an end is not a claim, the edge is not in force,
-/// or it already carries a BBA it was not just created with.
+/// or it was not just created and it, or an edge it repeats, already carries a
+/// BBA.
 ///
 /// For a caller whose own write must not stand without the wire, as a review
 /// decision must not (`candidate_review`).
@@ -952,13 +955,28 @@ pub async fn wire_edge_if_epistemic(
     {
         return Ok(None);
     }
-    // An edge that was never wired gets the wake-up below.
-    if !was_created
-        && MassFunctionRepository::exists_for_edge(&mut *conn, viewer, edge_id)
+    // An edge that was never wired gets the wake-up below, unless it repeats
+    // one that was: the fact is counted then. That is decided under the lock
+    // the wire stores under. A neutral edge is not asked, so it locks nothing.
+    if !was_created {
+        if MassFunctionRepository::exists_for_edge(&mut *conn, viewer, edge_id)
             .await
             .map_err(|e| format!("wake-up check: {e}"))?
-    {
-        return Ok(None);
+        {
+            return Ok(None);
+        }
+        let neutral = matches!(
+            restriction_kind_with_profile(relationship, &RestrictionProfile::scientific()),
+            RestrictionKind::Neutral
+        );
+        if !neutral
+            && EdgeRepository::counted_repeat_locked_conn(&mut *conn, viewer, edge_id)
+                .await
+                .map_err(|e| format!("repeat check: {e}"))?
+                .is_some()
+        {
+            return Ok(None);
+        }
     }
     auto_wire_ds_for_edge_with(
         conn,

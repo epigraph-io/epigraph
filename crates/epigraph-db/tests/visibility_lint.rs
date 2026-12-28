@@ -152,6 +152,12 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     ("external_identity.rs", "import_claim_conn"),
     ("external_identity.rs", "import_edge_conn"),
     ("external_identity.rs", "import_paper_conn"),
+    // A dedup probe inside a WRITE path, as `EdgeRepository::create_if_not_exists`'s:
+    // whether the link about to get a belief entry repeats one that holds it. A
+    // viewer-filtered answer would let one fact count twice. The one id it
+    // returns is of an edge no narrower than the caller's own, and the
+    // session's row security applies.
+    ("link_repeat.rs", "counted_repeat_locked_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -4670,6 +4676,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          for claims that `sealed_among_locked_conn` finds sealed, by run and claim id. Private; \
          returns nothing. An unspent viewer would leave a sealed claim placed.",
     ),
+    (
+        "link_repeat.rs",
+        "lock_symmetric_link_ends_conn",
+        "LOCK. Reads the claim ends of the symmetric edges the caller names and takes the \
+         transaction-scoped link locks of those ends; returns nothing. A viewer-filtered answer \
+         would leave an end unlocked.",
+    ),
     // Atlas W2 (migration 210): the nightly's writes of a team or public map.
     (
         "atlas_map.rs",
@@ -8033,6 +8046,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "paper_fields",
             "paper_fields",
             "sqlx::query_as(dynamic).fetch_optional",
+        ],
+    ),
+    // exempt: the dedup probe of a belief entry's write, in EXPECTED_EXEMPTIONS; the target's
+    // lock spends the viewer.
+    (
+        "link_repeat.rs",
+        "counted_repeat_locked_conn",
+        &[
+            "Self::lock_link_endpoints_shared",
+            "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_optional",
         ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.

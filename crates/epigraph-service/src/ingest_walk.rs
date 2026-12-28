@@ -1508,7 +1508,13 @@ impl<'a> DsHalfRun<'a> {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-                if wired {
+                // Wired on this edge, or on another one that states its fact.
+                if wired
+                    || EdgeRepository::counted_repeat_locked_conn(&mut *conn, viewer, e.edge_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                {
                     FactorState::Wired
                 } else {
                     FactorState::Missing
