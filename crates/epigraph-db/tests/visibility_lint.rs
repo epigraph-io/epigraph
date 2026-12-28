@@ -813,6 +813,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          those edges' masses anew; it returns pairs of claim ids and no content.",
     ),
     (
+        "admin_cascade.rs",
+        "unfollowed_feeders_if_defined",
+        "READ of the catalog (is migration 555's function there), then `unfollowed_feeders` \
+         above; empty without the function. Maintenance connection only (the operator CLI and \
+         the replay).",
+    ),
+    (
         "run.rs",
         "create_conn",
         "WRITE: one `experiments` INSERT and its `provenance_log` row on the caller's stamped \

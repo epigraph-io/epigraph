@@ -200,7 +200,7 @@
 //! which may have given up or died: where one of the claims that feed it is still
 //! to be followed, the batch derives the BBA of that edge anew from what the
 //! feeding claim shows now, and refolds
-//! (`epigraph_db::repos::admin_cascade::unfollowed_feeders`). It locks the claims
+//! (`epigraph_db::repos::admin_cascade::unfollowed_feeders_if_defined`). It locks the claims
 //! it moves for that and none that they feed. What the command cannot finish, or does not get to, the maintenance
 //! replay does from the same record, normally within two minutes.
 //!
@@ -1141,7 +1141,7 @@ pub async fn after_operator_move(
     // come, left these claims a BBA of the number it showed its earlier readers.
     // The refold below derives it anew, so whoever holds one is refolded.
     let gaining: Vec<Uuid> = moved.iter().copied().filter(has_new_readers).collect();
-    let feeders = admin_cascade::unfollowed_feeders(&mut *conn, &gaining, &[]).await?;
+    let feeders = admin_cascade::unfollowed_feeders_if_defined(&mut *conn, &gaining, &[]).await?;
     let stale_input: HashSet<Uuid> = feeders.iter().map(|(_, holder)| *holder).collect();
 
     let may = may_count(&mut *conn, &before.held).await?;

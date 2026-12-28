@@ -1908,7 +1908,7 @@ async fn lock_replay_pass(
     let claims: Vec<Uuid> = found.claims.iter().copied().collect();
     let follow: Vec<Uuid> = found.follow.iter().copied().collect();
     found.given =
-        epigraph_db::repos::admin_cascade::unfollowed_feeders(&mut *conn, &claims, &follow)
+        epigraph_db::repos::admin_cascade::unfollowed_feeders_if_defined(conn, &claims, &follow)
             .await?
             .into_iter()
             .map(|(source, _)| source)

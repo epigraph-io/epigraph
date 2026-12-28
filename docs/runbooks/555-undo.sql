@@ -1,9 +1,10 @@
 -- Undo migration 555 (widening_feeders_definer): drop the function and put 514's
 -- `security_events_widening_repair_read` policy back.
 --
--- ORDER: roll back every binary built with 555 FIRST: publicize, share, a plan's
--- revert, the operator's moves and the maintenance replay call the function and
--- fail without it (42883, nothing changed). Run this BEFORE `514-undo.sql`,
+-- ORDER: roll back every binary built with 555 FIRST: publicize, share and a plan's
+-- revert call the function and fail without it (42883, nothing changed); the
+-- operator's moves and the maintenance replay go on without its answer. Run this
+-- BEFORE `514-undo.sql`,
 -- which drops the policy; where that has run already, this leaves it dropped.
 --
 -- PRECONDITION: the function must be 555's (or gone), and the policy 555's (or

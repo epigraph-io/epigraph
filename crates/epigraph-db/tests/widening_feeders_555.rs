@@ -10,8 +10,8 @@
 mod fixture;
 
 use epigraph_db::repos::admin_cascade::{
-    unfollowed_feeders, EVENT_APPLIED, EVENT_CONTINUED, EVENT_OPERATOR_MOVED, EVENT_PLAN_REVERTED,
-    WIDENING_ACTS_FROM,
+    unfollowed_feeders, unfollowed_feeders_if_defined, EVENT_APPLIED, EVENT_CONTINUED,
+    EVENT_OPERATOR_MOVED, EVENT_PLAN_REVERTED, WIDENING_ACTS_FROM,
 };
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -380,6 +380,55 @@ async fn under_a_non_member_owner_an_application_session_misses_what_is_open(poo
         ],
         "owned by a role outside it"
     );
+}
+
+/// Without 555 an operator's batch and the replay are told of no source, and an act
+/// of a caller's session fails. A login that may not execute the function is not
+/// taken for a database without it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_operators_side_goes_on_without_the_function(pool: PgPool) {
+    fn sqlstate(r: Result<Vec<(Uuid, Uuid)>, epigraph_db::DbError>) -> String {
+        match r {
+            Ok(pairs) => format!("{} pair(s)", pairs.len()),
+            Err(epigraph_db::DbError::QueryFailed { source }) => code(Err(source)),
+            Err(e) => e.to_string(),
+        }
+    }
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "w555-absent").await;
+    let source = fixture::seed_public_claim(&pool, writer, "source").await;
+    let holder = fixture::seed_public_claim(&pool, writer, "holder").await;
+    feeds(&pool, source, holder).await;
+    let act = json!({ "claim_ids": [source] });
+    event(&pool, EVENT_OPERATOR_MOVED, true, act).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert_eq!(
+        unfollowed_feeders_if_defined(&mut conn, &[holder], &[])
+            .await
+            .expect("defined"),
+        [(source, holder)]
+    );
+
+    sqlx::query(
+        "REVOKE EXECUTE ON FUNCTION epigraph_unfollowed_feeders(uuid[], uuid[]) FROM epigraph_app",
+    )
+    .execute(&pool)
+    .await
+    .expect("revoke");
+    let scoped = app_sessions(&pool).await;
+    let viewer = Viewer::resolve(&pool, writer).await.expect("viewer");
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped tx");
+    let asked = unfollowed_feeders_if_defined(&mut tx, &[holder], &[]).await;
+    assert_eq!(sqlstate(asked), "42501");
+    drop(tx);
+
+    sqlx::raw_sql(&repo_file("docs/runbooks/555-undo.sql"))
+        .execute(&mut *conn)
+        .await
+        .expect("undo 555");
+    let asked = unfollowed_feeders_if_defined(&mut conn, &[holder], &[]).await;
+    assert_eq!(sqlstate(asked), "0 pair(s)");
+    let asked = unfollowed_feeders(&mut conn, &[holder], &[]).await;
+    assert_eq!(sqlstate(asked), "42883");
 }
 
 /// The names and the date the function writes out are the ones the Rust side has.

@@ -789,6 +789,33 @@ pub async fn unfollowed_feeders(
     .await?)
 }
 
+/// [`unfollowed_feeders`] for an operator's batch and the maintenance replay;
+/// empty on a database without migration 555, where they do what they did before
+/// it: the act that moved such a source derives its edges anew when it is
+/// followed up. An act of a caller's own session asks [`unfollowed_feeders`],
+/// and fails there.
+///
+/// `to_regprocedure` names the function to a login that may not execute it too:
+/// such a login fails here, and does not pass for a database without 555.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unfollowed_feeders_if_defined(
+    conn: &mut sqlx::PgConnection,
+    holders: &[Uuid],
+    except: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+    let defined: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('public.epigraph_unfollowed_feeders(uuid[], uuid[])') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !defined {
+        return Ok(Vec::new());
+    }
+    unfollowed_feeders(conn, holders, except).await
+}
+
 /// `opn AS (...)`: the open client transactions that can have written a claim or
 /// a BBA, or hold a row a repair locks, by id and server process. Such a
 /// transaction has an id of its own and holds a lock on `claims`, `edges` or

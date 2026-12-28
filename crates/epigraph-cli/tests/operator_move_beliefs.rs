@@ -436,6 +436,42 @@ async fn a_group_claim_stops_counting_one_regrouped_away_until_it_is_back(pool: 
     a_feeder_leaves_and_comes_back(&world(pool).await, Move::Regroup).await;
 }
 
+/// The operator's commands are installed before the migrations: without 555 a
+/// command, its follow-up, its reversal and the replay do what they did before it.
+async fn without_555(w: &World, act: Move) {
+    let undo = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/555-undo.sql"
+    );
+    sqlx::raw_sql(&std::fs::read_to_string(undo).expect("555's undo"))
+        .execute(&w.pool)
+        .await
+        .expect("undo 555");
+    a_feeder_leaves_and_comes_back(w, act).await;
+    replay(w).await;
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events e WHERE e.event_type = $1 AND NOT EXISTS ( \
+           SELECT 1 FROM security_events a WHERE a.event_type = $2 AND a.success \
+              AND a.details->'trigger'->>'subject_id' = e.id::text)",
+    )
+    .bind(epigraph_db::repos::admin_cascade::EVENT_OPERATOR_MOVED)
+    .bind(epigraph_db::repos::admin_cascade::EVENT_APPLIED)
+    .fetch_one(&w.pool)
+    .await
+    .expect("the batches' records");
+    assert_eq!(open, 0, "every batch is followed up");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restriction_and_its_reversal_work_without_555(pool: PgPool) {
+    without_555(&world(pool).await, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_regroup_and_its_reversal_work_without_555(pool: PgPool) {
+    without_555(&world(pool).await, Move::Regroup).await;
+}
+
 /// A regrouped claim has readers who may not read what stayed: two claims of the
 /// old group that feed it, 0.5 each. It counted both,
 /// 1 - 0.4 * 0.5 * 0.5 / 2 = 0.95, and then its own evidence only, 0.8.
