@@ -127,8 +127,8 @@ fn arms(id: Uuid) -> Vec<Arm> {
         act(format!("/claims/{id}/supersede"), "claims:write"),
         act(format!("/claims/{id}/dedup"), "claims:write"),
         act("/claims/not-a-uuid/undedup".into(), "claims:write"),
-        act(format!("/mass-functions/{id}/retract"), "claims:write"),
-        act(format!("/mass-functions/{id}/unretract"), "claims:write"),
+        act(format!("/mass-functions/{id}/retract"), "evidence:write"),
+        act(format!("/mass-functions/{id}/unretract"), "evidence:write"),
         act(format!("/papers/{id}/authors/countersign"), "claims:write"),
     ]
 }

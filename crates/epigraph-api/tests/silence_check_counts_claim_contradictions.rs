@@ -533,7 +533,8 @@ async fn submit_evidence_alarms_only_while_the_frame_has_no_claim_contradiction(
 
     let (addr, _shutdown) = spawn_app(&conn_opts).await;
     let client = reqwest::Client::new();
-    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let token =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "evidence:write"], agent);
 
     // (a) 0 contradictions in 20 claims: 19c must raise the alarm. This half
     // proves 19c ran and read a row for the frame, so (b) cannot pass because

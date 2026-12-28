@@ -2820,6 +2820,14 @@ the four evidence tools (`submit_ds_evidence`, `update_with_evidence`,
 `retract_bba`, `unretract_bba`). Before deploying to a server that issues run
 tokens, make sure no delegated run needs those four.
 
+The HTTP twins of three of them ask for `evidence:write` as well, in place of
+`claims:write`: `POST /api/v1/frames/:id/evidence` and `POST
+/api/v1/mass-functions/:id/retract` and `.../unretract`. Before deploying an
+API with that change, run steps 1 to 7 above again if step 7's check does not
+report `0 client(s)`. A token minted with a fixed `scope` list needs
+`evidence:write` added for these routes (`dekg evidence submit` calls the
+first), and a delegated run token does not reach them.
+
 The undo is `reprovision-write-scopes --reverse --manifest <file> --reason
 <text> --apply`. It restores each client's exact prior arrays and its chains
 (by family), and leaves alone (HELD, exit 3) any client whose arrays changed

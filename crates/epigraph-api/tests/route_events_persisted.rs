@@ -17,7 +17,8 @@ mod viewer_fixture;
 use axum::extract::{Path, State};
 use axum::Json;
 use epigraph_api::middleware::bearer::{
-    AuthContext, RequireScopeGroupsWrite, RequireScopeWrite, ViewerExtractor,
+    AuthContext, RequireScopeEvidenceWrite, RequireScopeGroupsWrite, RequireScopeWrite,
+    ViewerExtractor,
 };
 use epigraph_api::routes::belief::{create_frame, submit_evidence};
 use epigraph_api::routes::community::create_community;
@@ -132,7 +133,7 @@ async fn submit_evidence_persists_evidence_submitted(pool: PgPool) {
         .await
         .expect("resolve caller");
     let (_, Json(resp)) = submit_evidence(
-        RequireScopeWrite(auth(caller, "claims:write")),
+        RequireScopeEvidenceWrite(auth(caller, "evidence:write")),
         ViewerExtractor(viewer),
         State(state.clone()),
         Path(frame),
@@ -347,7 +348,7 @@ async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool)
             .await
             .expect("resolve caller");
         let _ = submit_evidence(
-            RequireScopeWrite(auth(caller, "claims:write")),
+            RequireScopeEvidenceWrite(auth(caller, "evidence:write")),
             ViewerExtractor(viewer),
             State(state.clone()),
             Path(frame),
@@ -412,7 +413,7 @@ async fn contradiction_predicted_ignores_a_retired_edge(pool: PgPool) {
             .await
             .expect("resolve caller");
         let _ = submit_evidence(
-            RequireScopeWrite(auth(caller, "claims:write")),
+            RequireScopeEvidenceWrite(auth(caller, "evidence:write")),
             ViewerExtractor(viewer),
             State(state.clone()),
             Path(frame),

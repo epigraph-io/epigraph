@@ -53,12 +53,10 @@ const WRITE: Http = Http::AnyOf(&["claims:write"]);
 const ADMIN: Http = Http::AnyOf(&["claims:admin"]);
 const EDGES: Http = Http::AnyOf(&["edges:write"]);
 const EVIDENCE: Http = Http::AnyOf(&["evidence:write", "evidence:submit"]);
+const BELIEF_EVIDENCE: Http = Http::AnyOf(&["evidence:write"]);
 const GROUPS_READ: Http = Http::AnyOf(&["groups:read"]);
 const GROUPS: Http = Http::AnyOf(&["groups:write"]);
 const AGENTS: Http = Http::AnyOf(&["agents:write"]);
-
-const BELIEF_EVIDENCE: &str =
-    "by operator ruling, the MCP tools that write or withdraw belief evidence ask for evidence:write while their routes ask for claims:write (backlog c2dbcf27)";
 
 const fn same(tool: &'static str, route: &'static str, http: Http) -> Twin {
     Twin {
@@ -209,12 +207,11 @@ pub const TWINS: &[Twin] = &[
     same("link_agent_identity", "POST /api/v1/admin/agents/:id/identity-links", ADMIN),
     same("unlink_agent_identity", "DELETE /api/v1/admin/agents/:id/identity-links/:link_id", ADMIN),
     same("retire_match_candidate", "POST /api/v1/match_candidates/:id/decide", Http::ForAct("claims:admin", &["claims:write"])),
-    // DELIBERATE, by operator ruling (backlog c2dbcf27): these three routes ask
-    // for claims:write and the MCP evidence tools for evidence:write. Do not
-    // align either side with the other without a new ruling.
-    set("submit_ds_evidence", "POST /api/v1/frames/:id/evidence", WRITE, "evidence:write", BELIEF_EVIDENCE),
-    set("retract_bba", "POST /api/v1/mass-functions/:id/retract", WRITE, "evidence:write", BELIEF_EVIDENCE),
-    set("unretract_bba", "POST /api/v1/mass-functions/:id/unretract", WRITE, "evidence:write", BELIEF_EVIDENCE),
+    // Filing, retracting and restoring belief evidence asks for evidence:write
+    // on both transports.
+    same("submit_ds_evidence", "POST /api/v1/frames/:id/evidence", BELIEF_EVIDENCE),
+    same("retract_bba", "POST /api/v1/mass-functions/:id/retract", BELIEF_EVIDENCE),
+    same("unretract_bba", "POST /api/v1/mass-functions/:id/unretract", BELIEF_EVIDENCE),
     set("delete_edge", "DELETE /api/v1/edges/:id", EDGES, "claims:admin", "taking any edge out of force is kept to admins on the tool surface agents hold; patch_edge closes an edge at a chosen time for edges:write"),
     set("set_profile_visibility", "PUT /api/v1/agents/:id", AGENTS, "claims:write", "a self-only setter, at the scope of set_default_group; the route also edits agent records"),
 ];

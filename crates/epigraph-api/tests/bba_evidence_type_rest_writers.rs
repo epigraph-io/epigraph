@@ -110,7 +110,8 @@ async fn post_evidence(addr: &SocketAddr, frame: Uuid, claim: Uuid, agent: Uuid,
     if let Some(et) = et {
         body["evidence_type"] = serde_json::json!(et);
     }
-    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let token =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "evidence:write"], agent);
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/frames/{frame}/evidence"))
         .bearer_auth(&token)

@@ -12,7 +12,7 @@
 //! * 404 for a BBA that does not exist or that the caller cannot read (one
 //!   answer for both);
 //! * 403 for a readable BBA the caller may not retract, and for a token
-//!   without `claims:write`;
+//!   without `evidence:write`;
 //! * 400 for an empty or over-long reason;
 //! * 200 with `status: "retracted"` on the first retraction (one
 //!   `security_events` row, `mass_functions.retract`), and with
@@ -78,13 +78,13 @@ pub struct RetractBbaResponse {
 /// `POST /api/v1/mass-functions/:id/retract`. See the module doc.
 ///
 /// # Errors
-/// 401 without authentication; 403 without `claims:write` or without the
+/// 401 without authentication; 403 without `evidence:write` or without the
 /// authority to retract; 404 for a missing or unreadable BBA; 400 for a bad
 /// reason; 500 on a database failure (nothing is written).
 pub async fn retract_bba(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
+    crate::middleware::bearer::RequireScopeEvidenceWrite(auth): crate::middleware::bearer::RequireScopeEvidenceWrite,
     Path(id): Path<Uuid>,
     Json(body): Json<RetractBbaRequest>,
 ) -> Result<Json<RetractBbaResponse>, ApiError> {
@@ -183,7 +183,7 @@ pub struct UnretractBbaResponse {
 /// function live again (operator ruling R-103), the only way back: a write to
 /// a retracted BBA's key is refused (RT07). Same authority and the same
 /// answers as the retraction (404 missing or unreadable, 403 not the caller's
-/// to un-retract or no `claims:write`, 400 bad reason); 200 with `status:
+/// to un-retract or no `evidence:write`, 400 bad reason); 200 with `status:
 /// "unretracted"` (one `security_events` row, `mass_functions.unretract`,
 /// with the reason) or `"not_retracted"`, which writes nothing. The BBA folds
 /// again with the masses it was retracted with; the claim's cached belief is
@@ -195,7 +195,7 @@ pub struct UnretractBbaResponse {
 pub async fn unretract_bba(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
+    crate::middleware::bearer::RequireScopeEvidenceWrite(auth): crate::middleware::bearer::RequireScopeEvidenceWrite,
     Path(id): Path<Uuid>,
     Json(body): Json<RetractBbaRequest>,
 ) -> Result<Json<UnretractBbaResponse>, ApiError> {

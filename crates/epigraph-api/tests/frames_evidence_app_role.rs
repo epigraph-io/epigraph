@@ -169,7 +169,7 @@ async fn submit(w: &World, agent: Uuid) -> Value {
 /// POST `{0: support, Θ: 1 - support}` at reliability 1.0 as `agent`; insist
 /// on 201.
 async fn submit_support(w: &World, agent: Uuid, support: f64) -> Value {
-    let token = common::mint_token_with_agent(&["claims:write"], agent);
+    let token = common::mint_token_with_agent(&["claims:write", "evidence:write"], agent);
     let resp = reqwest::Client::new()
         .post(format!(
             "http://{}/api/v1/frames/{}/evidence",
@@ -582,7 +582,7 @@ async fn an_owners_submission_on_a_non_owner_frame_keeps_the_binary_truth_cache(
             .await
             .expect("binary_truth")
     };
-    let token = common::mint_token_with_agent(&["claims:write"], w.owner);
+    let token = common::mint_token_with_agent(&["claims:write", "evidence:write"], w.owner);
     let resp = reqwest::Client::new()
         .post(format!("http://{}/api/v1/frames/{binary}/evidence", w.addr))
         .bearer_auth(&token)
