@@ -3449,7 +3449,7 @@ async fn a_wire_that_commits_after_the_replay_is_corrected(pool: PgPool) {
             .await
             .expect("pid");
         // The link is there already: an act on `from` waits for one being written.
-        let edge = refutes(&mut *pool.acquire().await.expect("acquire"), from, to).await;
+        let edge = refutes(&mut pool.acquire().await.expect("acquire"), from, to).await;
         wire_link_on(&mut open, &pool, edge, from, eve, to).await;
         publicize(&pool, &s, eve, &[from])
             .await

@@ -2067,10 +2067,10 @@ async fn paused(pool: &PgPool, way: Way) -> Paused {
     }
 }
 
-/// An edge of the node that comes while a merge of the node is under way: the merge
-/// has the node, so the edge waits for it (544), is stored where the node then is,
-/// and the act does not name it.
-async fn an_edge_written_during_a_merge_waits_for_it(pool: PgPool, way: Way, affiliation: bool) {
+/// An edge of the node that comes while an act on the node is under way: the act has
+/// the node, so the edge waits for it (544), is stored where the node then is, and the
+/// act does not name it.
+async fn an_edge_written_during_an_act_waits_for_it(pool: PgPool, way: Way, affiliation: bool) {
     let w = paused(&pool, way).await;
     let (p, a, claim, team) = (pool.clone(), w.a, w.d.claim, w.team);
     let running = tokio::spawn(async move { act(&p, a, &[claim], team).await });
@@ -2085,16 +2085,12 @@ async fn an_edge_written_during_a_merge_waits_for_it(pool: PgPool, way: Way, aff
             edge(&p, n, (world, "claim"), "AUTHORED", json!({})).await
         }
     });
-    let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while sessions_waiting(&pool).await < 2 {
-        assert!(!late.is_finished(), "the edge did not wait for the merge");
-        assert!(std::time::Instant::now() < by, "nobody waits");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    until_two_wait(&pool, &late).await;
     w.gate.commit().await.expect("go on");
     let report = running.await.expect("the act goes through");
     let late = late.await.expect("the edge");
-    assert_eq!(outcome(&report, w.d.node).0, "merged");
+    let want = if way.merge { "merged" } else { "widened" };
+    assert_eq!(outcome(&report, w.d.node).0, want);
     assert!(!opened(&report).contains(&late), "{report}");
     let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
         .bind(late)
@@ -2103,6 +2099,16 @@ async fn an_edge_written_during_a_merge_waits_for_it(pool: PgPool, way: Way, aff
         .expect("the edge");
     let scope = scope_of(&pool, w.d.node).await;
     assert_eq!(owner, scope.unwrap_or(Uuid::nil()), "where the node is");
+}
+
+/// The act waits at its gate, and the edge of `late` for the act.
+async fn until_two_wait(pool: &PgPool, late: &tokio::task::JoinHandle<Uuid>) {
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while sessions_waiting(pool).await < 2 {
+        assert!(!late.is_finished(), "the edge did not wait for the act");
+        assert!(std::time::Instant::now() < by, "nobody waits");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 async fn sessions_waiting(pool: &PgPool) -> i64 {
@@ -2115,47 +2121,9 @@ async fn sessions_waiting(pool: &PgPool) -> i64 {
     .expect("pg_locks")
 }
 
-/// Edges written and committed between the act's reading of its nodes' edges and
-/// the node's move: the act asks to be retried and has changed nothing; the
-/// retry holds the affiliation and names the authorship it opens.
-async fn an_edge_written_meanwhile_is_not_opened_unseen(pool: PgPool, way: Way, affiliation: bool) {
-    let w = paused(&pool, way).await;
-    let (p, a, claim, team) = (pool.clone(), w.a, w.d.claim, w.team);
-    let running = tokio::spawn(async move { act(&p, a, &[claim], team).await });
-    waiting(&pool).await;
-    let n = (w.d.node, "agent");
-    let late = if affiliation {
-        let by = json!({"prov": "affiliation"});
-        edge(&pool, n, (w.org, "agent"), "AFFILIATED_WITH", by).await
-    } else {
-        edge(&pool, n, (w.world, "claim"), "AUTHORED", json!({})).await
-    };
-    w.gate.commit().await.expect("go on");
-    let ended = running.await;
-    let newcomers: Vec<Uuid> = team.into_iter().collect();
-    let seen = reads(&pool, &newcomers, "edges", &[late]).await;
-    let why = match ended {
-        Ok(report) => panic!("the act went on; newcomers read {seen} of 1: {report}"),
-        Err(e) => e
-            .into_panic()
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_default(),
-    };
-    assert!(why.contains("AGM12") && why.contains("40001"), "{why}");
-    assert_eq!(seen, 0);
-    assert_eq!(scope_of(&pool, w.d.node).await, Some(w.ga));
-
-    let report = act(&pool, w.a, &[w.d.claim], team).await;
-    assert_eq!(outcome(&report, w.d.node).0, "widened");
-    let seen = reads(&pool, &newcomers, "edges", &[late]).await;
-    assert_eq!(seen, i64::from(!affiliation), "{report}");
-    assert_eq!(opened(&report).contains(&late), !affiliation, "{report}");
-}
-
-/// An edge with a node of another group is read by those in both groups. Once
-/// the author is public it would be read by the other group alone: written
-/// during the act, it is a retry, and the retry holds it.
+/// An edge with a node of another group is read by those in both groups. Written while
+/// the act makes the author public, it waits, and is then read by the other group, as
+/// every edge of a public author with one of its nodes is.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_publicize_in_place_sees_a_late_edge_to_another_group(pool: PgPool) {
     let way = Way {
@@ -2168,22 +2136,19 @@ async fn a_publicize_in_place_sees_a_late_edge_to_another_group(pool: PgPool) {
     let (p, a, claim) = (pool.clone(), w.a, w.d.claim);
     let running = tokio::spawn(async move { publicize(&p, a, &[claim]).await });
     waiting(&pool).await;
-    let late = edge(
-        &pool,
-        (w.d.node, "agent"),
-        (org, "agent"),
-        "AFFILIATED_WITH",
-        json!({}),
-    )
-    .await;
+    let (p, node) = (pool.clone(), w.d.node);
+    let late = tokio::spawn(async move {
+        let (node, org) = ((node, "agent"), (org, "agent"));
+        edge(&p, node, org, "AFFILIATED_WITH", json!({})).await
+    });
+    until_two_wait(&pool, &late).await;
     w.gate.commit().await.expect("go on");
-    let went_on = running.await.is_ok();
-    assert_eq!(reads(&pool, &[gh], "edges", &[late]).await, 0);
-    assert!(!went_on, "the act asks to be retried");
-    let report = publicize(&pool, w.a, &[w.d.claim]).await;
+    let report = running.await.expect("the act goes through");
+    let late = late.await.expect("the edge");
     assert_eq!(outcome(&report, w.d.node).0, "widened");
-    assert_eq!(reads(&pool, &[gh], "edges", &[late]).await, 0);
-    assert_eq!(reads(&pool, &[w.ga, gh], "edges", &[late]).await, 1);
+    assert!(!opened(&report).contains(&late), "{report}");
+    assert_eq!(reads(&pool, &[w.ga], "edges", &[late]).await, 0);
+    assert_eq!(reads(&pool, &[gh], "edges", &[late]).await, 1);
 }
 
 /// The other order: an edge whose insert read the node in its old group and that is
@@ -2235,20 +2200,12 @@ macro_rules! meanwhile {
         #[sqlx::test(migrations = "../../migrations")]
         async fn $edge(pool: PgPool) {
             let way = Way { share: $share, merge: $merge };
-            if way.merge {
-                an_edge_written_during_a_merge_waits_for_it(pool, way, true).await;
-            } else {
-                an_edge_written_meanwhile_is_not_opened_unseen(pool, way, true).await;
-            }
+            an_edge_written_during_an_act_waits_for_it(pool, way, true).await;
         }
         #[sqlx::test(migrations = "../../migrations")]
         async fn $edge2(pool: PgPool) {
             let way = Way { share: $share, merge: $merge };
-            if way.merge {
-                an_edge_written_during_a_merge_waits_for_it(pool, way, false).await;
-            } else {
-                an_edge_written_meanwhile_is_not_opened_unseen(pool, way, false).await;
-            }
+            an_edge_written_during_an_act_waits_for_it(pool, way, false).await;
         }
         #[sqlx::test(migrations = "../../migrations")]
         async fn $after(pool: PgPool) {

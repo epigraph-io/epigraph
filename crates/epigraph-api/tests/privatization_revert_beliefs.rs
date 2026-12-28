@@ -137,8 +137,26 @@ async fn wire_stored_link(
     source: Uuid,
     target: Uuid,
 ) {
-    let edge = refutes(&mut *pool.acquire().await.expect("acquire"), source, target).await;
+    let edge = refutes(&mut pool.acquire().await.expect("acquire"), source, target).await;
     derive(conn, pool, agent, edge, source, target).await;
+}
+
+/// Until a session of this database waits for a lock.
+async fn someone_waits(pool: &PgPool) {
+    for _ in 0..1500 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("waiters");
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nobody waits for a lock");
 }
 
 async fn refutes(conn: &mut PgConnection, source: Uuid, target: Uuid) -> Uuid {
@@ -902,8 +920,8 @@ async fn a_revert_judges_a_compounds_cache(pool: PgPool) {
 }
 
 /// The replay follows a revert up as it does a publicize: an edge wired before
-/// it and committed after it ends on the value the claim has now, the recorded
-/// batches are answered once, and none names a claim.
+/// it, whose writer the revert waits for, ends on the value the claim has now, the
+/// recorded batches are answered once, and none names a claim.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_replay_follows_a_revert_up(pool: PgPool) {
     let scoped = fx::scoped(&pool).await;
@@ -921,9 +939,13 @@ async fn the_replay_follows_a_revert_up(pool: PgPool) {
             refold(&pool, x).await;
         }
         let mut open = pool.begin().await.expect("begin");
-        wire_stored_link(&mut open, &pool, agent, x, late).await;
-        revert(&pool, &world, &scoped, plan, &[x, other], 1).await;
-        open.commit().await.expect("commit the wire");
+        wire(&mut open, &pool, agent, x, late).await;
+        let commit = async {
+            someone_waits(&pool).await;
+            open.commit().await.expect("commit the wire");
+        };
+        let batch = [x, other];
+        tokio::join!(revert(&pool, &world, &scoped, plan, &batch, 1), commit);
 
         let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
             "SELECT id, details FROM security_events \
