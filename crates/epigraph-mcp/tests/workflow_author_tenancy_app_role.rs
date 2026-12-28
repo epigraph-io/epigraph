@@ -1307,7 +1307,8 @@ async fn a_public_workflow_credits_no_agent_it_did_not_make(pool: PgPool) {
 
 /// The public node an earlier workflow made under the derived key stays the
 /// author, also after a rename. Each part of what shows that a workflow made it
-/// is needed.
+/// is needed, and what is private counts for nobody, not even a member of its
+/// group, as the caller is here.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_earlier_workflows_public_author_is_kept_by_its_marks(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -1318,6 +1319,7 @@ async fn an_earlier_workflows_public_author_is_kept_by_its_marks(pool: PgPool) {
             sqlx::raw_sql(&format!(
                 "SET session_replication_role = replica; {}; RESET session_replication_role;",
                 sql.replace("$1", &format!("'{node}'"))
+                    .replace("$2", &who.1.to_string())
             ))
             .execute(&pool)
             .await
@@ -1356,14 +1358,19 @@ async fn an_earlier_workflows_public_author_is_kept_by_its_marks(pool: PgPool) {
         ),
         (
             "credited in private only",
-            "UPDATE edges SET visibility = 'group', owner_group_id = (SELECT min(group_id::text)::uuid \
-               FROM group_memberships) WHERE source_id = $1",
+            "UPDATE edges SET visibility = 'group', owner_group_id = '$2' WHERE source_id = $1",
+            false,
+        ),
+        (
+            "of a workflow whose link to its claims is private",
+            "UPDATE edges SET visibility = 'group', owner_group_id = '$2' \
+              WHERE relationship = 'executes' AND target_id IN \
+               (SELECT target_id FROM edges WHERE source_id = $1)",
             false,
         ),
         (
             "of a workflow that is private now",
-            "UPDATE workflows SET visibility = 'group', owner_group_id = (SELECT min(group_id::text)::uuid \
-               FROM group_memberships) WHERE id IN \
+            "UPDATE workflows SET visibility = 'group', owner_group_id = '$2' WHERE id IN \
                (SELECT x.source_id FROM edges x JOIN edges e ON e.target_id = x.target_id \
                  WHERE e.source_id = $1 AND x.relationship = 'executes')",
             false,
