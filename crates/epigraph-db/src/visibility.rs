@@ -538,7 +538,8 @@ impl Viewer {
     /// directions: a public row is served, and a group-private row is absent.
     ///
     /// Call sites are pinned: `epigraph-api`'s `tests/guest_public_reads.rs`
-    /// fails when this constructor is called outside the guest route module.
+    /// fails when this constructor is called outside the guest route module and
+    /// the one lookup it names.
     #[must_use]
     pub fn public_only() -> Self {
         Viewer {
