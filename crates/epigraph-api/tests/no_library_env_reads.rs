@@ -46,6 +46,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // The settings pattern itself: a typed setting's `from_env`, called once
     // by bin/server.rs.
     ("serving.rs", "from_env", "settings pattern"),
+    ("tls.rs", "from_env", "settings pattern"),
     ("security/rate_limit.rs", "from_env", "settings pattern"),
     ("oauth/redirect.rs", "from_env", "settings pattern"),
     ("oauth/run_token.rs", "from_env", "settings pattern"),
