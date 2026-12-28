@@ -865,6 +865,47 @@ mod tests {
         assert_eq!(outcome, Outcome::default());
     }
 
+    /// A claim that waits for review, or was rejected, is not sent to the model,
+    /// and one put back into review while the model answers gets no edge.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_claim_that_is_not_committed_is_neither_sent_nor_linked(pool: PgPool) {
+        let candidates = pairs(&pool, 3).await;
+        let (server, api) = api_answering(201).await;
+        set_review_state(&pool, candidates[0].source_id, "candidate").await;
+        set_review_state(&pool, candidates[1].target_id, "rejected").await;
+        let budget = RateLimitBudget::default();
+        let llm = Script {
+            changes: Some((pool.clone(), candidates[2].target_id, Change::Uncommit)),
+            ..Script::default()
+        };
+        let outcome = classify_and_submit(&pool, &llm, &budget, Some(&api), &candidates)
+            .await
+            .unwrap();
+        let prompts = llm.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1);
+        for (text, sent) in [("left 0", false), ("right 1", false), ("left 2", true)] {
+            assert_eq!(prompts[0].contains(text), sent, "{text}");
+        }
+        assert_eq!(outcome, Outcome::default());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Put `claim` in the review state `state`, as a stage or a decision leaves it.
+    async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+        sqlx::raw_sql(&format!(
+            "SET session_replication_role = replica; \
+             UPDATE claims SET candidate_state = '{state}', \
+                    candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                    candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                    candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+              WHERE id = '{claim}'; \
+             RESET session_replication_role;"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     async fn retire(pool: &PgPool, claim: Uuid) {
         sqlx::query("UPDATE claims SET is_current = false, embedding = NULL WHERE id = $1")
             .bind(claim)
@@ -873,12 +914,17 @@ mod tests {
             .unwrap();
     }
 
+    enum Change {
+        Retire,
+        Uncommit,
+    }
+
     /// Confirms the first pair of every batch, after `limited` rate limits, and
-    /// retires a claim while it answers its last call.
+    /// changes a claim while it answers its last call.
     #[derive(Default)]
     struct Script {
         limited: usize,
-        retires: Option<(PgPool, Uuid)>,
+        changes: Option<(PgPool, Uuid, Change)>,
         prompts: std::sync::Mutex<Vec<String>>,
     }
 
@@ -904,8 +950,12 @@ mod tests {
                     retry_after_secs: 60,
                 });
             }
-            if let Some((pool, claim)) = &self.retires {
-                retire(pool, *claim).await;
+            match &self.changes {
+                Some((pool, claim, Change::Retire)) => retire(pool, *claim).await,
+                Some((pool, claim, Change::Uncommit)) => {
+                    set_review_state(pool, *claim, "candidate").await;
+                }
+                None => {}
             }
             Ok(confirms_first_pair())
         }
@@ -984,7 +1034,7 @@ mod tests {
         let candidates = pairs(&pool, 1).await;
         let (server, api) = api_answering(201).await;
         let llm = Script {
-            retires: Some((pool.clone(), candidates[0].target_id)),
+            changes: Some((pool.clone(), candidates[0].target_id, Change::Retire)),
             ..Script::default()
         };
         let budget = RateLimitBudget::default();
