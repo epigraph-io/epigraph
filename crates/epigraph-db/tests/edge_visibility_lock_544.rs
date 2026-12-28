@@ -19,7 +19,7 @@ mod fixture;
 
 use epigraph_core::lock_conflict::AUDIENCE_CHANGE_BUSY_RETRY;
 use epigraph_core::ClaimId;
-use epigraph_db::{ClaimRepository, DedupRevert};
+use epigraph_db::{ClaimRepository, DedupRevert, EdgeRepository, WorkflowRepository};
 use migration_lock::release_migration_lock;
 use sqlx::{Executor, PgConnection, PgPool};
 use std::time::Duration;
@@ -716,6 +716,58 @@ async fn a_re_point_and_an_act_on_the_new_end(pool: PgPool) {
     assert!(is.starts_with("group"), "{is}");
 }
 
+/// The writer of an `executes` link holds the step's lineage key when its INSERT locks
+/// the step. An evolve that waits for that key holds the step's row no longer, so the
+/// link is written, and the evolve goes on after it. Mutation: let
+/// `lock_step_lineage_for_evolve` wait for the key inside its turn.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_that_waits_for_the_lineage_does_not_hold_the_step(pool: PgPool) {
+    let p = person(&pool, "544-evolve").await;
+    let ends = one_of_each(&pool, &p).await;
+    let of = |ty: &str| ends.iter().find(|e| e.0 == ty).expect("an end").2;
+    let (plan, step) = (of("workflow"), of("claim"));
+    let mut writer = pool.begin().await.expect("begin");
+    WorkflowRepository::lock_step_lineage_shared(&mut writer, step)
+        .await
+        .expect("the key, as the writer of the link takes it first");
+    let mut evolve = pool.acquire().await.expect("acquire").detach();
+    let (pid_w, pid_e) = (backend(&mut writer).await, backend(&mut evolve).await);
+    let task = tokio::spawn(async move {
+        evolve.execute("BEGIN").await.expect("begin");
+        let out = WorkflowRepository::lock_step_lineage_for_evolve(&mut evolve, step).await;
+        let holds: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks \
+              WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted",
+        )
+        .fetch_one(&mut evolve)
+        .await
+        .expect("the evolve's keys");
+        (out.map_err(|e| e.to_string()), holds)
+    });
+    assert!(
+        blocked(&pool, &task, pid_e, pid_w).await,
+        "the evolve waits"
+    );
+    EdgeRepository::create_signed_conn(
+        &mut writer,
+        None,
+        plan,
+        "workflow",
+        step,
+        "claim",
+        "executes",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the link is written while the evolve waits");
+    writer.commit().await.expect("commit");
+    let (out, holds) = task.await.expect("join");
+    assert_eq!(out, Ok(true), "the evolve goes on");
+    assert_eq!(holds, 1, "with the lineage's key");
+}
+
 /// What moves a claim's links onto another claim waits for the claims at their other
 /// ends before it holds a link: an act that has such a claim writes its links next.
 /// Mutation: leave `lock_claims_of_links_conn` out of any of the three.
@@ -1094,10 +1146,10 @@ async fn a_change_of_audience_gives_up_on_a_long_writer_of_links(pool: PgPool) {
     let p = person(&pool, "544-long").await;
     let to = person(&pool, "544-long-to").await.team;
     let ends = one_of_each(&pool, &p).await;
-    let author = ends.iter().find(|e| e.0 == "agent").expect("an author").2;
+    let paper = ends.iter().find(|e| e.0 == "paper").expect("a paper").2;
     let mut link = pool.begin().await.expect("begin");
-    sqlx::query("SELECT 1 FROM agents WHERE id = $1 FOR KEY SHARE")
-        .bind(author)
+    sqlx::query("SELECT 1 FROM papers WHERE id = $1 FOR KEY SHARE")
+        .bind(paper)
         .execute(&mut *link)
         .await
         .expect("what a link holds");
@@ -1111,8 +1163,8 @@ async fn a_change_of_audience_gives_up_on_a_long_writer_of_links(pool: PgPool) {
         let from = std::time::Instant::now();
         let e = tokio::time::timeout(
             Duration::from_secs(60),
-            sqlx::query("UPDATE agents SET scope_group_id = $2 WHERE id = $1")
-                .bind(author)
+            sqlx::query("UPDATE papers SET owner_group_id = $2 WHERE id = $1")
+                .bind(paper)
                 .bind(to)
                 .execute(&mut *change),
         )
@@ -1132,8 +1184,8 @@ async fn a_change_of_audience_gives_up_on_a_long_writer_of_links(pool: PgPool) {
     }
     link.rollback().await.expect("rollback");
     let mut change = pool.begin().await.expect("begin");
-    sqlx::query("UPDATE agents SET scope_group_id = $2 WHERE id = $1")
-        .bind(author)
+    sqlx::query("UPDATE papers SET owner_group_id = $2 WHERE id = $1")
+        .bind(paper)
         .bind(to)
         .execute(&mut *change)
         .await

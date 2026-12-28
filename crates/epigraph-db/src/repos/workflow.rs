@@ -1311,8 +1311,8 @@ impl WorkflowRepository {
     /// edge committed between that read and the evolve's commit was not
     /// gated: the evolve changed what the newly attached workflow resolves to
     /// without authority over it. Locking the parent's row alone does not
-    /// close that, because inserting an edge takes no lock on the claim it
-    /// targets. So every `executes` writer takes the same advisory key in
+    /// close that, because an edge onto another member of the lineage does not
+    /// touch it. So every `executes` writer takes the same advisory key in
     /// SHARE mode before its INSERT ([`Self::lock_step_lineage_shared`], from
     /// `EdgeRepository`'s connection writers), and a gate that reads its set
     /// after this lock sees every such edge that committed, or waits for the
@@ -1330,29 +1330,61 @@ impl WorkflowRepository {
     /// takes the new one ([`Self::lock_step_lineage_shared`]) before it
     /// inserts.
     ///
+    /// It never waits for the key while it holds the row. A writer of an
+    /// `executes` edge holds the key when its INSERT locks the edge's ends
+    /// `FOR KEY SHARE` (migration 544), the parent's row among them, so the two
+    /// would deadlock. When the key is taken, the row is given back, the key
+    /// waited for and given back too, and both are asked for again.
+    ///
     /// # Errors
     /// Returns `DbError` if a query fails.
     pub async fn lock_step_lineage_for_evolve(
         conn: &mut sqlx::PgConnection,
         parent: Uuid,
     ) -> Result<bool, DbError> {
-        let key: Option<Uuid> = sqlx::query_scalar(
+        use sqlx::Acquire;
+        loop {
+            let mut turn = conn.begin().await?;
+            let Some(key) = Self::lock_evolved_step(&mut turn, parent).await? else {
+                turn.rollback().await?;
+                return Ok(false);
+            };
+            let taken: bool = sqlx::query_scalar(
+                "SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))",
+            )
+            .bind(STEP_LINEAGE_LOCK)
+            .bind(key)
+            .fetch_one(&mut *turn)
+            .await?;
+            if taken {
+                turn.commit().await?;
+                return Ok(true);
+            }
+            turn.rollback().await?;
+            let mut wait = conn.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
+                .bind(STEP_LINEAGE_LOCK)
+                .bind(key)
+                .execute(&mut *wait)
+                .await?;
+            wait.rollback().await?;
+        }
+    }
+
+    /// Lock the row of the step an evolve starts from, and return its lineage's
+    /// key; `None` when this session does not find the row.
+    async fn lock_evolved_step(
+        conn: &mut sqlx::PgConnection,
+        parent: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        Ok(sqlx::query_scalar(
             "-- VISIBILITY-EXEMPT: WRITE path. The evolve's own lock of the parent it is about to \
              evolve, on the caller-stamped write transaction; returns the lineage key only.\n\
              SELECT COALESCE(c.step_lineage_id, c.id) FROM claims c WHERE c.id = $1 FOR UPDATE",
         )
         .bind(parent)
         .fetch_optional(&mut *conn)
-        .await?;
-        let Some(key) = key else {
-            return Ok(false);
-        };
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
-            .bind(STEP_LINEAGE_LOCK)
-            .bind(key)
-            .execute(&mut *conn)
-            .await?;
-        Ok(true)
+        .await?)
     }
 
     /// Take the advisory lock of the step lineage `claim_id` belongs to

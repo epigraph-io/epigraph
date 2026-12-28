@@ -954,8 +954,9 @@ async fn a_claim_no_workflow_executes_is_unaffected(pool: PgPool) {
 // An `executes` edge in flight (backlog bf2e9aa6)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Whether a backend of this test's database is waiting on an advisory lock,
-/// polled until one is or `task` finishes (deadline 30 s).
+/// Whether a backend of this test's database is waiting for a lock (the
+/// lineage's, or the step's row, which an open link to it holds: 544), polled
+/// until one is or `task` finishes (deadline 30 s).
 async fn evolve_waits_on_the_lineage_lock<T>(
     pool: &PgPool,
     task: &tokio::task::JoinHandle<T>,
@@ -965,7 +966,7 @@ async fn evolve_waits_on_the_lineage_lock<T>(
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
               WHERE datname = current_database() \
-                AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                AND wait_event_type = 'Lock'",
         )
         .fetch_one(pool)
         .await
