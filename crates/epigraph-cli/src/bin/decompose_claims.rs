@@ -707,6 +707,12 @@ fn resolve_llm_client(
     }
     // Not beyond the end of the token the answers are written with.
     let until = token.and_then(ApiToken::wait_until);
+    if let Some(until) = until {
+        eprintln!(
+            "rate limits: no wait goes on after {}, when the API token is about to end",
+            until.format("%H:%M:%S UTC")
+        );
+    }
     Ok(epigraph_cli::enrichment::rate_limit::create_patient_llm_client(provider, until)?)
 }
 
