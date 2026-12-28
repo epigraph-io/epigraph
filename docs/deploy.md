@@ -3939,7 +3939,10 @@ epigraph-operator reown-reverse --manifest restrict-1.jsonl [--apply]
   `beliefs to refold`). Until then a reader sees the earlier number. When the
   command dies there, or prints `BELIEFS-LEFT` (another writer held a claim for
   15 seconds, say), the replay (`replay_deferred_cascades`) does it, normally
-  within two minutes; nothing has to be run again. A compound that counted a restricted claim goes to full ignorance (0.5) until
+  within two minutes; nothing has to be run again. A stored fold written since
+  the act goes back with its claim. A community's mass override written since is
+  no fold: the reversal holds its claim and names the row and the community. A
+  compound that counted a restricted claim goes to full ignorance (0.5) until
   it is folded again, and the reversal does not bring its number back. A
   `truth_value` set by hand stays.
 - **Not covered (outside the reversal contract)**: `claims.updated_at`. Its

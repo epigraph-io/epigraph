@@ -140,7 +140,8 @@
 //! belief columns, stored folds and divergence records only. A dry run refolds
 //! nothing else, and counts what would be (`beliefs to refold`). A
 //! stored fold, or an edge's BBA, written since on the claim's own tuple follows
-//! the claim back, as a clustering run's row does.
+//! the claim back, as a clustering run's row does. A community's mass override
+//! stored since does not: it is no fold, so its claim is held.
 //!
 //! # What this cannot restore
 //!
@@ -2158,13 +2159,13 @@ async fn reverse_batch(
     // A clustering row written since stands on its claim's tuple and goes back
     // with it (`tables::CLUSTERING_TABLES`), and so does a row a belief recompute
     // wrote anew, which is refolded below.
-    let refolded = tables::refolded_rows(conn, &attached, |k| res.rows.contains_key(k)).await?;
+    let belief_rows = tables::belief_rows(conn, &attached, |k| res.rows.contains_key(k)).await?;
     let follows = |k: &RowKey, a: &Attached| {
         !res.rows.contains_key(k)
             && now.get(&a.claim).is_some_and(|c| {
                 let claim = (c.owner, c.visibility.as_str());
                 tables::follows_its_claim(a, claim)
-                    || (refolded.contains(k) && tables::stands_with_its_claim(a, claim))
+                    || (belief_rows.refolded.contains(k) && tables::stands_with_its_claim(a, claim))
             })
     };
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
@@ -2189,8 +2190,10 @@ async fn reverse_batch(
             None if follows(k, a) => None,
             None if a.tenancy.visibility != "public" => Some(format!(
                 "{} {} is {cur} and was written after the restriction; restoring the claim would \
-                 copy public visibility onto it, so not reversing",
-                k.0, k.1
+                 copy public visibility onto it, so not reversing{}",
+                k.0,
+                k.1,
+                belief_rows.note(k)
             )),
             None => None,
         };

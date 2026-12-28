@@ -475,31 +475,77 @@ pub fn stands_with_its_claim(row: &Attached, (owner, visibility): (Uuid, &str)) 
     row.tenancy.owner == owner && row.tenancy.visibility == visibility
 }
 
+/// The rows of a reversal's claims that no manifest names and belief wrote
+/// ([`belief_rows`]).
+#[derive(Debug, Default)]
+pub struct BeliefRows {
+    /// Those a recompute writes anew: they may go back with their claim.
+    pub refolded: BTreeSet<RowKey>,
+    /// Those that hold a community's own masses (`strategy_used = 'override'`),
+    /// with the community. Such a row is no fold of what the claim holds, so it is
+    /// held like every other row nobody recorded.
+    overrides: BTreeMap<RowKey, Uuid>,
+}
+
+impl BeliefRows {
+    /// What the refusal of an unrecorded row says besides: of an override, whose
+    /// it is and what to do about it.
+    #[must_use]
+    pub fn note(&self, row: &RowKey) -> String {
+        self.overrides
+            .get(row)
+            .map_or_else(String::new, |community| {
+                format!(
+                    " (it holds the masses community {community} set for this frame, no fold of \
+                     the claim's evidence; to reverse, delete this row first: the next \
+                     submission in that community stores it again, for the claim's readers then)"
+                )
+            })
+    }
+}
+
 /// Of the `attached` rows that are not `recorded`, those a belief recompute
 /// writes anew under another key, from what the claim holds anyway: a stored
 /// scoped fold, and the BBA of an edge that IS recorded. A move of claims
 /// refolds them itself (`epigraph_engine::visibility_act`, "The operator
 /// commands"), and so does its replay. A reversal lets one that stands with its
 /// claim ([`stands_with_its_claim`]) go back with it, then refolds it for the
-/// readers the claim has again. Evidence filed since is none of them.
+/// readers the claim has again. Evidence filed since is none of them, and neither
+/// is a community's mass override, which is listed apart.
 ///
 /// # Errors
 /// A failed query.
-pub async fn refolded_rows(
+pub async fn belief_rows(
     conn: &mut PgConnection,
     attached: &Snapshot,
     recorded: impl Fn(&RowKey) -> bool,
-) -> anyhow::Result<BTreeSet<RowKey>> {
-    let new_in = |table: &str| -> Vec<RowKey> {
+) -> anyhow::Result<BeliefRows> {
+    let ids_in = |table: &str| -> Vec<Uuid> {
         (attached.keys().filter(|k| k.0 == table && !recorded(k)))
-            .cloned()
+            .filter_map(|k| Uuid::parse_str(&k.1).ok())
             .collect()
     };
-    let mut found: BTreeSet<RowKey> = new_in("ds_combined_beliefs").into_iter().collect();
-    let bbas: Vec<Uuid> = new_in("mass_functions")
-        .iter()
-        .filter_map(|k| Uuid::parse_str(&k.1).ok())
-        .collect();
+    let mut found = BeliefRows::default();
+    let stored = ids_in("ds_combined_beliefs");
+    if !stored.is_empty() {
+        // As every reader of the column does it, NULL is a fold.
+        let rows: Vec<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, COALESCE(strategy_used, '') = 'override', scope_id \
+               FROM ds_combined_beliefs WHERE id = ANY($1)",
+        )
+        .bind(&stored)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (id, is_override, scope) in rows {
+            let key = ("ds_combined_beliefs".to_string(), id.to_string());
+            if is_override {
+                found.overrides.insert(key, scope.unwrap_or_default());
+            } else {
+                found.refolded.insert(key);
+            }
+        }
+    }
+    let bbas = ids_in("mass_functions");
     if bbas.is_empty() {
         return Ok(found);
     }
@@ -510,7 +556,7 @@ pub async fn refolded_rows(
     .bind(&bbas)
     .fetch_all(&mut *conn)
     .await?;
-    found.extend(
+    found.refolded.extend(
         (of_edges.into_iter())
             .filter(|(_, edge)| recorded(&("edges".to_string(), edge.to_string())))
             .map(|(id, _)| ("mass_functions".to_string(), id.to_string())),

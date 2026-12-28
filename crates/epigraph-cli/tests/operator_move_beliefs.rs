@@ -615,6 +615,138 @@ async fn copy_fed(w: &World, first: Uuid, edge: Uuid, n: i32) -> Vec<Uuid> {
     ids
 }
 
+/// Store on `claim` what community `scope` sets for the frame: its own masses, 0.31
+/// for the claim, as the submission route stores them. Returns the row.
+async fn store_override(w: &World, claim: Uuid, scope: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO ds_combined_beliefs (frame_id, claim_id, scope_type, scope_id, belief, \
+                                          plausibility, strategy_used, pignistic_prob) \
+         VALUES ($1, $2, 'community', $3, 0.2, 0.42, 'override', 0.31) RETURNING id",
+    )
+    .bind(w.frame)
+    .bind(claim)
+    .bind(scope)
+    .fetch_one(&w.pool)
+    .await
+    .expect("store the override")
+}
+
+/// A community that sets its own masses for the frame.
+async fn overriding_community(w: &World) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO communities (name, mass_override) \
+         VALUES ('sets its own ' || gen_random_uuid(), \
+                 jsonb_build_object($1::text, '{\"0\": 0.2, \"0,1\": 0.22, \"1\": 0.58}'::jsonb)) \
+         RETURNING id",
+    )
+    .bind(w.frame.to_string())
+    .fetch_one(&w.pool)
+    .await
+    .expect("seed the community")
+}
+
+/// Owner, visibility and value of the stored row `id`.
+async fn stored_row(w: &World, id: Uuid) -> (Uuid, String, f64) {
+    sqlx::query_as(
+        "SELECT owner_group_id, visibility::text, pignistic_prob FROM ds_combined_beliefs \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&w.pool)
+    .await
+    .expect("the stored row")
+}
+
+/// A community's masses stored on a claim after it moved are the community's, for
+/// the readers the claim has now. The reversal does not give them to others: it
+/// holds the claim, and names the row and the community. With the row gone the
+/// claim goes back. A fold stored after the move does not hold its claim.
+async fn an_override_stored_since_holds(pool: PgPool, act: Move) {
+    let w = world(pool).await;
+    let held = claim(&w, "gets an override", act == Move::Restrict).await;
+    let free = claim(&w, "gets a fold", act == Move::Restrict).await;
+    let manifest = apply(&w, act, &[held, free], 500).await;
+    let community = overriding_community(&w).await;
+    let row = store_override(&w, held, community).await;
+    store_global(&w, free).await;
+    let was = stored_row(&w, row).await;
+    assert_eq!((was.0, was.1.as_str()), (act.to(&w), "group"), "PREMISE");
+
+    let url = fixture::database_url_for(&w.pool).await;
+    let out = Command::new(BIN)
+        .args(["reown-reverse", "--apply", "--manifest"])
+        .arg(&manifest)
+        .env("RUST_LOG", "warn")
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .env("EPIGRAPH_OPERATOR_MAINTENANCE_DSN", &url)
+        .output()
+        .expect("spawn epigraph-operator");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "a claim is held: {said}");
+    assert_eq!(group_of(&w, held).await, Some(act.to(&w)), "it stays");
+    assert_eq!(stored_row(&w, row).await, was, "and so does the override");
+    assert_eq!(group_of(&w, free).await, act.from(&w), "a fold goes back");
+    let line = (said.lines())
+        .find(|l| l.contains(&held.to_string()) && l.contains(&row.to_string()))
+        .unwrap_or_else(|| panic!("the refusal names claim and row: {said}"));
+    assert!(line.contains(&community.to_string()), "{line}");
+    assert!(line.contains("delete this row first"), "{line}");
+
+    sqlx::query("DELETE FROM ds_combined_beliefs WHERE id = $1")
+        .bind(row)
+        .execute(&w.pool)
+        .await
+        .expect("as the refusal says");
+    reverse(&w, act, &manifest, &[held]).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_stored_since_the_restriction_holds_its_claim(pool: PgPool) {
+    an_override_stored_since_holds(pool, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_stored_since_the_regroup_holds_its_claim(pool: PgPool) {
+    an_override_stored_since_holds(pool, Move::Regroup).await;
+}
+
+/// An override that stood before the move goes with its claim and comes back to
+/// exactly the readers it had. The refold of the claim, whose feeder stays behind
+/// or leaves, writes its folds anew and not the override.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_override_from_before_the_move_comes_back_as_it_was(pool: PgPool) {
+    let w = world(pool).await;
+    for act in [Move::Restrict, Move::Regroup] {
+        let moved = claim(&w, &format!("{act:?} moves"), act == Move::Restrict).await;
+        let other = claim(&w, &format!("{act:?} feeds it"), act == Move::Restrict).await;
+        feed(&w, other, moved, 0.5).await;
+        store_global(&w, moved).await;
+        let community = overriding_community(&w).await;
+        let row = store_override(&w, moved, community).await;
+        let was = stored_row(&w, row).await;
+        // For a restriction the feeder moves first, so `moved` is refolded as a
+        // claim that stays, and then moves itself.
+        let mut manifests = Vec::new();
+        if act == Move::Restrict {
+            manifests.push(apply(&w, act, &[other], 500).await);
+            expect(&w, moved, ALONE, "its feeder left").await;
+            assert_eq!(stored_row(&w, row).await, was, "{act:?}: a refold only");
+        }
+        manifests.push(apply(&w, act, &[moved], 500).await);
+        assert_eq!(
+            stored_row(&w, row).await,
+            (act.to(&w), "group".to_string(), 0.31),
+            "{act:?}: it follows its claim, unchanged"
+        );
+        for m in manifests.iter().rev() {
+            assert!(reverse_what_may(&w, m).await, "{act:?}: none is held");
+        }
+        expect(&w, moved, FED, "PREMISE: refolded again").await;
+        assert_eq!(stored_row(&w, row).await, was, "{act:?}: as it was");
+    }
+}
+
 /// More claims fed by the restricted one than one transaction refolds (250). With
 /// no evidence but its edge, each goes to full ignorance (0.5), and has its number
 /// again after the reversal.

@@ -2748,13 +2748,13 @@ async fn reverse_batch(
     // A clustering row written since stands on its claim's tuple and goes back
     // with it (`tables::CLUSTERING_TABLES`), and so does a row a belief recompute
     // wrote anew, which is refolded below.
-    let refolded = tables::refolded_rows(conn, &attached, |k| res.rows.contains_key(k)).await?;
+    let belief_rows = tables::belief_rows(conn, &attached, |k| res.rows.contains_key(k)).await?;
     let follows = |k: &RowKey, a: &Attached| {
         !res.rows.contains_key(k)
             && now.get(&a.claim).is_some_and(|c| {
                 let claim = (c.owner, c.visibility.as_str());
                 tables::follows_its_claim(a, claim)
-                    || (refolded.contains(k) && tables::stands_with_its_claim(a, claim))
+                    || (belief_rows.refolded.contains(k) && tables::stands_with_its_claim(a, claim))
             })
     };
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
@@ -2791,8 +2791,10 @@ async fn reverse_batch(
             None if follows(k, a) => None,
             None => Some(format!(
                 "{} {} is {cur} and was written after the regroup; restoring the claim would \
-                 carry it into the source group, so not reversing",
-                k.0, k.1
+                 carry it into the source group, so not reversing{}",
+                k.0,
+                k.1,
+                belief_rows.note(k)
             )),
         };
         if let Some(why) = why {
