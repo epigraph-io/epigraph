@@ -920,8 +920,11 @@ async fn a_revert_judges_a_compounds_cache(pool: PgPool) {
 }
 
 /// The replay follows a revert up as it does a publicize: an edge wired before
-/// it, whose writer the revert waits for, ends on the value the claim has now, the
-/// recorded batches are answered once, and none names a claim.
+/// it, whose writer the revert waits for, is public after it and gives its target
+/// the value the claim has now, the recorded batches are answered once, and none
+/// names a claim. (A claim nobody changed keeps its value and what it gives, so the
+/// walk does not visit its link's target: `visibility_act`, "The revert of a
+/// privatization plan".)
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_replay_follows_a_revert_up(pool: PgPool) {
     let scoped = fx::scoped(&pool).await;
@@ -974,11 +977,23 @@ async fn the_replay_follows_a_revert_up(pool: PgPool) {
         assert_eq!(moved, batches, "each batch's own claims");
         let first = replay(&pool).await;
         ran.push((first.applied, replay(&pool).await.pending));
-        read.push(numbers(&pool, late).await);
+        let link: String = sqlx::query_scalar("SELECT visibility FROM edges WHERE source_id = $1")
+            .bind(x)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        assert_eq!(link, "public", "{t:?}: the link follows its ends");
+        if t.is_some() {
+            let replayed = numbers(&pool, late).await;
+            refold(&pool, late).await;
+            let fresh = numbers(&pool, late).await;
+            read.push((t, replayed, (fresh.0, fresh.1, fresh.2, replayed.3)));
+        }
     }
     assert_eq!(ran, [(2, 0); 3], "each batch is answered once");
-    for (t, n) in WORLDS.iter().zip(&read).skip(1) {
-        assert!(same(n, &read[0]), "{t:?}: {n:?}, not {:?}", read[0]);
+    for (t, replayed, fresh) in &read {
+        assert!(same(replayed, fresh), "{t:?}: {replayed:?}, not {fresh:?}");
+        assert!(same(replayed, &read[0].1), "{t:?}: {replayed:?} tells");
     }
 }
 
