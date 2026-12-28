@@ -891,3 +891,85 @@ async fn an_elevated_viewer_sees_an_unnamed_human_named(pool: PgPool) {
         "an elevated session's stamped read names every human"
     );
 }
+
+/// Migration 538: an elevated session reads the event about another person's
+/// private claim, and still neither another agent's `tool.invoked` row nor an
+/// `edge.*` row whose edge is gone. It inserts no `learning_events` row (the
+/// challenge write that row would accompany is refused it as well).
+///
+/// The reads are plain `SELECT`s as `epigraph_app`, so only the policies answer.
+///
+/// Verified to fail with `events_elevated_read` dropped (the foreign claim's
+/// event is not read), with `events_session_kind` dropped (the other three rows
+/// are) and with `learning_events_elevated_no_insert` dropped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn elevation_widens_the_event_log_by_claim_and_not_by_actor(pool: PgPool) {
+    use epigraph_db::EventRepository;
+    use std::collections::BTreeSet;
+
+    let p = holder(&pool, "events-p", 8).await;
+    let (b, b_group) = fixture::seed_agent_with_group(&pool, "events-b").await;
+    let theirs = fixture::seed_group_claim(&pool, b, b_group, "B's private row").await;
+    let mut ids = Vec::new();
+    for (kind, actor, payload) in [
+        (
+            "claim.created",
+            b,
+            serde_json::json!({ "claim_id": theirs }),
+        ),
+        ("tool.invoked", b, serde_json::json!({ "tool": "recall" })),
+        (
+            "tool.invoked",
+            p.person,
+            serde_json::json!({ "tool": "recall" }),
+        ),
+        (
+            "edge.deleted",
+            b,
+            serde_json::json!({ "edge_id": Uuid::new_v4() }),
+        ),
+    ] {
+        ids.push(
+            EventRepository::insert(&pool, kind, Some(actor), &payload)
+                .await
+                .expect("seed event"),
+        );
+    }
+    let app = app_scoped(&pool, SessionGucMode::Session).await;
+    let plain = resolve(&app, p.person, None, p.family).await;
+    assert!(!plain.is_elevated(), "CALIBRATION");
+    let live = session(&pool, &p, "grant").await;
+    let v = resolve(&app, p.person, Some(live), p.family).await;
+    assert!(v.is_elevated(), "CALIBRATION");
+
+    for (viewer, want) in [(&plain, vec![ids[2]]), (&v, vec![ids[0], ids[2]])] {
+        let mut read = app.read_as(viewer).await.expect("read_as");
+        let got: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM events WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&mut *read)
+            .await
+            .expect("read events");
+        read.commit().await.expect("close the read");
+        assert_eq!(
+            got.into_iter().collect::<BTreeSet<_>>(),
+            want.into_iter().collect::<BTreeSet<_>>(),
+            "elevated: {}",
+            viewer.is_elevated()
+        );
+    }
+
+    let mut conn = app.acquire_as(&v).await.expect("acquire_as");
+    let refused = sqlx::query(
+        "INSERT INTO learning_events (challenge_id, resolution, lesson) \
+         VALUES (gen_random_uuid(), 'x', 'y')",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect_err("an elevated session writes nothing");
+    let refused = refused.as_database_error().expect("a database error");
+    assert_eq!(refused.code().as_deref(), Some("42501"), "{refused}");
+    assert!(
+        refused.message().contains("row-level security"),
+        "{refused}"
+    );
+}

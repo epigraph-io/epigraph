@@ -10,8 +10,10 @@
 mod viewer_fixture;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use epigraph_cli::cross_source_recent::{sweep_seeds, SweepInputs};
+use epigraph_cli::enrichment::rate_limit::RateLimitBudget;
 use epigraph_cli::matching_client::RerankBridgesClient;
 use epigraph_cli::rerank::candidates::CandidatePair;
 use epigraph_cli::rerank::{
@@ -112,6 +114,16 @@ struct Recorder {
     reword_on_first_call: Option<(PgPool, (Uuid, Uuid))>,
     /// Answer the first this many calls with a rate limit instead.
     rate_limited_calls: usize,
+    /// Answer every call but each this many-th, if set, with a rate limit instead.
+    answers_every: Option<usize>,
+    /// Answer every call after this many, if set, with a rate limit instead.
+    rate_limited_after: Option<usize>,
+    /// The wait those rate limits state, 0 for none.
+    stated_secs: u64,
+    /// The waiting time each [`Recorder::config`] allows, 1200 unless set.
+    budget_secs: Option<u64>,
+    /// The waits, on a clock that only notes them.
+    waits: Arc<Mutex<Vec<u64>>>,
     /// Answer the first this many calls in prose instead.
     prose_calls: usize,
     /// What every later call gets in place of an answer.
@@ -141,9 +153,12 @@ impl LlmProvider for Recorder {
         if let (true, Some((pool, claims))) = (call == 1, &self.reword_on_first_call) {
             reword(pool, *claims).await;
         }
-        if call <= self.rate_limited_calls {
+        if call <= self.rate_limited_calls
+            || self.rate_limited_after.is_some_and(|n| call > n)
+            || self.answers_every.is_some_and(|n| call % n != 0)
+        {
             return Err(LlmError::RateLimited {
-                retry_after_secs: 0,
+                retry_after_secs: self.stated_secs,
             });
         }
         if call <= self.prose_calls {
@@ -178,16 +193,30 @@ impl Recorder {
 
     fn start(mut self) -> Arc<Self> {
         self.name = format!("recorder-{}", Uuid::new_v4());
+        self.start_as_named()
+    }
+
+    fn start_as_named(self) -> Arc<Self> {
         let recorder = Arc::new(self);
         register_llm_provider(recorder.clone());
         recorder
     }
 
     fn config(&self) -> RerankConfig {
+        let waits = self.waits.clone();
+        let total = Duration::from_secs(self.budget_secs.unwrap_or(1_200));
         RerankConfig {
             provider: self.name.clone(),
+            rate_limit: RateLimitBudget::with_sleep(total, move |wait| {
+                waits.lock().unwrap().push(wait.as_secs());
+                Box::pin(std::future::ready(()))
+            }),
             ..RerankConfig::default()
         }
+    }
+
+    fn waits(&self) -> Vec<u64> {
+        self.waits.lock().unwrap().clone()
     }
 
     fn prompts(&self) -> Vec<String> {
@@ -394,20 +423,38 @@ async fn the_verifiers_batches_are_one_call_each(pool: PgPool) {
     }
 }
 
-/// The verifier tells a call that failed from an answer without a verdict.
+/// The verifier tells a call that failed from an answer without a verdict, and
+/// from a rate limit it could not wait out, after which it makes no call.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_verifier_reports_a_failed_call(pool: PgPool) {
     let c = corpus(&pool).await;
-    // Limited on the first try and on the one repeat.
-    let model = Recorder::register_with(None, 2);
-    let report = RerankBridgesClient::with_config(pool.clone(), model.config())
-        .verify_reporting(&[c.open])
-        .await
-        .unwrap();
-    assert_eq!((report.model_calls, report.call_failed), (2, true));
     // The verifier names a pair smaller id first.
     let (a, b) = c.open;
-    assert_eq!(report.unanswered, vec![(a.min(b), a.max(b))]);
+    let open = vec![(a.min(b), a.max(b))];
+    let failing = answering(Fault::CallFails);
+    let client = RerankBridgesClient::with_config(pool.clone(), failing.config());
+    let report = client.verify_reporting(&[c.open]).await.unwrap();
+    assert_eq!((report.model_calls, report.call_failed), (1, true));
+    assert_eq!(
+        (report.unanswered, client.rate_limited()),
+        (open.clone(), false)
+    );
+
+    let limited = Recorder {
+        rate_limited_calls: 2,
+        budget_secs: Some(50),
+        ..Recorder::default()
+    }
+    .start();
+    let client = RerankBridgesClient::with_config(pool.clone(), limited.config());
+    for calls in [2, 0] {
+        let report = client.verify_reporting(&[c.open]).await.unwrap();
+        assert_eq!((report.model_calls, report.call_failed), (calls, false));
+        assert_eq!(
+            (report.unanswered, client.rate_limited()),
+            (open.clone(), true)
+        );
+    }
 }
 
 /// Two verifiers are the same when they put the same question to the same model.
@@ -480,7 +527,7 @@ const FAULTS: [Fault; 8] = [
 ];
 
 /// The control question is answered by a usable verdict on both of its pairs,
-/// and repeated once after a rate limit.
+/// and repeated after rate limits until the waiting time is used up.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_control_question_tells_a_working_model(pool: PgPool) {
     let ask = |model: Arc<Recorder>| {
@@ -499,20 +546,22 @@ async fn the_control_question_tells_a_working_model(pool: PgPool) {
         (false, 1),
         "a verdict on one of the two is not enough"
     );
-    for (rate_limited_calls, answered) in [(1, true), (2, false)] {
+    for (rate_limited_calls, answered, calls) in [(1, true, 2), (3, true, 4), (4, false, 4)] {
         let model = Recorder {
             fault: Some(Fault::Works),
             rate_limited_calls,
+            stated_secs: 60,
+            budget_secs: Some(200),
             ..Recorder::default()
         }
         .start();
-        assert_eq!(ask(model).await, (answered, 2));
+        assert_eq!(ask(model).await, (answered, calls));
     }
 }
 
 /// A question about one claim blames it when the model refuses, or replies twice
 /// without a usable verdict in whatever way, and not when a second reply is
-/// usable, the call fails or the claim is gone.
+/// usable, the call fails or is rate limited, or the claim is gone.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_question_about_one_claim_tells_whether_it_is_declined(pool: PgPool) {
     let claims = matched_claims(&pool, &["first", "odd"]).await;
@@ -549,12 +598,13 @@ async fn a_question_about_one_claim_tells_whether_it_is_declined(pool: PgPool) {
         Recorder {
             fault: Some(Fault::Works),
             rate_limited_calls,
+            budget_secs: Some(50),
             ..Recorder::default()
         }
         .start()
     };
     assert_eq!(ask(limited(1), claims[0]).await, (false, 2, false));
-    assert_eq!(ask(limited(2), claims[0]).await, (false, 2, true));
+    assert_eq!(ask(limited(2), claims[0]).await, (false, 2, false));
     retire(&pool, claims[0]).await;
     let silent = answering(Fault::Refused);
     assert_eq!(ask(silent, claims[0]).await, (false, 0, false));
@@ -586,6 +636,15 @@ async fn sweep_with(
     model: &Recorder,
     seeds: &[Uuid],
 ) -> (anyhow::Result<RunReport>, i64) {
+    sweep_in_batches(pool, model, seeds, 10).await
+}
+
+async fn sweep_in_batches(
+    pool: &PgPool,
+    model: &Recorder,
+    seeds: &[Uuid],
+    batch_size: usize,
+) -> (anyhow::Result<RunReport>, i64) {
     let calibration =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../calibration.toml");
     let mut cfg = MatcherConfig::load_from(&calibration).expect("calibration");
@@ -598,6 +657,7 @@ async fn sweep_with(
         .expect("maintenance session");
     let config = RerankConfig {
         scope: ClaimScope::Corpus,
+        batch_size,
         ..model.config()
     };
     let outcome = sweep_seeds(
@@ -650,6 +710,176 @@ async fn a_model_that_does_not_work_uses_up_no_claim(pool: PgPool) {
     }
     let (outcome, due) = sweep_with(&pool, &answering(Fault::Works), &seeds).await;
     assert_eq!((outcome.expect("sweep").staged, due), (4, 0));
+}
+
+/// Pairs with a note or a verdict on their candidate.
+async fn noted_pairs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM match_candidates")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A run waits as long as the provider states, or longer each time when it
+/// states nothing, and then goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sweep_waits_out_several_rate_limits_in_a_row(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["stated", "unstated"]).await;
+    for (stated_secs, seed) in [(45, seeds[0]), (0, seeds[1])] {
+        let model = Recorder {
+            fault: Some(Fault::Works),
+            rate_limited_calls: 3,
+            stated_secs,
+            ..Recorder::default()
+        }
+        .start();
+        let (outcome, due) = sweep_with(&pool, &model, &[seed]).await;
+        let report = outcome.expect("sweep");
+        assert_eq!((report.verdicts_given, report.model_calls), (1, 4));
+        assert_eq!((report.rate_limited, due), (false, 0));
+        let waits = model.waits();
+        assert_eq!(waits.len(), 3, "{waits:?}");
+        if stated_secs > 0 {
+            assert!(waits.iter().all(|w| (45..=49).contains(w)), "{waits:?}");
+        } else {
+            assert!(waits.is_sorted_by(|a, b| a < b), "{waits:?}");
+            assert!(waits[0] >= 22, "{waits:?}");
+        }
+    }
+}
+
+/// An answered batch ends the row of rate limits: the next one is waited for as
+/// the first is, and not twice as long as the last.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rate_limit_after_an_answer_starts_with_a_short_wait(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["first", "second", "third"]).await;
+    let model = Recorder {
+        fault: Some(Fault::Works),
+        answers_every: Some(2),
+        ..Recorder::default()
+    }
+    .start();
+    let (outcome, due) = sweep_in_batches(&pool, &model, &seeds, 1).await;
+    assert_eq!((outcome.expect("sweep").verdicts_given, due), (3, 0));
+    // 30 s, a quarter more or less. The second in a row is at least 45 s.
+    let waits = model.waits();
+    assert_eq!(waits.len(), 3, "{waits:?}");
+    assert!(waits.iter().all(|w| (22..=37).contains(w)), "{waits:?}");
+}
+
+/// A rate limit that outlasts the waiting time ends the asking and fails
+/// nothing: the verdicts so far are kept, no pair is noted as failed, and the
+/// next run asks about the pairs left and no other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rate_limited_sweep_goes_on_in_the_next_run(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["first", "second", "third"]).await;
+    let model = Recorder {
+        fault: Some(Fault::Works),
+        rate_limited_after: Some(1),
+        stated_secs: 5_000,
+        ..Recorder::default()
+    }
+    .start();
+    let (outcome, due) = sweep_in_batches(&pool, &model, &seeds, 1).await;
+    let report = outcome.expect("a rate limit is not a failure");
+    assert!(report.rate_limited);
+    assert_eq!((report.verdicts_given, report.unasked_pairs.len()), (1, 2));
+    assert!(report.unanswered_pairs.is_empty() && report.attention().is_empty());
+    assert_eq!((due, noted_pairs(&pool).await), (2, 1));
+    // The refused call is the last one, without a wait: it states too long a one.
+    assert_eq!((model.prompts().len(), model.waits().len()), (2, 0));
+    let judged = &model.prompts()[0];
+    let judged = ["first", "second", "third"]
+        .into_iter()
+        .find(|name| judged.contains(&format!("{name} left")))
+        .expect("the first prompt names a pair");
+
+    // Under the same name: another verifier would ask about every pair.
+    let later = Recorder {
+        name: model.name.clone(),
+        fault: Some(Fault::Works),
+        ..Recorder::default()
+    }
+    .start_as_named();
+    let (outcome, due) = sweep_in_batches(&pool, &later, &seeds, 1).await;
+    let report = outcome.expect("sweep");
+    assert_eq!((report.verdicts_given, report.verdicts_reused), (2, 1));
+    assert_eq!((report.rate_limited, due), (false, 0));
+    let prompts = later.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts.concat().contains(judged), "{prompts:?}");
+}
+
+/// The same when it comes before any verdict, or during the control question:
+/// "no verdict" is then no finding about the model.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rate_limit_before_any_verdict_is_not_an_outage(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["first", "second"]).await;
+    for answers in [0, 1] {
+        let model = Recorder {
+            fault: Some(Fault::NotJson),
+            rate_limited_after: Some(answers),
+            budget_secs: Some(0),
+            ..Recorder::default()
+        }
+        .start();
+        let (outcome, due) = sweep_with(&pool, &model, &seeds).await;
+        let report = outcome.expect("a rate limit is not an outage");
+        assert_eq!(model.prompts().len(), answers + 1, "{report:?}");
+        assert!(report.rate_limited && report.attention().is_empty());
+        assert_eq!(report.control_answered, None);
+        assert_eq!((due, noted_pairs(&pool).await), (2, 0));
+    }
+}
+
+/// A call that fails for another reason after a rate limit is a failure.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_call_after_a_rate_limit_is_an_outage(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["first"]).await;
+    let model = Recorder {
+        fault: Some(Fault::CallFails),
+        rate_limited_calls: 1,
+        ..Recorder::default()
+    }
+    .start();
+    let (outcome, due) = sweep_with(&pool, &model, &seeds).await;
+    let err = outcome.expect_err("the call failed");
+    let report = &err.downcast_ref::<NoUsableVerdict>().expect("kind").report;
+    assert_eq!(
+        (report.rate_limited, model.waits().len(), due),
+        (false, 1, 1)
+    );
+}
+
+/// Once the waiting time is used up, no batch of the rerank is sent, nor one of
+/// a later rerank on a copy of the config, and the summary says why.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rate_limited_rerank_sends_no_further_batch(pool: PgPool) {
+    let c = corpus(&pool).await;
+    table_of(&pool, &[c.open, c.mixed]).await;
+    let model = Recorder {
+        rate_limited_after: Some(0),
+        budget_secs: Some(0),
+        ..Recorder::default()
+    }
+    .start();
+    let config = RerankConfig {
+        scope: ClaimScope::Corpus,
+        batch_size: 1,
+        ..model.config()
+    };
+    for _ in 0..2 {
+        let summary = rerank_candidates_table(&pool, "scope_pairs", &config.clone())
+            .await
+            .unwrap();
+        assert_eq!(summary.batches_lost, 2);
+        assert!(!summary.is_complete());
+        assert_eq!(
+            summary.discard_breakdown(),
+            [(DiscardReason::RateLimited.as_str(), 2)].into()
+        );
+    }
+    assert_eq!(model.prompts().len(), 1);
 }
 
 /// A pair the model only ever answers in prose is settled like a declined one:

@@ -2530,6 +2530,13 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     "experiment_entities",
     // Tasks (485, backlog f4d3d65f): the same posture and the same term.
     "tasks",
+    // Source artifacts (537, backlog 75d6dd3c): the same again.
+    "source_artifacts",
+    // The event log and the conflict lessons (538), FORCEd by that migration; no
+    // tenancy columns (a row is read with the records it names), so reached
+    // through NAMED_RECORD_TABLES below.
+    "events",
+    "learning_events",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2674,11 +2681,18 @@ const ADMIN_BORROW_TABLES: &[&str] = &["admin_borrow_acts"];
 /// `record_group_id` is the unique key's scope), so it does not join `tier_a`.
 const EXTERNAL_IDENTIFIER_TABLES: &[&str] = &["external_identifiers"];
 
-/// The experiment entity registry and `tasks` (both 001), which migrations 442
-/// and 485 make maintenance-only and FORCE: no application reader or writer,
-/// one bypass-only policy, and no `visibility` / `owner_group_id` columns (no
-/// owner can be derived for a row), so they do not join `tier_a`.
-const MAINTENANCE_ONLY_TABLES: &[&str] = &["experiment_entities", "tasks"];
+/// The experiment entity registry, `tasks` and `source_artifacts` (all 001),
+/// which migrations 442, 485 and 537 make maintenance-only and FORCE: no
+/// application session reads or writes a row, one bypass-only policy, and no
+/// `visibility` / `owner_group_id` columns (no owner can be derived for a row),
+/// so they do not join `tier_a`.
+const MAINTENANCE_ONLY_TABLES: &[&str] = &["experiment_entities", "tasks", "source_artifacts"];
+
+/// `events` and `learning_events` (both 001), which migration 538 FORCEs. A row
+/// has no owner and no `visibility` / `owner_group_id` columns: it is read by a
+/// session that reads every claim and edge (or the challenge and claims) it
+/// names, so they do not join `tier_a`.
+const NAMED_RECORD_TABLES: &[&str] = &["events", "learning_events"];
 
 /// **D4, locked.** The FORCEd set is exactly 062's `tier_a` ∪ the control
 /// tables ∪ the privatization tables, and it is exactly what the catalog
@@ -2783,6 +2797,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(WORKFLOW_RUN_TABLES.iter().map(|s| (*s).to_string()))
         .chain(ADMIN_BORROW_TABLES.iter().map(|s| (*s).to_string()))
         .chain(MAINTENANCE_ONLY_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(NAMED_RECORD_TABLES.iter().map(|s| (*s).to_string()))
         .collect();
     let declared: BTreeSet<String> = FORCE_PROTECTED_SET
         .iter()

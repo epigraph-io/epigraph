@@ -5,7 +5,8 @@
 //! promotions, and stamps `claims.last_match_scan_at` so the next sweep
 //! advances. Output is a single JSON line on stdout, easy to feed into
 //! scheduled-job logs. It exits 0, 1 when the run failed (a run in which the
-//! model gave no usable verdict on any pair included), or [`NEEDS_ATTENTION`].
+//! model gave no usable verdict on any pair included), [`NEEDS_ATTENTION`], or
+//! [`RATE_LIMITED`].
 //!
 //! `--recent` (backlog efc1d318) switches the seed selection to the post-write
 //! drain: current, never-scanned, embedded, non-status claims created within
@@ -14,24 +15,36 @@
 //! matcher run and the stamp are the default sweep's own, see
 //! `epigraph_cli::cross_source_recent`.
 
+// The report is one `json!` with more keys than the default limit allows.
+#![recursion_limit = "256"]
+
 use async_trait::async_trait;
 use clap::Parser;
 use epigraph_cli::cross_source_recent::{
     parse_window, select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
     DEFAULT_MAX_MODEL_CALLS, DEFAULT_WINDOW,
 };
+use epigraph_cli::enrichment::rate_limit::{RateLimitBudget, DEFAULT_RATE_LIMIT_WAIT};
 use epigraph_cli::matching_client::RerankBridgesClient;
 use epigraph_engine::matching::calibration::MatcherConfig;
 use epigraph_engine::matching::pipeline::{NoUsableVerdict, RunReport};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient};
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// The exit status of a run that ended normally, stamped the seeds it finished,
 /// and has something to report ([`RunReport::attention`]). Not 2, which is
 /// clap's for a usage error.
 const NEEDS_ATTENTION: u8 = 3;
+
+/// The exit status of a run that stopped asking because of a rate limit it could
+/// not wait out, and has nothing else to report. Its verdicts are stored and the
+/// seeds it finished are stamped; the next run takes up the rest.
+const RATE_LIMITED: u8 = 4;
+
+const DEFAULT_RATE_LIMIT_WAIT_MINS: u64 = DEFAULT_RATE_LIMIT_WAIT.as_secs() / 60;
 
 /// Stub verifier for `--count-only`: **no answer** for every pair, so the band
 /// distribution can be measured without spending LLM tokens and without the
@@ -91,17 +104,30 @@ struct Args {
     /// How far back `--recent` looks: `<N>d`, `<N>h` or `<N>m`. Ignored
     /// without `--recent`.
     #[arg(long, default_value = DEFAULT_WINDOW, value_parser = parse_window)]
-    window: std::time::Duration,
+    window: Duration,
 
     /// Start no further batch once the run has made this many verifier model
     /// calls (up to 10 pairs each; a call repeated after a rate limit counts
-    /// and can take the run one over, as can the control question that tells
+    /// and can take the run over, as can the control question that tells
     /// whether the model works). Pairs are taken seed by seed. The run
     /// then ends normally. The report says whether the calls reached the cap
     /// (`model_call_cap_reached`) and how many pairs were left (`unasked`, also
     /// on stderr); the seeds of those stay due for the next run.
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_MODEL_CALLS)]
     max_model_calls: NonZeroUsize,
+
+    /// Wait for rate limits this long in all, on top of the run's own time: as
+    /// long as the provider states, or longer each time when it states nothing.
+    /// When the next wait does not fit, the run asks nothing more, keeps its
+    /// verdicts and exits 4, and the next run goes on with the pairs left. 0:
+    /// do not wait.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_RATE_LIMIT_WAIT_MINS,
+        value_parser = clap::value_parser!(u64).range(..=24 * 60)
+    )]
+    rate_limit_wait_mins: u64,
 
     /// Run the pipeline without writing CORROBORATES edges. Match-candidate
     /// rows are still written so admins can review.
@@ -154,12 +180,25 @@ fn report_of(
     }
 }
 
-/// How the run ends, its report being printed.
-fn exit_of(attention: &[&str], failure: Option<NoUsableVerdict>) -> anyhow::Result<ExitCode> {
+/// The verifier the command line asks for, and the budget it waits within.
+fn verifier_of(args: &Args, pool: &sqlx::PgPool) -> (Box<dyn VerifierClient>, RateLimitBudget) {
+    let rate_limit = RateLimitBudget::new(Duration::from_secs(args.rate_limit_wait_mins * 60));
+    let verifier: Box<dyn VerifierClient> = if args.count_only {
+        Box::new(CountOnlyVerifier)
+    } else {
+        Box::new(RerankBridgesClient::new(pool.clone()).with_rate_limit(rate_limit.clone()))
+    };
+    (verifier, rate_limit)
+}
+
+/// How the run ends, its report being printed. A failure goes before something
+/// to report, and that before a rate limit, which the next run takes care of.
+fn exit_of(report: &RunReport, failure: Option<NoUsableVerdict>) -> anyhow::Result<ExitCode> {
     match failure {
         Some(none) => Err(none.into()),
-        None if attention.is_empty() => Ok(ExitCode::SUCCESS),
-        None => Ok(ExitCode::from(NEEDS_ATTENTION)),
+        None if !report.attention().is_empty() => Ok(ExitCode::from(NEEDS_ATTENTION)),
+        None if report.rate_limited => Ok(ExitCode::from(RATE_LIMITED)),
+        None => Ok(ExitCode::SUCCESS),
     }
 }
 
@@ -221,11 +260,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     };
 
     let seed_count = seeds.len();
-    let verifier: Box<dyn VerifierClient> = if args.count_only {
-        Box::new(CountOnlyVerifier)
-    } else {
-        Box::new(RerankBridgesClient::new(pool.clone()))
-    };
+    let (verifier, rate_limit) = verifier_of(&args, &pool);
     // Only the OpenAI provider: it is the model `claims.embedding` was
     // written with, and a probe embedded in any other space would retrieve
     // noise. `embedding_service()` returns None without a key, never a mock.
@@ -274,7 +309,16 @@ async fn main() -> anyhow::Result<ExitCode> {
     // A run without a usable verdict has a report too. It is printed, and the
     // run then fails.
     let (report, failure) = report_of(outcome)?;
-    if !report.unasked_pairs.is_empty() {
+    if report.rate_limited {
+        eprintln!(
+            "cross_source_sweep: rate limited, resume next run: stopped asking after waiting {}s \
+             of at most {}s (--rate-limit-wait-mins); verdicts given so far are kept, {} pair(s) \
+             not asked about, their seeds stay due",
+            rate_limit.waited().as_secs(),
+            rate_limit.total().as_secs(),
+            report.unasked_pairs.len()
+        );
+    } else if !report.unasked_pairs.is_empty() {
         eprintln!(
             "cross_source_sweep: stopped at the cap of {} model calls (--max-model-calls); \
              {} pair(s) not asked about, their seeds stay due",
@@ -363,12 +407,17 @@ async fn main() -> anyhow::Result<ExitCode> {
             "max_model_calls":        args.max_model_calls,
             "model_call_cap_reached": report.model_call_cap_reached,
             "unasked":                report.unasked_pairs.len(),
+            // Whether a rate limit outlasted the waiting time and ended the
+            // asking, and how long the run waited for rate limits in all.
+            "rate_limited":           report.rate_limited,
+            "rate_limit_waited_secs": rate_limit.waited().as_secs(),
+            "rate_limit_wait_mins":   args.rate_limit_wait_mins,
             // The model was asked and gave no usable verdict on any pair: the
             // run exits nonzero and stamped nothing. `control_answered` says
             // whether the model answered the control question (null: not asked).
             "no_usable_verdict": failure.is_some(),
             "control_answered":  report.control_answered,
-            // Why a run that ended normally exits 3; empty for exit 0.
+            // Why a run that ended normally exits 3; empty for exit 0 and 4.
             "attention":         attention,
             "apply":         auto_promote,
             "count_only":    args.count_only,
@@ -376,7 +425,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             "window_secs":   args.recent.then_some(args.window.as_secs()),
         })
     );
-    exit_of(&attention, failure)
+    exit_of(&report, failure)
 }
 
 #[cfg(test)]
@@ -401,14 +450,56 @@ mod tests {
         assert!(help.contains("[default: 100]"), "{help}");
     }
 
+    /// The exit status, which has no equality, of a run with this report.
+    fn code(rate_limited: bool, model_stopped: bool) -> String {
+        let report = RunReport {
+            rate_limited,
+            control_answered: model_stopped.then_some(false),
+            ..RunReport::default()
+        };
+        format!("{:?}", exit_of(&report, None).unwrap())
+    }
+
     /// A run that ended normally exits 3 when it has something to report, and 0
     /// when not. A failed one is an error, which exits 1.
     #[test]
     fn a_run_that_needs_attention_exits_three() {
-        // `ExitCode` has no equality.
-        let code = |attention: &[&str]| format!("{:?}", exit_of(attention, None).unwrap());
-        assert_eq!(code(&[]), format!("{:?}", ExitCode::from(0)));
-        assert_eq!(code(&["pairs_parked"]), format!("{:?}", ExitCode::from(3)));
+        assert_eq!(code(false, false), format!("{:?}", ExitCode::from(0)));
+        assert_eq!(code(false, true), format!("{:?}", ExitCode::from(3)));
+    }
+
+    /// A run that a rate limit ended exits 4, unless there is something to
+    /// report, which the next run would not take care of.
+    #[test]
+    fn a_rate_limited_run_exits_four_unless_it_needs_attention() {
+        assert_eq!(code(true, false), format!("{:?}", ExitCode::from(4)));
+        assert_eq!(code(true, true), format!("{:?}", ExitCode::from(3)));
+    }
+
+    #[test]
+    fn the_wait_for_rate_limits_is_a_flag_with_a_default() {
+        let wait = |argv: &[&str]| {
+            Args::try_parse_from([&["cross_source_sweep"], argv].concat())
+                .map(|a| a.rate_limit_wait_mins)
+        };
+        assert_eq!(wait(&[]).unwrap(), 20);
+        assert_eq!(wait(&["--rate-limit-wait-mins", "0"]).unwrap(), 0);
+        assert!(wait(&["--rate-limit-wait-mins", "1441"]).is_err());
+    }
+
+    /// The option is minutes, and the budget it sets is the verifier's own.
+    #[sqlx::test(migrations = false)]
+    async fn the_verifier_waits_as_long_as_the_command_line_says(pool: sqlx::PgPool) {
+        // The wait below then takes no time.
+        tokio::time::pause();
+        let of = |argv: &[&str]| {
+            let args = Args::try_parse_from([&["cross_source_sweep"], argv].concat()).unwrap();
+            verifier_of(&args, &pool)
+        };
+        assert_eq!(of(&[]).1.total(), Duration::from_secs(1_200));
+        let (verifier, budget) = of(&["--rate-limit-wait-mins", "2"]);
+        assert!(budget.wait(120).await && !verifier.rate_limited());
+        assert!(!budget.wait(1).await && verifier.rate_limited());
     }
 
     /// Only a run without a usable verdict has a report beside its error.

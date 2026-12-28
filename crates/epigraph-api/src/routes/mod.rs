@@ -106,7 +106,6 @@ pub mod guest;
 pub mod health;
 #[cfg(feature = "db")]
 pub mod hypothesis;
-pub mod independence;
 pub mod ingest;
 #[cfg(feature = "db")]
 pub mod lineage;

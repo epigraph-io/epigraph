@@ -280,6 +280,6 @@ Operator-facing acceptance gate: do not deploy Phase 2 until Phase 1b SQL has ru
 - Phase 1a in-flight: branch `feat/mass-functions-locality-tag` (additive schema, forward-write-path tagging).
 - Phase 1b: one-shot SQL described in the plan body (no separate branch; operator-run).
 - Spec: `docs/superpowers/specs/2026-05-27-alternative-and-dependency-edges-design.md` § 2 — the locality-aware discounting design that Phase 1a/1b/2 supersede on the typing-vs-weight axis.
-- Plan: `docs/superpowers/plans/2026-05-27-locality-aware-discounting.md` — predecessor implementation; introduced `intra_evidence_locality_factor`, `same_source_papers` Postgres function, and the `wire_evidential_edge_factor` composed-strength write path.
+- Plan: `docs/superpowers/plans/2026-05-27-locality-aware-discounting.md` — predecessor implementation; introduced `intra_evidence_locality_factor`, `same_source_papers` Postgres function (dropped by migration 531), and the `wire_evidential_edge_factor` composed-strength write path.
 - `feedback_pignistic_not_bayesian.md` — BetP is the decision measure; this spec's recalibration tests assert on BetP.
 - `feedback_council_of_critics.md` — the recompute-after-recalibration test is adversarial in the sense the council requires (not a happy-path no-op).

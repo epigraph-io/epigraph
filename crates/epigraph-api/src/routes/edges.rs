@@ -38,12 +38,9 @@
 //!
 //! Two route-layer helpers changed shape so their bodies could run on the
 //! caller's connection rather than reaching for a pool of their own:
-//! `graph_query_utils::load_subgraph` grew a `load_subgraph_conn` primitive
-//! (the `&PgPool` spelling stays, so `routes/graph_query.rs` and
-//! `tests/tenant_isolation_http.rs` compile unedited and `graph_query.rs`
-//! remains counted unconverted), and the nested `build_evidence_chains` here
-//! takes `&mut PgConnection`. Both take a connection whose stamping they cannot
-//! verify, and both say so.
+//! `graph_query_utils::load_subgraph_conn` and the nested
+//! `build_evidence_chains` here take `&mut PgConnection`. Both take a connection
+//! whose stamping they cannot verify, and both say so.
 //!
 //! # The write handlers are stamped too (batch W12b, migration 120)
 //!
@@ -4063,6 +4060,10 @@ mod db_tests {
         )
     }
 
+    /// The type registry only: this pool is the harness superuser, whom row
+    /// security does not bind. An application session reads no source artifact
+    /// (537), so it is refused a new edge with an artifact end; pinned by
+    /// `epigraph-db/tests/source_artifacts_activities_537.rs`.
     #[sqlx::test(migrations = "../../migrations")]
     async fn used_and_based_on_are_written_between_their_registered_types(pool: PgPool) {
         let agent_id = ensure_system_agent(&pool).await;

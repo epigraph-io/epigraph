@@ -157,6 +157,7 @@ async fn memorize_refuses_a_confidence_outside_the_unit_interval(pool: PgPool) {
 
 fn uwe_params(claim_id: Uuid, data: &str, strength: f64) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         canonical_name: None,
         step_index: None,
         claim_id: claim_id.to_string(),

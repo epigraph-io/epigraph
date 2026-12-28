@@ -186,6 +186,7 @@ async fn sweep_dry_run_with_two_small_components(pool: PgPool) {
             limit: None,
             scope: ClaimScope::PublicCurrent,
             verbose: false,
+            rate_limit: Default::default(),
         };
         let candidates = find_candidates_from_table(&mut tx, &table, &config)
             .await

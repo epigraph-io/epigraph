@@ -1,0 +1,16 @@
+-- ===================================================================
+-- 532-undo.sql: take migration 532 (`idx_claim_neighborhood_membership_neighborhood`)
+-- back out, on the migration (superuser or table-owner) DSN.
+--
+-- ORDER: none. No binary needs the index to run; without it
+-- a delete of a theme or a run reads the whole table once per neighbourhood.
+--
+-- WHAT IT DOES: drops the index, CONCURRENTLY (run it outside a transaction
+-- block, as its own statement), so writes to `claim_neighborhood_membership` are
+-- not blocked.
+--
+-- WHAT IT LEAVES: every row; 532's `_sqlx_migrations` row, so
+-- `epigraph-migrate` does not run 532 again. To put the index back, apply
+-- `migrations/532_idx_claim_neighborhood_membership_neighborhood.sql` by hand.
+-- ===================================================================
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_claim_neighborhood_membership_neighborhood;
