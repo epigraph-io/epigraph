@@ -19,7 +19,8 @@
 --
 -- ORDER: run this BEFORE `docs/runbooks/455-undo.sql` and
 -- `docs/runbooks/413-undo.sql`, which refuse while 482's bodies stand. Run
--- `docs/runbooks/546-undo.sql` first: 546's trigger asks who owns a link by 482's rule.
+-- `docs/runbooks/546-undo.sql` first: 546's trigger asks who owns a link by 482's rule,
+-- and this file refuses (55000) while that trigger's function stands.
 --
 -- WHAT IT LEAVES: edges written or re-met while 482 was applied stay their
 -- source claims' groups', and public (nothing widens); and 482's
@@ -33,6 +34,11 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 DECLARE v_edges text; v_pub text;
 BEGIN
+    IF to_regprocedure('public.epigraph_edges_source_link_hold()') IS NOT NULL THEN
+        RAISE EXCEPTION '482-undo: migration 546 is in place, and its trigger asks who owns a '
+                        'link by 482''s rule. Run 546-undo.sql first; nothing was changed'
+            USING ERRCODE = '55000';
+    END IF;
     SELECT md5(p.prosrc) INTO v_edges FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_edges_tenancy()');
     SELECT md5(p.prosrc) INTO v_pub FROM pg_catalog.pg_proc p

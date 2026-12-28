@@ -95,6 +95,9 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 456 undo applies next");
+    // 546 re-states 491's propagation, reads columns of 472 and 426, and reads
+    // the hold 482's undo removes, so its undo runs before theirs.
+    undo(&pool, "../../docs/runbooks/546-undo.sql").await;
     // 482 re-states 413's edge tenancy and 455's publicize, so its undo runs
     // before theirs (its runbook's ORDER note).
     let undo_482 = std::fs::read_to_string(
@@ -132,9 +135,6 @@ async fn a_database_below_354_boots(pool: PgPool) {
     // 475 re-states 406's and 368's edge followers, and its triggers name columns
     // that 405's undo drops, so its undo runs before theirs and 470's.
     undo(&pool, "../../docs/runbooks/475-undo.sql").await;
-    // 546 re-states 491's propagation and reads columns of 472 and 426, so its
-    // undo runs before theirs.
-    undo(&pool, "../../docs/runbooks/546-undo.sql").await;
     // 472 re-states 426's oracle and 421's (the analysis arms), whose bodies
     // their undos check, so its undo runs before both.
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;

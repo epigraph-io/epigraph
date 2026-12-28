@@ -229,6 +229,10 @@ async fn the_undos_run_newest_first(pool: PgPool) {
 
     // 482's undo drops the function whoever last stated it; nothing is left to
     // restore, and neither 523's undo nor 505's brings it back.
+    // 482's undo refuses while 546 stands.
+    run(&pool, &runbook("../../docs/runbooks/546-undo.sql"))
+        .await
+        .expect("546's undo");
     run(&pool, &runbook("../../docs/runbooks/482-undo.sql"))
         .await
         .expect("482's undo");
