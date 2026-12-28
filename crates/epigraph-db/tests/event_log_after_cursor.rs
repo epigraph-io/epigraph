@@ -279,6 +279,66 @@ async fn a_page_stops_at_the_scan_budget_and_its_cursor_skips_nothing(pool: PgPo
     assert_eq!((full.events.len(), full.caught_up), (2, false));
 }
 
+/// A page that ends at the scan budget stays below a transaction that is still
+/// open, however many later events have committed: the event it writes is served
+/// when it commits, not passed over.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_scan_budget_does_not_pass_an_open_transaction(pool: PgPool) {
+    let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-open").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let mut open = pool.begin().await.expect("begin");
+    let late = EventRepository::insert_on(
+        &mut *open,
+        "evlog.t",
+        Some(agent),
+        &serde_json::json!({ "late": true }),
+    )
+    .await
+    .expect("insert");
+    let mine: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
+        .fetch_one(&mut *open)
+        .await
+        .expect("xid");
+    // Committed at once, in a later transaction, and more than one budget.
+    sqlx::query(
+        "INSERT INTO events (event_type, actor_id, payload, graph_version) \
+         SELECT 'evlog.other', $1, '{}', nextval('events_graph_version_seq') \
+           FROM generate_series(1, $2)",
+    )
+    .bind(agent)
+    .bind(EventRepository::LOG_SCAN_BUDGET + 10)
+    .execute(&pool)
+    .await
+    .expect("seed");
+
+    let first = page(&pool, &viewer, 10, EventAfter::Start).await;
+    let at_open: EventAfter = format!("e1.{mine}.0.{}", Uuid::nil().simple())
+        .parse()
+        .expect("token");
+    let EventAfter::Cursor(at_open) = at_open else {
+        panic!("a cursor token")
+    };
+    assert!(first.events.is_empty(), "{first:?}");
+    assert!(
+        first.next_cursor < at_open,
+        "the cursor passed the open transaction {mine}: {first:?}"
+    );
+
+    open.commit().await.expect("commit");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut after = EventAfter::Cursor(first.next_cursor);
+    loop {
+        let p = page(&pool, &viewer, 10, after).await;
+        if !p.events.is_empty() {
+            assert_eq!(p.events.iter().map(|e| e.id).collect::<Vec<_>>(), [late]);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never served: {p:?}");
+        after = EventAfter::Cursor(p.next_cursor);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// The refusal starts exactly AT the horizon: an event of the transaction
 /// there may still commit, so a cursor in it could be overtaken.
 #[sqlx::test(migrations = "../../migrations")]

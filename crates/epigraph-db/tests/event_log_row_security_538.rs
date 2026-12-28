@@ -466,6 +466,19 @@ async fn the_after_feed_crosses_hidden_events_a_budget_at_a_time(pool: PgPool) {
     .await
     .expect("hidden events");
     let visible = event(&pool, "note.kept", None, serde_json::json!({})).await;
+    // The horizon is cluster-wide: a test beside this one can hold it back.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM events \
+                         WHERE written_xact >= pg_snapshot_xmin(pg_current_snapshot()))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("horizon")
+    {
+        assert!(std::time::Instant::now() < deadline, "never released");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     let app = app_scoped(&pool).await;
     let stranger = Viewer::resolve(&pool, stranger).await.expect("viewer");
