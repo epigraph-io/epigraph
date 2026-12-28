@@ -434,10 +434,11 @@ impl PreparedIngest {
                 if let Err(e) = walk {
                     tracing::error!(
                         target: "tenancy.scoped_write",
-                        doi = self.doi,
+                        paper_id = %self.paper_id,
                         tool = self.tool,
                         "background document ingest failed and wrote NOTHING, its papers row \
-                         included (the walk is one transaction): {e:?}"
+                         included (the walk is one transaction): {}",
+                        e.log_text()
                     );
                 }
             }

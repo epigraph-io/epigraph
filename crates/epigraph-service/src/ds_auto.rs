@@ -226,6 +226,9 @@ pub async fn ensure_binary_frame(
 /// reusing a same-named frame with a different list would silently place claims
 /// on a different hypothesis than the caller declared. That mismatch is an error.
 ///
+/// An error names the frame by id at most: the ingest logs it, and the name and
+/// hypotheses are the document's own words.
+///
 /// Handles the create race the same way as before: get → create → fallback get.
 pub async fn ensure_axis_frame(
     conn: &mut sqlx::PgConnection,
@@ -241,9 +244,9 @@ pub async fn ensure_axis_frame(
     {
         if row.hypotheses != hypotheses {
             return Err(format!(
-                "frame {name:?} already exists over {:?}, but this claim declares {hypotheses:?}; \
-                 a frame name denotes one ordered axis (issue #222)",
-                row.hypotheses
+                "frame {} already exists over other hypotheses than this claim declares; a \
+                 frame name denotes one ordered axis (issue #222)",
+                row.id
             ));
         }
         return Ok(row.id);
@@ -268,29 +271,29 @@ pub async fn ensure_axis_frame(
     let mut sp = conn
         .begin()
         .await
-        .map_err(|e| format!("frame {name:?}: could not open a savepoint for the create: {e}"))?;
+        .map_err(|e| format!("frame: could not open a savepoint for the create: {e}"))?;
     let created = FrameRepository::create(&mut *sp, name, description, hypotheses).await;
     match created {
         Ok(row) => {
-            sp.commit().await.map_err(|e| {
-                format!("frame {name:?}: could not release the create savepoint: {e}")
-            })?;
+            sp.commit()
+                .await
+                .map_err(|e| format!("frame: could not release the create savepoint: {e}"))?;
             Ok(row.id)
         }
-        Err(_) => {
-            sp.rollback().await.map_err(|e| {
-                format!("frame {name:?}: could not roll back the failed create: {e}")
-            })?;
+        Err(refused) => {
+            sp.rollback()
+                .await
+                .map_err(|e| format!("frame: could not roll back the failed create: {e}"))?;
             // Race: another connection created it first — re-fetch and re-verify.
             let row = FrameRepository::get_by_name(&mut *conn, viewer, name)
                 .await
                 .map_err(|e| format!("fallback get_by_name: {e}"))?
-                .ok_or_else(|| format!("frame {name:?} missing after create attempt"))?;
+                .ok_or_else(|| format!("frame missing after create attempt: {refused}"))?;
             if row.hypotheses != hypotheses {
                 return Err(format!(
-                    "frame {name:?} was concurrently created over {:?}, but this claim declares \
-                     {hypotheses:?}",
-                    row.hypotheses
+                    "frame {} was concurrently created over other hypotheses than this claim \
+                     declares",
+                    row.id
                 ));
             }
             Ok(row.id)
@@ -383,7 +386,7 @@ fn binary_frame() -> Result<FrameOfDiscernment, String> {
 /// Construct a `FrameOfDiscernment` for a declared axis (issue #222).
 fn axis_frame(name: &str, hypotheses: &[String]) -> Result<FrameOfDiscernment, String> {
     FrameOfDiscernment::new(name.to_string(), hypotheses.to_vec())
-        .map_err(|e| format!("axis frame {name:?}: {e}"))
+        .map_err(|e| format!("axis frame: {e}"))
 }
 
 /// Compute Bel/Pl/BetP for hypothesis 0 (TRUE) from a combined mass function.

@@ -381,7 +381,7 @@ async fn label_resolved_claim(
             tracing::warn!(
                 target: "tenancy.scoped_write",
                 claim_id = %claim_id,
-                labels = ?labels,
+                labels = labels.len(),
                 "ingest resolved to an existing claim owned by a group this agent cannot write; \
                  its document labels were NOT added (the paper still asserts it)"
             );
@@ -468,7 +468,7 @@ async fn labels_for_resolved_claim<'l>(
         claim_id = %claim_id,
         owner_group = ?owner_group,
         ingesting_agent = %agent_id,
-        withheld = ?&claim_labels[1..],
+        withheld = claim_labels.len() - 1,
         "ingest resolved to a claim owned by a group this agent does not write; the caller's \
          labels were NOT added to it (only the document's doi: label is)"
     );
@@ -2389,12 +2389,10 @@ async fn walk_document(
             .unwrap_or_default();
         if parsed_fallback.is_empty() {
             tracing::warn!(
-                paper = %paper_title,
                 "{tool_name}: source.authors empty or placeholder-only and no byline recovered from body; paper will have no author agents"
             );
         } else {
             tracing::info!(
-                paper = %paper_title,
                 count = parsed_fallback.len(),
                 "{tool_name}: source.authors empty or placeholder-only; recovered authors from body byline fallback"
             );
@@ -2488,7 +2486,6 @@ async fn walk_document(
         agent_id,
         paper_id,
         tool_name,
-        &paper_title,
     )
     .await?;
     // The document's authors as THIS walk resolved them, in the extraction's
@@ -3443,8 +3440,6 @@ pub fn resolve_doi(extraction: &DocumentExtraction) -> String {
             return canonical_document_key(d);
         }
         tracing::warn!(
-            doi = %d,
-            title = %extraction.source.title,
             "ingest: placeholder DOI treated as absent; synthesizing a stable document key (issue #356). Pass source.external_id to control this key."
         );
     }
