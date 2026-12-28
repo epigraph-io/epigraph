@@ -9,7 +9,8 @@
 //! Only claims that are public and current are read: their text is sent to the
 //! model, and an edge between two public claims is one any caller holding
 //! `edges:write` may create. Each batch is checked against the database again
-//! just before its model call, because a run can outlast a retirement.
+//! before every model call, one repeated after a rate limit included, and once
+//! more before its edges are submitted, because a run can outlast a retirement.
 //!
 //! Environment: `EPIGRAPH_TOKEN` (required unless `--dry-run`; a Bearer token
 //! with `edges:write`, checked for presence before the corpus read and the
@@ -25,8 +26,10 @@
 //! - `mock` — returns empty results (for testing)
 
 use epigraph_cli::enrichment::api_token::ApiToken;
-use epigraph_cli::enrichment::llm_client::{typed_answer, LlmProvider};
-use epigraph_cli::enrichment::rate_limit::create_patient_llm_client;
+use epigraph_cli::enrichment::llm_client::{
+    create_llm_client, typed_answer, LlmError, LlmProvider,
+};
+use epigraph_cli::enrichment::rate_limit::RateLimitBudget;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -215,23 +218,31 @@ async fn find_bridge_candidates(
     Ok(candidates)
 }
 
-/// The pairs of `batch` whose two claims are still public and current.
-async fn still_eligible(
+/// The claims of `batch` that are still public and current.
+async fn eligible_claims(
     pool: &sqlx::PgPool,
     batch: &[CandidatePair],
-) -> Result<Vec<CandidatePair>, sqlx::Error> {
+) -> Result<std::collections::HashSet<Uuid>, sqlx::Error> {
     let ids: Vec<Uuid> = batch
         .iter()
         .flat_map(|p| [p.source_id, p.target_id])
         .collect();
-    let eligible: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+    Ok(sqlx::query_scalar(
         "SELECT id FROM claims WHERE id = ANY($1) AND is_current AND visibility = 'public'",
     )
     .bind(&ids)
     .fetch_all(pool)
     .await?
     .into_iter()
-    .collect();
+    .collect())
+}
+
+/// The pairs of `batch` whose two claims are still public and current.
+async fn still_eligible(
+    pool: &sqlx::PgPool,
+    batch: &[CandidatePair],
+) -> Result<Vec<CandidatePair>, sqlx::Error> {
+    let eligible = eligible_claims(pool, batch).await?;
     Ok(batch
         .iter()
         .filter(|p| eligible.contains(&p.source_id) && eligible.contains(&p.target_id))
@@ -312,20 +323,50 @@ Return ONLY the JSON array. If no genuine relationships exist, return []."#
     )
 }
 
-/// Call the LLM to classify relationships, using the shared `LlmClient` trait.
-async fn call_llm(
-    client: &dyn LlmProvider,
-    prompt: &str,
-) -> Result<Vec<LlmRelationship>, Box<dyn std::error::Error>> {
-    let json_value = client
-        .complete_json(prompt)
-        .await
-        .map_err(|e| format!("LLM error: {e}"))?;
-
-    let relationships: Vec<LlmRelationship> =
-        typed_answer(json_value).map_err(|e| format!("Failed to parse LLM JSON: {e}"))?;
-
-    Ok(relationships)
+/// Ask the model about the pairs of `batch` that are still eligible, again after
+/// each wait `budget` allows while it is rate limited. Returns the pairs of the
+/// last prompt, which the indices of the answer refer to, and the answer: `None`
+/// when no pair is left to ask about.
+///
+/// # Errors
+/// A database failure of the check. A failed call is in the answer.
+async fn ask(
+    pool: &sqlx::PgPool,
+    llm: &dyn LlmProvider,
+    budget: &RateLimitBudget,
+    batch: &[CandidatePair],
+) -> Result<
+    (
+        Vec<CandidatePair>,
+        Option<Result<Vec<LlmRelationship>, String>>,
+    ),
+    sqlx::Error,
+> {
+    let mut stated = 0;
+    while !budget.is_used_up() {
+        let pairs = still_eligible(pool, batch).await?;
+        if pairs.is_empty() {
+            return Ok((pairs, None));
+        }
+        println!("  Calling {}...", llm.model_name());
+        let answer = llm.complete_json(&build_bridge_prompt(&pairs)).await;
+        if let Err(LlmError::RateLimited { retry_after_secs }) = answer {
+            stated = retry_after_secs;
+            budget.wait(stated).await;
+            continue;
+        }
+        budget.answered();
+        let answer = answer
+            .map_err(|e| format!("LLM error: {e}"))
+            .and_then(|json| {
+                typed_answer(json).map_err(|e| format!("Failed to parse LLM JSON: {e}"))
+            });
+        return Ok((pairs, Some(answer)));
+    }
+    let limited = LlmError::RateLimited {
+        retry_after_secs: stated,
+    };
+    Ok((Vec::new(), Some(Err(format!("LLM error: {limited}")))))
 }
 
 // =============================================================================
@@ -337,6 +378,12 @@ struct EdgeApi {
     client: reqwest::Client,
     endpoint: String,
     token: String,
+}
+
+/// The waits of a run that submits to `api`: none lasts beyond its token.
+fn rate_limit_budget(api: Option<&EdgeApi>) -> RateLimitBudget {
+    let token = api.map(|api| ApiToken::fixed(api.token.clone()));
+    RateLimitBudget::default().ending_by(token.and_then(|token| token.wait_until()))
 }
 
 /// Submit a confirmed edge to the API
@@ -406,13 +453,15 @@ impl Outcome {
 
 /// Ask the model about each batch of candidates and submit what it confirms.
 /// `api` is `None` on a dry run, which calls the model and submits nothing.
+/// Rate limits are waited out within `budget`.
 ///
 /// # Errors
-/// A database failure of the per-batch check. A failed model call or a
+/// A database failure of the checks of a batch. A failed model call or a
 /// refused edge is counted in the [`Outcome`] instead.
 async fn classify_and_submit(
     pool: &sqlx::PgPool,
     llm: &dyn LlmProvider,
+    budget: &RateLimitBudget,
     api: Option<&EdgeApi>,
     candidates: &[CandidatePair],
 ) -> Result<Outcome, sqlx::Error> {
@@ -427,28 +476,24 @@ async fn classify_and_submit(
             batch.len()
         );
 
-        let batch = still_eligible(pool, batch).await?;
-        if batch.is_empty() {
-            println!("  no pair is still public and current; skipped");
-            continue;
-        }
-
-        // Build prompt
-        let prompt = build_bridge_prompt(&batch);
-
-        // Call LLM
-        print!("  Calling {}... ", llm.model_name());
-        let relationships = match call_llm(llm, &prompt).await {
-            Ok(rels) => {
-                println!("got {} relationships", rels.len());
+        // From here on `batch` is what the last prompt described.
+        let (batch, answer) = ask(pool, llm, budget, batch).await?;
+        let relationships = match answer {
+            None => {
+                println!("  no pair is still public and current; skipped");
+                continue;
+            }
+            Some(Ok(rels)) => {
+                println!("  got {} relationships", rels.len());
                 rels
             }
-            Err(e) => {
-                println!("ERROR: {e}");
+            Some(Err(e)) => {
+                println!("  ERROR: {e}");
                 outcome.failed_batches += 1;
                 continue;
             }
         };
+        let eligible = eligible_claims(pool, &batch).await?;
         let (submitted_before, failed_before) = (outcome.submitted, outcome.failed);
 
         // Validate and submit edges
@@ -504,6 +549,11 @@ async fn classify_and_submit(
                     };
                     (src, tgt)
                 };
+
+            if !eligible.contains(&source_id) || !eligible.contains(&target_id) {
+                eprintln!("  SKIP: a claim of this pair is no longer public and current");
+                continue;
+            }
 
             outcome.discovered += 1;
             let src_str = source_id.to_string();
@@ -589,14 +639,11 @@ async fn main() {
         }
     };
 
-    // No wait lasts beyond the token the edges are submitted with.
-    let until = api
-        .as_ref()
-        .and_then(|api| ApiToken::fixed(api.token.clone()).wait_until());
+    let budget = rate_limit_budget(api.as_ref());
     // Resolve LLM provider via the kernel registry (interfaces). Built-ins
     // are installed once from `register_builtin_llm_providers`; private
     // extensions register themselves earlier in `main`.
-    let llm: std::sync::Arc<dyn LlmProvider> = match create_patient_llm_client(provider, until) {
+    let llm: std::sync::Arc<dyn LlmProvider> = match create_llm_client(provider) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERROR: Failed to resolve LLM provider: {e}");
@@ -652,7 +699,7 @@ async fn main() {
     println!();
 
     // Step 2: Process in LLM batches
-    let outcome = classify_and_submit(&pool, llm.as_ref(), api.as_ref(), &candidates)
+    let outcome = classify_and_submit(&pool, llm.as_ref(), &budget, api.as_ref(), &candidates)
         .await
         .expect("Failed to re-check candidates");
 
@@ -744,9 +791,15 @@ mod tests {
         let candidates = pairs(&pool, 1).await;
         let (server, api) = api_answering(201).await;
         let llm = MockLlmClient::with_responses(vec![confirms_first_pair()]);
-        let outcome = classify_and_submit(&pool, &llm, Some(&api), &candidates)
-            .await
-            .unwrap();
+        let outcome = classify_and_submit(
+            &pool,
+            &llm,
+            &RateLimitBudget::default(),
+            Some(&api),
+            &candidates,
+        )
+        .await
+        .unwrap();
         // The stub answers 201 only to a request carrying the token.
         assert_eq!((outcome.submitted, outcome.failed), (1, 0));
         assert!(outcome.is_complete());
@@ -763,9 +816,15 @@ mod tests {
         let candidates = pairs(&pool, LLM_BATCH_SIZE + 1).await;
         let (server, api) = api_answering(403).await;
         let llm = MockLlmClient::with_responses(vec![confirms_first_pair(), confirms_first_pair()]);
-        let outcome = classify_and_submit(&pool, &llm, Some(&api), &candidates)
-            .await
-            .unwrap();
+        let outcome = classify_and_submit(
+            &pool,
+            &llm,
+            &RateLimitBudget::default(),
+            Some(&api),
+            &candidates,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             outcome,
             Outcome {
@@ -796,9 +855,152 @@ mod tests {
         );
 
         let llm = MockLlmClient::with_responses(vec![confirms_first_pair()]);
-        let outcome = classify_and_submit(&pool, &llm, None, &candidates[..1])
+        let budget = RateLimitBudget::default();
+        let outcome = classify_and_submit(&pool, &llm, &budget, None, &candidates[..1])
             .await
             .unwrap();
         assert_eq!(outcome, Outcome::default());
+    }
+
+    async fn retire(pool: &PgPool, claim: Uuid) {
+        sqlx::query("UPDATE claims SET is_current = false, embedding = NULL WHERE id = $1")
+            .bind(claim)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Confirms the first pair of every batch, after `limited` rate limits, and
+    /// retires a claim while it answers its last call.
+    #[derive(Default)]
+    struct Script {
+        limited: usize,
+        retires: Option<(PgPool, Uuid)>,
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for Script {
+        fn name(&self) -> &str {
+            "script"
+        }
+        fn model_name(&self) -> &str {
+            "script"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+            let calls = {
+                let mut prompts = self.prompts.lock().unwrap();
+                prompts.push(prompt.to_string());
+                prompts.len()
+            };
+            if calls <= self.limited {
+                return Err(LlmError::RateLimited {
+                    retry_after_secs: 60,
+                });
+            }
+            if let Some((pool, claim)) = &self.retires {
+                retire(pool, *claim).await;
+            }
+            Ok(confirms_first_pair())
+        }
+    }
+
+    /// A budget whose every wait is over at once, `then` having been done.
+    fn waits(
+        total_secs: u64,
+        then: impl Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> RateLimitBudget {
+        RateLimitBudget::with_sleep(std::time::Duration::from_secs(total_secs), move |_| then())
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_batch_is_sent_again_after_a_rate_limit(pool: PgPool) {
+        let candidates = pairs(&pool, 1).await;
+        let (server, api) = api_answering(201).await;
+        let llm = Script {
+            limited: 2,
+            ..Script::default()
+        };
+        let budget = waits(600, || Box::pin(std::future::ready(())));
+        let outcome = classify_and_submit(&pool, &llm, &budget, Some(&api), &candidates)
+            .await
+            .unwrap();
+        assert_eq!((outcome.submitted, outcome.failed_batches), (1, 0));
+        assert_eq!(llm.prompts.lock().unwrap().len(), 3);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Every batch is then lost, and only the first one was sent.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn no_batch_is_sent_once_the_waiting_time_is_used_up(pool: PgPool) {
+        let candidates = pairs(&pool, LLM_BATCH_SIZE + 1).await;
+        let llm = Script {
+            limited: usize::MAX,
+            ..Script::default()
+        };
+        let budget = waits(59, || Box::pin(std::future::ready(())));
+        let outcome = classify_and_submit(&pool, &llm, &budget, None, &candidates)
+            .await
+            .unwrap();
+        assert_eq!((outcome.failed_batches, outcome.discovered), (2, 0));
+        assert!(!outcome.is_complete());
+        assert_eq!(llm.prompts.lock().unwrap().len(), 1);
+    }
+
+    /// Of two pairs one is retired during the wait: the prompt after it holds the
+    /// other alone, and the answer about "pair 0" is about that one.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_claim_retired_during_the_wait_is_not_sent_again(pool: PgPool) {
+        let candidates = pairs(&pool, 2).await;
+        let (server, api) = api_answering(201).await;
+        let (db, gone) = (pool.clone(), candidates[0].source_id);
+        let budget = waits(600, move || {
+            let db = db.clone();
+            Box::pin(async move { retire(&db, gone).await })
+        });
+        let llm = Script {
+            limited: 1,
+            ..Script::default()
+        };
+        let outcome = classify_and_submit(&pool, &llm, &budget, Some(&api), &candidates)
+            .await
+            .unwrap();
+        assert_eq!((outcome.submitted, outcome.failed), (1, 0));
+        let prompts = llm.prompts.lock().unwrap().clone();
+        assert!(prompts[0].contains("left 0") && !prompts[1].contains("left 0"));
+        let sent = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["source_id"], candidates[1].source_id.to_string());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_claim_retired_during_the_call_gets_no_edge(pool: PgPool) {
+        let candidates = pairs(&pool, 1).await;
+        let (server, api) = api_answering(201).await;
+        let llm = Script {
+            retires: Some((pool.clone(), candidates[0].target_id)),
+            ..Script::default()
+        };
+        let budget = RateLimitBudget::default();
+        let outcome = classify_and_submit(&pool, &llm, &budget, Some(&api), &candidates)
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::default());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// 11 minutes are more than a token of 15 minutes leaves for waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_before_the_token_does() {
+        let api = EdgeApi {
+            client: reqwest::Client::new(),
+            endpoint: String::new(),
+            token: "of unknown age".into(),
+        };
+        assert!(!rate_limit_budget(Some(&api)).wait(11 * 60).await);
+        assert!(rate_limit_budget(None).wait(11 * 60).await);
     }
 }
