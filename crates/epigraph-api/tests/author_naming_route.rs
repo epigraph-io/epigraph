@@ -790,7 +790,8 @@ async fn an_agent_of_a_role_is_admitted_while_its_human_holds_the_role(pool: PgP
         "no_role_holder"
     );
     let (status, body) = submit(&state, x, x, None).await;
-    assert_ne!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("ROL01"), "{body}");
 
     viewer_fixture::grant_role_now(&pool, role, human).await;
     assert_eq!(verdict(&state, x, &query).await["verdict"], "admitted");
