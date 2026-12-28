@@ -5566,3 +5566,127 @@ async fn an_act_that_cannot_derive_such_an_edge_anew_changes_nothing(pool: PgPoo
     let shows = betp(&pool, &s, dora, y).await;
     assert!((shows - supported_by(&[OWN])).abs() < 1e-9, "{shows}");
 }
+
+/// The advisory lock that holds an act in [`an_act_beside`].
+const PAUSE: i64 = 555_001;
+
+/// `x` and `y` feed `z`, which stays private to dora; `x` has evidence that stays
+/// private to eve. dora shares `y` with a team eve is not in. eve makes `x`
+/// public: before that, or (`beside`) while dora's act is held at its write of
+/// `y`'s number. The two acts lock nothing in common there, since eve does not see
+/// `z`, so eve's commits. dora's folds `z` too: `y` is another group's now and no
+/// longer counts, and of `x` only what it shows now does,
+/// 1 - 0.4 * (1 - 0.56 * 0.6) / 2 = 0.8672. With all `x` had it would be 0.9075.
+async fn an_act_beside(pool: &PgPool, x_in_team: bool, beside: bool) {
+    use sqlx::Executor;
+    let s = app_role(pool).await;
+    let ours = team(pool, "team").await;
+    let third = team(pool, "third-team").await;
+    let (dora, _) = fixture::seed_human_operator(pool, "fed-author").await;
+    let (eve, _) = fixture::seed_human_operator(pool, "feeder-author").await;
+    add_member(pool, ours, eve, "admin").await;
+    add_member(pool, ours, dora, "reader").await;
+    add_member(pool, third, dora, "admin").await;
+    let x = if x_in_team {
+        let x = write(pool, &s, eve, "x", "team", Some(ours)).await;
+        only_own(pool, &s, eve, x).await;
+        hide_input(pool, &s, eve, x, STAYS).await;
+        x
+    } else {
+        claim_with_more(pool, &s, eve, "x").await
+    };
+    let y = own_claim(pool, &s, dora, "y").await;
+    let z = own_claim(pool, &s, dora, "z").await;
+    wire(pool, x, eve, z, "supports").await;
+    wire(pool, y, dora, z, "supports").await;
+    refold(pool, &s, dora, z).await;
+
+    if beside {
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION pause_act() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS \
+               $$ BEGIN PERFORM pg_advisory_xact_lock({PAUSE}); RETURN NEW; END $$; \
+             CREATE TRIGGER pause_act AFTER UPDATE OF pignistic_prob ON claims FOR EACH ROW \
+               WHEN (NEW.id = '{y}') EXECUTE FUNCTION pause_act()"
+        ))
+        .execute(pool)
+        .await
+        .expect("pause the act at `y`");
+        let mut hold = pool.acquire().await.expect("acquire").detach();
+        hold.execute(format!("SELECT pg_advisory_lock({PAUSE})").as_str())
+            .await
+            .expect("hold");
+        let meanwhile = async {
+            let mut held = false;
+            for _ in 0..1_200 {
+                held = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                      WHERE l.locktype = 'advisory' AND l.objid::bigint = $1 AND NOT l.granted \
+                        AND d.datname = current_database())",
+                )
+                .bind(PAUSE)
+                .fetch_one(pool)
+                .await
+                .expect("pg_locks");
+                if held {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(held, "PREMISE: dora's act reached the pause");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                publicize(pool, &s, eve, &[x]),
+            )
+            .await
+            .expect("PREMISE: eve's act does not wait for dora's")
+            .expect("public");
+            assert_eq!(
+                tenancy(pool, "claims", x).await.0,
+                "public",
+                "PREMISE: eve's act committed while dora's was held"
+            );
+            assert_ne!(
+                tenancy(pool, "claims", y).await.1,
+                third,
+                "PREMISE: dora's act is still open"
+            );
+            hold.execute(format!("SELECT pg_advisory_unlock({PAUSE})").as_str())
+                .await
+                .expect("let go");
+        };
+        let ids = [y];
+        let (shared, ()) = tokio::join!(share(pool, &s, dora, &ids, third), meanwhile);
+        shared.expect("shared");
+    } else {
+        publicize(pool, &s, eve, &[x]).await.expect("public");
+        share(pool, &s, dora, &[y], third).await.expect("shared");
+    }
+    let want = supported_by(&[OWN]);
+    for when in ["at once", "after the replay"] {
+        if when != "at once" {
+            replay(pool).await;
+        }
+        let shows = betp(pool, &s, dora, z).await;
+        assert!((shows - want).abs() < 1e-9, "{when}: {shows}, not {want}");
+    }
+}
+
+/// The other act commits after this one asked which feeding claims are still to
+/// be followed: it asks again after its walk.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_does_not_count_what_one_that_commits_beside_it_has_yet_to_follow(pool: PgPool) {
+    an_act_beside(&pool, false, true).await;
+}
+
+/// The same, where the claim that becomes public was a team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_does_not_count_what_a_teams_claim_showed_before_one_beside_it(pool: PgPool) {
+    an_act_beside(&pool, true, true).await;
+}
+
+/// One act after the other: the question names the claims downstream too, not
+/// only the moved ones.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_asks_for_the_claims_downstream_of_it_too(pool: PgPool) {
+    an_act_beside(&pool, false, false).await;
+}
