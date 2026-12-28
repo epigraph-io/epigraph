@@ -1364,6 +1364,7 @@ impl MatchCandidateRepo {
              WHERE e.relationship IN ('CORROBORATES', 'corroborates')
                AND (e.source_id = $1 OR e.target_id = $1)
                AND (e.valid_to IS NULL OR e.valid_to > now())
+               AND far.is_current
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:far} */",
             2,
         );
