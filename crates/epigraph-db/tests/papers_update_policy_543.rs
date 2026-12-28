@@ -37,6 +37,7 @@ struct World {
     plain: PgPool,
     team: Uuid,
     other: Uuid,
+    reader_home: Uuid,
     writer: Viewer,
     reader: Viewer,
     stranger: Viewer,
@@ -47,7 +48,7 @@ struct World {
 async fn world(pool: &PgPool) -> World {
     let (human, human_home) = fixture::seed_human_operator(pool, "p543-human").await;
     let (writer, _) = fixture::seed_human_operator(pool, "p543-writer").await;
-    let (reader, _) = fixture::seed_human_operator(pool, "p543-reader").await;
+    let (reader, reader_home) = fixture::seed_human_operator(pool, "p543-reader").await;
     let (stranger, other) = fixture::seed_human_operator(pool, "p543-stranger").await;
     let (operated, _) = fixture::seed_agent_with_group(pool, "p543-operated").await;
     let team = fixture::verb_team_group(pool, "p543 team", human).await;
@@ -89,6 +90,7 @@ async fn world(pool: &PgPool) -> World {
         plain: fixture::downgraded_pool(pool, "epigraph_app").await,
         team,
         other,
+        reader_home,
         writer: as_agent(writer).await,
         reader: as_agent(reader).await,
         stranger: as_agent(stranger).await,
@@ -304,38 +306,43 @@ async fn a_second_teams_import_of_a_public_paper_returns_the_row_unchanged(pool:
     for (doi, owner) in [("10.5543/teams", w.team), ("10.5543/nobodys", WORLD)] {
         let paper = bare_paper(&pool, doi, "public", owner).await;
         let before = row_of(&pool, paper).await;
-        let decl = TenancyDecl::public(w.other);
+        // Another team's writer, and a reader of the paper's own team: neither
+        // writes the owner group.
+        for (viewer, home) in [(&w.stranger, w.other), (&w.reader, w.reader_home)] {
+            let decl = TenancyDecl::public(home);
 
-        let mut tx = w.scoped.begin_as(&w.stranger).await.expect("stamped tx");
-        let planned = PaperRepository::planned(&mut *tx, doi, Some("The importer's title"), decl)
-            .await
-            .expect("planned");
-        drop(tx);
-        assert_eq!(
-            (planned.id, planned.title, planned.exists),
-            (paper, None, true),
-            "{doi}: no title is announced that the import will not store"
-        );
+            let mut tx = w.scoped.begin_as(viewer).await.expect("stamped tx");
+            let planned =
+                PaperRepository::planned(&mut *tx, doi, Some("The importer's title"), decl)
+                    .await
+                    .expect("planned");
+            drop(tx);
+            assert_eq!(
+                (planned.id, planned.title, planned.exists),
+                (paper, None, true),
+                "{doi}: no title is announced that the import will not store"
+            );
 
-        let stored = import(&w, &w.stranger, doi, decl).await;
-        assert_eq!((stored.id, stored.title), (paper, None), "{doi}");
+            let stored = import(&w, viewer, doi, decl).await;
+            assert_eq!((stored.id, stored.title), (paper, None), "{doi}");
 
-        let mut tx = w.scoped.begin_as(&w.stranger).await.expect("stamped tx");
-        assert_eq!(
-            PaperRepository::set_source_digest_if_null(&mut tx, paper, &digest)
+            let mut tx = w.scoped.begin_as(viewer).await.expect("stamped tx");
+            assert_eq!(
+                PaperRepository::set_source_digest_if_null(&mut tx, paper, &digest)
+                    .await
+                    .expect("an ingest of a shared paper goes on without recording a digest"),
+                SourceDigestSet::NotWritable,
+                "{doi}"
+            );
+            tx.commit().await.expect("commit");
+            assert_eq!(row_of(&pool, paper).await, before, "{doi}");
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM papers WHERE doi = $1")
+                .bind(doi)
+                .fetch_one(&pool)
                 .await
-                .expect("an ingest of a shared paper goes on without recording a digest"),
-            SourceDigestSet::NotWritable,
-            "{doi}"
-        );
-        tx.commit().await.expect("commit");
-        assert_eq!(row_of(&pool, paper).await, before, "{doi}");
-        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM papers WHERE doi = $1")
-            .bind(doi)
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-        assert_eq!(rows, 1, "{doi}: no second public row");
+                .expect("count");
+            assert_eq!(rows, 1, "{doi}: no second public row");
+        }
     }
 
     // The owner's writer, and an operated agent writing for the team, fill it.
@@ -386,6 +393,16 @@ async fn a_second_teams_import_holds_the_rows_lock(pool: PgPool) {
         "55P03",
         "another writer of the paper waits for the import"
     );
+    // Exclusive among importers: a shared lock would let two in side by side,
+    // and one of them could then not go on to change the row.
+    for (lock, want) in [("SHARE", "55P03"), ("KEY SHARE", "1")] {
+        let sql = format!("SELECT 1 FROM papers WHERE id = $1 FOR {lock} NOWAIT");
+        assert_eq!(
+            outcome(sqlx::query(&sql).bind(paper).execute(&pool).await),
+            want,
+            "FOR {lock} beside the import"
+        );
+    }
     tx.rollback().await.expect("rollback");
     assert_eq!(
         outcome(sqlx::query(probe).bind(paper).execute(&pool).await),

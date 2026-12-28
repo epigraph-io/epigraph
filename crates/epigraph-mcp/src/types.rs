@@ -2688,7 +2688,9 @@ pub struct PaperResponse {
     /// its own; a later ingest of other text into the same row was answered
     /// `source_digest_mismatch` and changed nothing). Lowercase hex of `source_digest_alg`. `null`
     /// when no Tier-1 ingest has recorded one (a Tier-2 paper, a chunked
-    /// ingest, a paper ingested before 377) and for an unknown document.
+    /// ingest, a paper ingested before 377, a paper whose Tier-1 ingests all
+    /// came from agents that do not write its owner group: each was answered
+    /// `source_digest_not_recorded`) and for an unknown document.
     pub source_digest: Option<String>,
     /// `"blake3"` (plain, unkeyed BLAKE3 over the text's bytes) when
     /// `source_digest` is set, else `null`.

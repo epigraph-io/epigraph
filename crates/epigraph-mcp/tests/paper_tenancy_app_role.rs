@@ -34,7 +34,7 @@ use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools;
-use epigraph_mcp::tools::ingestion::do_ingest_document;
+use epigraph_mcp::tools::ingestion::{do_ingest_document, do_ingest_document_spine};
 use epigraph_mcp::types::{
     CheckAlreadyIngestedParams, IngestDocumentInlineParams, QueryPaperParams,
 };
@@ -326,7 +326,68 @@ async fn a_public_ingest_leaves_another_groups_paper_as_it_is(pool: PgPool) {
                 .expect("a second group's public ingest completes")
         }
     };
-    ingest(tier_1(doi)).await;
+    let waited = json_of(&ingest(tier_1(doi)).await);
+    assert_eq!(
+        (
+            &waited["paper_title"],
+            &waited["source_digest_not_recorded"]
+        ),
+        (&serde_json::Value::Null, &serde_json::json!(true)),
+        "the answer gives the row as it is: {waited}"
+    );
+    let spine = json_of(
+        &do_ingest_document_spine(
+            &server,
+            &viewer,
+            &tier_1(doi),
+            Some(&token),
+            VisibilityChoice::Public,
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("spine ingest"),
+    );
+    assert_eq!(
+        (&spine["paper_title"], &spine["source_digest_not_recorded"]),
+        (&serde_json::Value::Null, &serde_json::json!(true)),
+        "{spine}"
+    );
+    let queue = |e: DocumentExtraction| {
+        let (server, viewer, token) = (&server, &viewer, &token);
+        async move {
+            let out = tools::ingestion::ingest_document_inline(
+                server,
+                viewer,
+                IngestDocumentInlineParams {
+                    extraction: e,
+                    wait: Some(false),
+                    visibility: Some("public".to_string()),
+                    group_id: None,
+                    workflow_id: None,
+                    refuse_other_scope_copy: None,
+                },
+                Some(token),
+            )
+            .await
+            .map_err(|e| e.message.to_string())
+            .expect("queued ingest");
+            assert!(
+                server
+                    .background_tasks()
+                    .wait_idle(std::time::Duration::from_secs(60))
+                    .await,
+                "the detached walk did not finish"
+            );
+            json_of(&out)
+        }
+    };
+    let queued = queue(tier_1(doi)).await;
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(
+        queued.get("title"),
+        Some(&serde_json::Value::Null),
+        "the queued answer announces no title the walk will not store: {queued}"
+    );
     assert_eq!(
         sqlx::query_as::<_, Row>(row)
             .bind(doi)
@@ -347,7 +408,14 @@ async fn a_public_ingest_leaves_another_groups_paper_as_it_is(pool: PgPool) {
 
     // CALIBRATION: the same extraction does record all three on b's own paper.
     let own = "10.9999/paper-tenancy-own";
-    ingest(tier_1(own)).await;
+    let waited = json_of(&ingest(tier_1(own)).await);
+    assert_eq!(waited["paper_title"], "Title As B Read It");
+    assert!(
+        waited.get("source_digest_not_recorded").is_none(),
+        "{waited}"
+    );
+    let queued = queue(tier_1("10.9999/paper-tenancy-own-queued")).await;
+    assert_eq!(queued["title"], "Title As B Read It");
     let (id, title, journal, digest): Row = sqlx::query_as(row)
         .bind(own)
         .fetch_one(&pool)
