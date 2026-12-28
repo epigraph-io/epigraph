@@ -13,11 +13,11 @@
 
 mod viewer_fixture;
 
-use epigraph_db::MassFunctionRepository;
+use epigraph_db::{MassFunctionRepository, ScopedBeliefRepository};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, ensure_binary_frame, recompute_claim_cached_belief, EdgeFactorOutcome,
 };
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
@@ -229,8 +229,9 @@ async fn group_of(w: &World, claim: Uuid) -> Option<Uuid> {
     .expect("the claim's readers")
 }
 
-/// Run the binary; whether it did all it was asked. Exit 3 is a claim it held.
-async fn run_op(w: &World, args: &[&str]) -> bool {
+/// Run the binary; whether it did all it was asked, and what it said. Exit 3 is a
+/// claim it held.
+async fn run_op(w: &World, args: &[&str]) -> (bool, String) {
     let url = fixture::database_url_for(&w.pool).await;
     let out = Command::new(BIN)
         .args(args)
@@ -247,7 +248,7 @@ async fn run_op(w: &World, args: &[&str]) -> bool {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    out.status.success()
+    (out.status.success(), stdout)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -322,17 +323,23 @@ fn args_of(w: &World, act: Move, claims: &[Uuid], batch: usize) -> (Vec<String>,
 
 /// Move `claims`, `batch` at a time; returns the manifest its reversal takes.
 async fn apply(w: &World, act: Move, claims: &[Uuid], batch: usize) -> PathBuf {
+    apply_said(w, act, claims, batch).await.0
+}
+
+/// [`apply`], with what the command printed.
+async fn apply_said(w: &World, act: Move, claims: &[Uuid], batch: usize) -> (PathBuf, String) {
     let (args, manifest) = args_of(w, act, claims, batch);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    assert!(run_op(w, &args).await, "PREMISE: nothing is held");
+    let (all, said) = run_op(w, &args).await;
+    assert!(all, "PREMISE: nothing is held: {said}");
     for &c in claims {
         assert_eq!(group_of(w, c).await, Some(act.to(w)), "PREMISE: it moved");
     }
-    manifest
+    (manifest, said)
 }
 
-/// Reverse `manifest`; whether every claim went back.
-async fn reverse_what_may(w: &World, manifest: &Path) -> bool {
+/// Reverse `manifest`; whether every claim went back, and what the command said.
+async fn reverse_what_may(w: &World, manifest: &Path) -> (bool, String) {
     run_op(
         w,
         &[
@@ -346,7 +353,10 @@ async fn reverse_what_may(w: &World, manifest: &Path) -> bool {
 }
 
 async fn reverse(w: &World, act: Move, manifest: &Path, claims: &[Uuid]) {
-    assert!(reverse_what_may(w, manifest).await, "PREMISE: none is held");
+    assert!(
+        reverse_what_may(w, manifest).await.0,
+        "PREMISE: none is held"
+    );
     for &c in claims {
         assert_eq!(group_of(w, c).await, act.from(w), "PREMISE: it went back");
     }
@@ -615,20 +625,37 @@ async fn copy_fed(w: &World, first: Uuid, edge: Uuid, n: i32) -> Vec<Uuid> {
     ids
 }
 
-/// Store on `claim` what community `scope` sets for the frame: its own masses, 0.31
-/// for the claim, as the submission route stores them. Returns the row.
+/// Store on `claim` what community `scope` sets for the frame, as the submission
+/// route does: its own masses, 0.31 for the claim. Returns the row, which is the
+/// one the community had.
 async fn store_override(w: &World, claim: Uuid, scope: Uuid) -> Uuid {
-    sqlx::query_scalar(
-        "INSERT INTO ds_combined_beliefs (frame_id, claim_id, scope_type, scope_id, belief, \
-                                          plausibility, strategy_used, pignistic_prob) \
-         VALUES ($1, $2, 'community', $3, 0.2, 0.42, 'override', 0.31) RETURNING id",
+    store_scoped(w, claim, scope, "override", (0.2, 0.42, 0.31)).await
+}
+
+async fn store_scoped(
+    w: &World,
+    claim: Uuid,
+    scope: Uuid,
+    strategy: &str,
+    (bel, pl, betp): (f64, f64, f64),
+) -> Uuid {
+    let (scope, strategy) = (Some(scope), Some(strategy));
+    ScopedBeliefRepository::upsert(
+        &w.pool,
+        w.frame,
+        claim,
+        "community",
+        scope,
+        bel,
+        pl,
+        0.0,
+        0.0,
+        None,
+        strategy,
+        Some(betp),
     )
-    .bind(w.frame)
-    .bind(claim)
-    .bind(scope)
-    .fetch_one(&w.pool)
     .await
-    .expect("store the override")
+    .expect("store the community's row")
 }
 
 /// A community that sets its own masses for the frame.
@@ -659,46 +686,56 @@ async fn stored_row(w: &World, id: Uuid) -> (Uuid, String, f64) {
 
 /// A community's masses stored on a claim after it moved are the community's, for
 /// the readers the claim has now. The reversal does not give them to others: it
-/// holds the claim, and names the row and the community. With the row gone the
-/// claim goes back. A fold stored after the move does not hold its claim.
+/// holds the claim, and names the row and the community. That is so whether the
+/// community had no row before the move, a fold, or masses of its own, and also
+/// where the move refolded the claim. With the row gone the claim goes back. A
+/// fold stored after the move does not hold its claim.
 async fn an_override_stored_since_holds(pool: PgPool, act: Move) {
     let w = world(pool).await;
-    let held = claim(&w, "gets an override", act == Move::Restrict).await;
-    let free = claim(&w, "gets a fold", act == Move::Restrict).await;
-    let manifest = apply(&w, act, &[held, free], 500).await;
-    let community = overriding_community(&w).await;
-    let row = store_override(&w, held, community).await;
-    store_global(&w, free).await;
-    let was = stored_row(&w, row).await;
-    assert_eq!((was.0, was.1.as_str()), (act.to(&w), "group"), "PREMISE");
+    let public = act == Move::Restrict;
+    for before in [None, Some("dempster"), Some("override")] {
+        for refolded in [false, true] {
+            let case = format!("{act:?}, before: {before:?}, refolded: {refolded}");
+            let held = claim(&w, &format!("gets an override, {case}"), public).await;
+            let free = claim(&w, &format!("gets a fold, {case}"), public).await;
+            let feeder = claim(&w, &format!("feeds it, {case}"), public).await;
+            if refolded {
+                feed(&w, feeder, held, 0.5).await;
+            }
+            let community = overriding_community(&w).await;
+            if let Some(strategy) = before {
+                store_scoped(&w, held, community, strategy, (0.6, 1.0, ALONE)).await;
+            }
+            // Restricted, the feeder is what the claim no longer counts.
+            let mut moves = vec![held, free];
+            if refolded && public {
+                moves.push(feeder);
+            }
+            let manifest = apply(&w, act, &moves, 500).await;
+            let row = store_override(&w, held, community).await;
+            store_global(&w, free).await;
+            let was = stored_row(&w, row).await;
+            assert_eq!(was, (act.to(&w), "group".into(), 0.31), "PREMISE, {case}");
 
-    let url = fixture::database_url_for(&w.pool).await;
-    let out = Command::new(BIN)
-        .args(["reown-reverse", "--apply", "--manifest"])
-        .arg(&manifest)
-        .env("RUST_LOG", "warn")
-        .env_remove("DATABASE_URL")
-        .env_remove("MAINTENANCE_DATABASE_URL")
-        .env("EPIGRAPH_OPERATOR_MAINTENANCE_DSN", &url)
-        .output()
-        .expect("spawn epigraph-operator");
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(3), "a claim is held: {said}");
-    assert_eq!(group_of(&w, held).await, Some(act.to(&w)), "it stays");
-    assert_eq!(stored_row(&w, row).await, was, "and so does the override");
-    assert_eq!(group_of(&w, free).await, act.from(&w), "a fold goes back");
-    let line = (said.lines())
-        .find(|l| l.contains(&held.to_string()) && l.contains(&row.to_string()))
-        .unwrap_or_else(|| panic!("the refusal names claim and row: {said}"));
-    assert!(line.contains(&community.to_string()), "{line}");
-    assert!(line.contains("delete this row first"), "{line}");
+            let (all, said) = reverse_what_may(&w, &manifest).await;
+            assert!(!all, "a claim is held, {case}: {said}");
+            assert_eq!(group_of(&w, held).await, Some(act.to(&w)), "{case}");
+            assert_eq!(stored_row(&w, row).await, was, "the override, {case}");
+            assert_eq!(group_of(&w, free).await, act.from(&w), "a fold, {case}");
+            let line = (said.lines())
+                .find(|l| l.contains(&held.to_string()) && l.contains(&row.to_string()))
+                .unwrap_or_else(|| panic!("the refusal names claim and row, {case}: {said}"));
+            assert!(line.contains(&community.to_string()), "{case}: {line}");
+            assert!(line.contains("delete this row first"), "{case}: {line}");
 
-    sqlx::query("DELETE FROM ds_combined_beliefs WHERE id = $1")
-        .bind(row)
-        .execute(&w.pool)
-        .await
-        .expect("as the refusal says");
-    reverse(&w, act, &manifest, &[held]).await;
+            sqlx::query("DELETE FROM ds_combined_beliefs WHERE id = $1")
+                .bind(row)
+                .execute(&w.pool)
+                .await
+                .expect("as the refusal says");
+            reverse(&w, act, &manifest, &[held]).await;
+        }
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -740,7 +777,7 @@ async fn an_override_from_before_the_move_comes_back_as_it_was(pool: PgPool) {
             "{act:?}: it follows its claim, unchanged"
         );
         for m in manifests.iter().rev() {
-            assert!(reverse_what_may(&w, m).await, "{act:?}: none is held");
+            assert!(reverse_what_may(&w, m).await.0, "{act:?}: none is held");
         }
         expect(&w, moved, FED, "PREMISE: refolded again").await;
         assert_eq!(stored_row(&w, row).await, was, "{act:?}: as it was");
@@ -762,7 +799,11 @@ async fn a_claim_that_feeds_many_is_followed_in_parts(pool: PgPool) {
     let mut fed = copy_fed(&w, first, edge, 260).await;
     fed.push(first);
 
-    let manifest = apply(&w, Move::Restrict, &[moved], 500).await;
+    let (manifest, said) = apply_said(&w, Move::Restrict, &[moved], 500).await;
+    let told = (said.lines())
+        .filter(|l| l.starts_with("BELIEFS\t") && l.contains(" refolded, "))
+        .count();
+    assert!(told > 0, "a line for the first part: {said}");
     let parts: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM security_events WHERE event_type = 'cascade.widening_continued' \
             AND jsonb_array_length(details->'progress'->'refold') BETWEEN 1 AND 260",
@@ -801,22 +842,76 @@ async fn start(w: &World, act: Move, claim: Uuid) -> std::process::Child {
         .expect("spawn epigraph-operator")
 }
 
-/// Wait until a session of this database waits for a lock.
-async fn until_one_waits(w: &World) {
-    for _ in 0..1_000 {
-        let waits: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
-        )
-        .fetch_one(&w.pool)
-        .await
-        .expect("who waits");
-        if waits {
-            return;
+/// Sees who waits for `holder`, on a connection of its own: the pools of one test
+/// binary share theirs, so a poll on `World::pool` may itself wait longer than the
+/// command does.
+struct Watcher {
+    conn: PgConnection,
+    holder: i32,
+}
+
+impl Watcher {
+    /// `holder` is the session whose locks the command is to wait for.
+    async fn of(w: &World, holder: &mut PgConnection) -> Self {
+        let url = fixture::database_url_for(&w.pool).await;
+        Self {
+            conn: PgConnection::connect(&url).await.expect("the watcher"),
+            holder: sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(holder)
+                .await
+                .expect("the session's id"),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("PREMISE: the command waits for a lock");
+
+    /// Kill the waiting `command`, and end its session: one that waits for a lock
+    /// does not notice that its client is gone, and keeps what it has locked.
+    async fn dies(&mut self, mut command: std::process::Child) {
+        self.until_the_command_waits().await;
+        command.kill().expect("kill");
+        finished(command).await;
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity \
+              WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(self.holder)
+        .execute(&mut self.conn)
+        .await
+        .expect("end its session");
+    }
+
+    async fn until_the_command_waits(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE datname = current_database() AND pid <> $1 \
+                                   AND wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(self.holder)
+            .fetch_one(&mut self.conn)
+            .await
+            .expect("who waits");
+            if waits {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PREMISE: the command waits for the lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// A transaction that holds the rows of `claims`, as a writer of evidence does.
+async fn hold(w: &World, claims: &[Uuid]) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = w.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(claims)
+        .execute(&mut *tx)
+        .await
+        .expect("hold the claims");
+    tx
 }
 
 /// Its exit code, without blocking the runtime.
@@ -852,8 +947,9 @@ async fn a_link_written_beside_the_command_keeps_its_evidence(pool: PgPool) {
     .fetch_one(&mut *writer)
     .await
     .expect("the link");
+    let mut watcher = Watcher::of(&w, &mut writer).await;
     let command = start(&w, Move::Restrict, moved).await;
-    until_one_waits(&w).await;
+    watcher.until_the_command_waits().await;
     let free: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM claims WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
             .bind(fed)
@@ -897,14 +993,10 @@ async fn the_replay_finishes_what_a_command_that_died_left(pool: PgPool) {
     feed(&w, moved, fed, 0.5).await;
     store_global(&w, fed).await;
 
-    let mut reader = w.pool.begin().await.expect("begin");
-    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
-        .bind(fed)
-        .execute(&mut *reader)
-        .await
-        .expect("hold the fed claim");
+    let mut reader = hold(&w, &[fed]).await;
+    let mut watcher = Watcher::of(&w, &mut reader).await;
     let mut command = start(&w, Move::Restrict, moved).await;
-    until_one_waits(&w).await;
+    watcher.until_the_command_waits().await;
     assert_eq!(
         group_of(&w, moved).await,
         Some(w.home),
@@ -940,17 +1032,36 @@ async fn new_readers_never_see_the_number_of_the_old_ones(pool: PgPool) {
     feed(&w, stays, moved, 0.5).await;
     store_global(&w, moved).await;
     feed(&w, moved, fed, 0.5).await;
-    let mut writer = w.pool.begin().await.expect("begin");
-    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
-        .bind(fed)
-        .execute(&mut *writer)
+    // The Beta track had counted more than this claim's own evidence.
+    sqlx::query(
+        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0) \
+         ON CONFLICT (claim_id, frame_id) DO UPDATE SET hypothesis_index = 0",
+    )
+    .bind(moved)
+    .bind(w.frame)
+    .execute(&w.pool)
+    .await
+    .expect("the claim is h0");
+    sqlx::query("UPDATE claims SET beta_alpha = 2.1, beta_beta = 1.9 WHERE id = $1")
+        .bind(moved)
+        .execute(&w.pool)
         .await
-        .expect("hold the fed claim");
+        .expect("the track");
+    let mut writer = hold(&w, &[fed]).await;
+    let mut watcher = Watcher::of(&w, &mut writer).await;
     let command = start(&w, Move::Regroup, moved).await;
-    until_one_waits(&w).await;
+    watcher.until_the_command_waits().await;
     assert_eq!(group_of(&w, moved).await, Some(w.team), "PREMISE: it moved");
     expect(&w, moved, ALONE, "as its new readers first see it").await;
     assert!(close(truth(&w, moved).await, ALONE), "truth with it");
+    // Its own BBA adds 0.6 for h0 and 0.4 not for it to the prior's 1 and 1.
+    let (alpha, beta): (f64, f64) =
+        sqlx::query_as("SELECT beta_alpha, beta_beta FROM claims WHERE id = $1")
+            .bind(moved)
+            .fetch_one(&w.pool)
+            .await
+            .expect("the track");
+    assert!(close(alpha, 1.6) && close(beta, 1.4), "{alpha}, {beta}");
     let stored = stored_global(&w, moved).await;
     assert!(
         stored.iter().all(|&s| close(s, ALONE)),
@@ -960,6 +1071,197 @@ async fn new_readers_never_see_the_number_of_the_old_ones(pool: PgPool) {
     writer.rollback().await.expect("let go");
     assert_eq!(finished(command).await, Some(0), "the command succeeds");
     expect(&w, fed, ALONE, "its feeder left").await;
+}
+
+/// What an edge the engine derives gives the claim it feeds, of the source's
+/// belief: `supports` between two claims passes on 0.56 of it.
+const PASSED_ON: f64 = 0.56;
+
+/// `1 - (1 - 0.6)(1 - 0.56 * b1)... / 2`: own evidence, and derived edges from
+/// sources of belief `b1...`.
+fn fed_by(sources: &[f64]) -> f64 {
+    let left: f64 = sources.iter().map(|b| 1.0 - PASSED_ON * b).product();
+    1.0 - (1.0 - OWN) * left / 2.0
+}
+
+/// `stays` feeds `y`, `y` feeds `y2` and the compound `whole`. The team is given
+/// `y`, and then `y2` and `whole`, while the refold after the first move is still
+/// to come: another writer holds `other`, which `y` feeds too, so it gave up, or
+/// the command died. The team may not read `stays`, so it must see `y2` count `y`
+/// with `y`'s own evidence alone, 1 - 0.4 * (1 - 0.56 * 0.6) / 2 = 0.8672. With
+/// what `stays` gave `y` it would be 0.8823. `whole` counted that number, so its
+/// cache goes to full ignorance; its stored fold counts what `y2` counts.
+async fn a_later_move_beside_an_unfinished_one(w: &World, died: bool) {
+    let stays = claim(w, "stays", false).await;
+    let [y, y2, whole, other] = [
+        claim(w, "y", false).await,
+        claim(w, "y2", false).await,
+        claim(w, "whole", false).await,
+        claim(w, "other", false).await,
+    ];
+    derive(w, stays, y).await;
+    refold(w, y).await;
+    let y_was = 1.0 - (1.0 - OWN) * (1.0 - PASSED_ON * OWN);
+    for fed in [y2, whole, other] {
+        derive(w, y, fed).await;
+        refold(w, fed).await;
+        store_global(w, fed).await;
+        expect(w, fed, fed_by(&[y_was]), "PREMISE: it counts `stays`").await;
+    }
+    make_compound(w, whole).await;
+
+    let mut writer = hold(w, &[other]).await;
+    if died {
+        let mut watcher = Watcher::of(w, &mut writer).await;
+        let command = start(w, Move::Regroup, y).await;
+        watcher.dies(command).await;
+        assert_eq!(group_of(w, y).await, Some(w.team), "PREMISE: it moved");
+        apply(w, Move::Regroup, &[y2, whole], 500).await;
+    } else {
+        let (_, said) = apply_said(w, Move::Regroup, &[y, y2, whole], 1).await;
+        let line = (said.lines().find(|l| l.starts_with("BELIEFS-LEFT\t")))
+            .unwrap_or_else(|| panic!("PREMISE: a refold gave up: {said}"));
+        // `y` and the three it feeds.
+        assert!(line.contains("\t4 claim(s) to go on from"), "{line}");
+        let result = said.split_once("\nRESULT\n").expect("a result").1;
+        assert!(
+            result.contains("beliefs left to the maintenance replay: 4 claim(s)"),
+            "{said}"
+        );
+    }
+
+    for (when, last) in [("at once", false), ("after the replay", true)] {
+        if last {
+            replay(w).await;
+        }
+        expect(w, y, ALONE, when).await;
+        for (c, want) in [(y2, fed_by(&[OWN])), (whole, 0.5)] {
+            expect(w, c, want, when).await;
+            assert!(close(truth(w, c).await, want), "truth with it, {when}");
+            let stored = stored_global(w, c).await;
+            assert!(
+                stored.iter().all(|&s| close(s, fed_by(&[OWN]))),
+                "the stored fold, {when}: {stored:?}"
+            );
+        }
+        if !last {
+            expect(w, other, fed_by(&[y_was]), "PREMISE: still to follow").await;
+            writer.rollback().await.expect("let go");
+            writer = w.pool.begin().await.expect("begin");
+        }
+    }
+    expect(w, other, ALONE, "its feeder left").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_batch_does_not_count_what_an_earlier_one_has_yet_to_follow(pool: PgPool) {
+    a_later_move_beside_an_unfinished_one(&world(pool).await, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_command_does_not_count_what_a_dead_one_has_yet_to_follow(pool: PgPool) {
+    a_later_move_beside_an_unfinished_one(&world(pool).await, true).await;
+}
+
+/// `z` is the team's, and `x` and `y` feed it. The command that gave the team `y`
+/// died before its refold; the one that gives it `x` refolds `z`, and must not
+/// count what `y` showed with `stays`: 1 - 0.4 * (1 - 0.56 * 0.6)^2 / 2.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_follow_up_does_not_count_what_another_one_has_yet_to_follow(pool: PgPool) {
+    let w = world(pool).await;
+    let stays = claim(&w, "stays", false).await;
+    let [x, y, z] = [
+        claim(&w, "x", false).await,
+        claim(&w, "y", false).await,
+        claim(&w, "z", false).await,
+    ];
+    derive(&w, stays, y).await;
+    refold(&w, y).await;
+    for from in [x, y] {
+        derive(&w, from, z).await;
+    }
+    refold(&w, z).await;
+    apply(&w, Move::Regroup, &[z], 500).await;
+    expect(&w, z, ALONE, "PREMISE: the team reads neither").await;
+
+    let mut writer = hold(&w, &[z]).await;
+    let mut watcher = Watcher::of(&w, &mut writer).await;
+    let command = start(&w, Move::Regroup, y).await;
+    watcher.dies(command).await;
+    writer.rollback().await.expect("let go");
+    apply(&w, Move::Regroup, &[x], 500).await;
+    expect(&w, z, fed_by(&[OWN, OWN]), "after the second command").await;
+    replay(&w).await;
+    expect(&w, z, fed_by(&[OWN, OWN]), "after the replay").await;
+}
+
+/// A client's transaction is open while the command refolds. All is refolded, the
+/// output says that only a second look is left, and the replay takes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_open_second_look_is_not_called_left(pool: PgPool) {
+    let w = world(pool).await;
+    let moved = claim(&w, "moves", true).await;
+    let fed = claim(&w, "fed", true).await;
+    let unrelated = claim(&w, "unrelated", true).await;
+    feed(&w, moved, fed, 0.5).await;
+    let mut writer = w.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE claims SET truth_value = 0.4 WHERE id = $1")
+        .bind(unrelated)
+        .execute(&mut *writer)
+        .await
+        .expect("a write");
+    let (_, said) = apply_said(&w, Move::Restrict, &[moved], 500).await;
+    expect(&w, fed, ALONE, "its feeder left").await;
+    assert!(said.contains("\nBELIEFS-CHECK\t"), "{said}");
+    assert!(!said.contains("BELIEFS-LEFT"), "{said}");
+    assert!(!said.contains("beliefs left to the"), "{said}");
+    assert!(
+        said.contains("second look by the maintenance replay open: 1"),
+        "{said}"
+    );
+    writer.rollback().await.expect("let go");
+    replay(&w).await;
+    expect(&w, fed, ALONE, "after the replay").await;
+}
+
+/// The same in a later part of the refold: another writer refolds a claim that the
+/// first part left. The record of the first part still says that `truth_value`
+/// showed the number before, so it follows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_part_knows_which_truth_showed_the_cache(pool: PgPool) {
+    let w = world(pool).await;
+    let moved = claim(&w, "moves", true).await;
+    let first = fixture::seed_public_claim(&w.pool, w.operator, "first").await;
+    let edge = derive(&w, moved, first).await;
+    refold(&w, first).await;
+    let mut fed = copy_fed(&w, first, edge, 260).await;
+    fed.push(first);
+    let last = *fed.iter().max().expect("fed claims");
+
+    let mut writer = hold(&w, &[last]).await;
+    let mut watcher = Watcher::of(&w, &mut writer).await;
+    let command = start(&w, Move::Restrict, moved).await;
+    watcher.until_the_command_waits().await;
+    let left: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM security_events \
+                         WHERE event_type = 'cascade.widening_continued' \
+                           AND details->'progress'->'refold' ? $1)",
+    )
+    .bind(last.to_string())
+    .fetch_one(&w.pool)
+    .await
+    .expect("the progress rows");
+    assert!(left, "PREMISE: the first part left it");
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    recompute_claim_cached_belief(&mut writer, &bypass, last)
+        .await
+        .expect("refold");
+    writer.commit().await.expect("commit");
+    assert_eq!(finished(command).await, Some(0), "the command succeeds");
+    replay(&w).await;
+    expect(&w, last, 0.5, "nothing left to count").await;
+    let shown = truth(&w, last).await;
+    assert!(close(shown, 0.5), "no trace of the old one: {shown}");
 }
 
 /// Another writer refolds the fed claims between the batch and the command's own
@@ -975,14 +1277,10 @@ async fn a_refold_by_another_writer_does_not_leave_the_old_truth(pool: PgPool) {
         feed(&w, moved, to, 0.5).await;
     }
     let (_scoped, bypass) = fixture::bypass(&w.pool).await;
-    let mut writer = w.pool.begin().await.expect("begin");
-    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE")
-        .bind(vec![fed, by_hand])
-        .execute(&mut *writer)
-        .await
-        .expect("hold the fed claims");
+    let mut writer = hold(&w, &[fed, by_hand]).await;
+    let mut watcher = Watcher::of(&w, &mut writer).await;
     let command = start(&w, Move::Restrict, moved).await;
-    until_one_waits(&w).await;
+    watcher.until_the_command_waits().await;
     assert_eq!(group_of(&w, moved).await, Some(w.home), "PREMISE: it moved");
     for c in [fed, by_hand] {
         recompute_claim_cached_belief(&mut writer, &bypass, c)
@@ -1040,7 +1338,7 @@ async fn the_end_of_a_chain_shows_the_same_however_it_was_cut(pool: PgPool) {
         assert!(close(truth(&w, c[1]).await, y), "{how}: truth of y");
         assert!(close(truth(&w, c[2]).await, ALONE), "{how}: truth of z");
         for m in manifests.iter().rev() {
-            assert!(reverse_what_may(&w, m).await, "PREMISE: none is held");
+            assert!(reverse_what_may(&w, m).await.0, "PREMISE: none is held");
         }
         expect(&w, c[2], z, how).await;
         assert!(close(truth(&w, c[2]).await, z), "{how}: truth of z, back");
@@ -1132,7 +1430,7 @@ async fn any_order(w: &World, act: Move, seed: u64) {
             2 | 3 if !out.is_empty() => {
                 // It holds a claim whose neighbour a later command moved.
                 let manifest = out.remove(rng.below(out.len()));
-                if !reverse_what_may(w, &manifest).await {
+                if !reverse_what_may(w, &manifest).await.0 {
                     out.push(manifest);
                 }
                 "went back"
@@ -1259,7 +1557,7 @@ async fn any_chain(w: &World, act: Move, seed: u64) {
     }
     for _ in 0..12 {
         let Some(manifest) = out.pop() else { break };
-        if !reverse_what_may(w, &manifest).await {
+        if !reverse_what_may(w, &manifest).await.0 {
             out.insert(0, manifest);
         }
     }
