@@ -239,6 +239,9 @@ pub struct EnvPosture {
     /// [`Self::public_base_url`]. Validated; not yet installed
     /// ([`crate::errors::init_resource_metadata_url`] is the caller's).
     pub resource_metadata_url: String,
+    /// `EPIGRAPH_REQUIRE_SIGNATURES`: a submitted packet must carry a valid
+    /// signature ([`ApiConfig::require_packet_signatures`]).
+    pub require_packet_signatures: bool,
     /// `EPIGRAPH_EXPLORER_BASE_URL`; `None` when unset
     /// ([`AppState::with_explorer_base`] installs it).
     #[cfg(feature = "db")]
@@ -260,6 +263,7 @@ impl fmt::Debug for EnvPosture {
             .field("passkeys", &self.passkeys.as_ref().map(|_| "Passkeys"))
             .field("public_base_url", &self.public_base_url)
             .field("resource_metadata_url", &self.resource_metadata_url)
+            .field("require_packet_signatures", &self.require_packet_signatures)
             .finish()
     }
 }
@@ -281,6 +285,9 @@ impl fmt::Debug for EnvPosture {
 ///    the relying party cannot be built from;
 /// 7. a resource-metadata URL that cannot be embedded in a header;
 /// 8. an Explorer address that cannot be redirected to.
+///
+/// `EPIGRAPH_REQUIRE_SIGNATURES` and the belief-mode flags are read here too:
+/// any text is a value of theirs, so none of it is refused.
 ///
 /// A variable these gates read that is set but is not Unicode is refused too,
 /// before any refusal that follows from reading it as unset.
@@ -381,9 +388,18 @@ pub fn check_env_gates_from(
         .transpose()
         .map_err(BootRefusal::ExplorerBaseUrl)?;
 
+    let require_packet_signatures = get("EPIGRAPH_REQUIRE_SIGNATURES")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    // `belief_modes::current` parses these; read here so that one that is not
+    // Unicode is refused. Its default is the weaker mode of either guard.
+    for flag in epigraph_engine::belief_modes::env_vars() {
+        get(flag);
+    }
+
     Ok(EnvPosture {
         #[cfg(feature = "db")]
         explorer_base,
+        require_packet_signatures,
         jwt_config: Arc::new(jwt_config),
         search_cursor_key,
         rate_limit,
@@ -605,12 +621,24 @@ mod env_gate_tests {
             epigraph_db::MAINTENANCE_DATABASE_URL,
             epigraph_auth::JWT_SIGNING_KEY_VAR,
             "EPIGRAPH_JWT_SECRET",
+            "EPIGRAPH_REQUIRE_SIGNATURES",
+            "EPIGRAPH_COMPOUND_WRITE_GUARD",
+            "EPIGRAPH_CONTRADICT_COMPOUND_GUARD",
         ]
         .iter()
         .chain(epigraph_passkey::config::ALL_ENV)
         {
             assert!(covered.contains(*var), "CALIBRATION: {var} was not read");
         }
+    }
+
+    #[test]
+    fn packet_signatures_are_required_when_asked_for() {
+        for (value, required) in [("1", true), ("TRUE", true), ("yes", true), ("off", false)] {
+            let posture = gates(&[INSECURE, ("EPIGRAPH_REQUIRE_SIGNATURES", value)]).unwrap();
+            assert_eq!(posture.require_packet_signatures, required, "{value}");
+        }
+        assert!(!gates(&[INSECURE]).unwrap().require_packet_signatures);
     }
 
     #[test]

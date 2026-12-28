@@ -78,6 +78,22 @@ async fn a_key_or_dsn_that_is_not_unicode_is_refused_by_name() {
         }),
     ));
 
+    // Read as unset, the first would accept what `refuse` turned off.
+    refusals.push((
+        "EPIGRAPH_ASSERTION_V1",
+        refusal(
+            "EPIGRAPH_ASSERTION_V1",
+            epigraph_api::oauth::assertion::AssertionV1Policy::from_env,
+        ),
+    ));
+    refusals.push((
+        epigraph_api::oauth::redirect::REDIRECT_ORIGINS_ENV,
+        refusal(
+            epigraph_api::oauth::redirect::REDIRECT_ORIGINS_ENV,
+            epigraph_api::oauth::redirect::RedirectOrigins::from_env,
+        ),
+    ));
+
     for (var, reason) in refusals {
         assert!(
             reason.contains(var) && reason.contains("not valid Unicode"),

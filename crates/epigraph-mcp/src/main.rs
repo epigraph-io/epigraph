@@ -744,9 +744,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
+    // A setting whose default is the weaker one must be readable when it is set.
+    if let Err(reason) = epigraph_engine::belief_modes::check_unicode() {
+        eprintln!("ERROR: {reason}");
+        std::process::exit(1);
+    }
+
     // Backlog 1646c653: the write opt-in is gone; say so on every transport,
-    // before every gate except the maintenance-DSN check above (and before the
-    // DB connect).
+    // before every other gate (and before the DB connect).
     if let Err(reason) = refuse_removed_unauthenticated_writes(cli.allow_unauthenticated_writes) {
         eprintln!("ERROR: {reason}");
         std::process::exit(1);
