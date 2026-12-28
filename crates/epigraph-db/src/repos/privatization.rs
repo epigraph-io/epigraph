@@ -2119,7 +2119,8 @@ impl PrivatizationRepository {
     /// How many distinct authors would lose read access to their OWN claims.
     ///
     /// An author loses access when a claim they wrote moves into a group they
-    /// are not a live member of. This drives the dual-control acknowledgement
+    /// are not a live member of, by migration 273's roster: a stored membership
+    /// that has lapsed reads nothing. This drives the dual-control acknowledgement
     /// (`privatization_plans.acknowledge_author_loss`), so it must count every
     /// affected author and not merely the ones the actor can see.
     ///
@@ -2145,10 +2146,8 @@ impl PrivatizationRepository {
               FROM public.claims c
              WHERE c.id = ANY($1)
                AND NOT EXISTS (
-                     SELECT 1 FROM public.group_memberships m
-                      WHERE m.group_id = $2
-                        AND m.agent_id = c.agent_id
-                        AND m.revoked_at IS NULL)
+                     SELECT 1 FROM public.epigraph_group_live_roster($2) r
+                      WHERE r.agent_id = c.agent_id)
                /* {VISIBILITY:c} */
             "#,
             3,
@@ -5234,7 +5233,10 @@ impl PrivatizationRepository {
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
     ///
-    /// Statement 1b clears the claim's stored cluster labels, 7b its graph
+    /// Statement 1b clears the claim's stored cluster labels, 7a the matcher's
+    /// words about it
+    /// ([`crate::repos::match_candidate::MatchCandidateRepo::clear_words_of_sealed_conn`]),
+    /// 7b its graph
     /// neighbourhoods' labels and its graph-map membership rows, 7c its text
     /// and the names in the stored Atlas maps that drew it
     /// ([`crate::repos::seal_map_rows`]).
@@ -5801,6 +5803,13 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
         }
+
+        // 7a. The matcher's words about the claims.
+        crate::repos::match_candidate::MatchCandidateRepo::clear_words_of_sealed_conn(
+            conn, &sealed,
+        )
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
 
         // 7b. The claims' places on the graph map (backlog 06cdffaa).
         crate::repos::seal_map_rows::SealMapRowsRepository::clear_graph_rows_conn(

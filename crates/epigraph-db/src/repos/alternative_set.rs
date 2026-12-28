@@ -145,6 +145,7 @@ impl AlternativeSetRepository {
               AND contr.candidate_state = 'committed'
               AND ca.candidate_state = 'committed' AND cb.candidate_state = 'committed'
               AND ct.candidate_state = 'committed'
+              AND ca.is_current AND cb.is_current AND ct.is_current
               /* {VISIBILITY:ca} */ /* {VISIBILITY:cb} */ /* {VISIBILITY:ct} */
               /* {EDGE_VISIBILITY:s1} */ /* {EDGE_VISIBILITY:s2} */ /* {EDGE_VISIBILITY:contr} */
         )

@@ -40,13 +40,13 @@
 //!
 //! # This is the HTTP-layer half, and it is NOT the authorization
 //!
-//! Migration 081's `epigraph_privatization_plan_guard` enforces **condition 3**
+//! `epigraph_privatization_plan_guard` (081, on the live roster since 541) enforces **condition 3**
 //! — and only condition 3 — in the database. It is armed `BEFORE INSERT OR
 //! UPDATE` unqualified and short-circuits in its body on "nothing this guard
 //! governs changed", so it runs on every INSERT and on every statement that
 //! moves `target_group_id`, `mode` or `created_by`, whether or not the statement
 //! names that column. `pp_four_eyes` (080) and
-//! `epigraph_privatization_approver_guard` (081) enforce the approval rules
+//! `epigraph_privatization_approver_guard` (081, 541) enforce the approval rules
 //! there too, the latter on the same unqualified arming.
 //!
 //! **Condition 4 has no database half.** `role='admin'` in the target group is a

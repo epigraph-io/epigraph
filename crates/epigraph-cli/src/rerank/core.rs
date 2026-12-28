@@ -11,6 +11,7 @@
 //!
 //! All share the same batch loop, prompt, and edge-creation helpers.
 
+use epigraph_db::repos::claim::not_sealed_sql;
 use epigraph_engine::matching::verifier::ClaimCheck;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -36,7 +37,8 @@ pub enum ClaimScope {
     /// An edge is written only while both ends are still in the scope.
     #[default]
     PublicCurrent,
-    /// Every claim the connection reads. For a caller that has already chosen
+    /// Every claim the connection reads, less the sealed ones, whose text is a
+    /// placeholder. For a caller that has already chosen
     /// its pairs under its own rule: the cross-source verifier
     /// ([`crate::matching_client::RerankBridgesClient`]).
     Corpus,
@@ -49,7 +51,7 @@ impl ClaimScope {
             Self::PublicCurrent => {
                 format!("AND {} AND {}", public_current(a), public_current(b))
             }
-            Self::Corpus => String::new(),
+            Self::Corpus => format!("AND {} AND {}", not_sealed_sql(a), not_sealed_sql(b)),
         }
     }
 }
@@ -661,7 +663,7 @@ async fn read_claims(
            FROM claims c WHERE c.id = ANY($1) {}",
             match scope {
                 ClaimScope::PublicCurrent => format!("AND {}", public_current("c")),
-                ClaimScope::Corpus => String::new(),
+                ClaimScope::Corpus => format!("AND {}", not_sealed_sql("c")),
             }
         ))
         .bind(ids)

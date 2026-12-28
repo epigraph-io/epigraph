@@ -3971,7 +3971,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "upsert_conn",
         "WRITE. The matcher's upsert of one `match_candidates` row, a table with no tenancy \
          columns to filter on, on the caller's transaction so the candidate commits with its \
-         edge. It returns only that row's id, verdict and whether it was already decided.",
+         edge. It returns only that row's id, verdict, rationale and whether it was already \
+         decided, to the caller that wrote them.",
+    ),
+    (
+        "match_candidate.rs",
+        "clear_words_of_sealed_conn",
+        "WRITE: clears the verifier's words from the candidates of the claims a seal covers, and \
+         returns a count. Called only by `seal_claims_conn`, bounded to the claims it sealed, in \
+         its maintenance transaction.",
     ),
     (
         "match_candidate.rs",

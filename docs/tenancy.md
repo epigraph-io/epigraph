@@ -3069,6 +3069,15 @@ plaintext is one `pg_dump` away.
   later seal leaves that row as it is, readable to the admin who made the edit
   and to instance admins (where admin scopes are armed, only while elevated). The
   seal preview says so in `side_effects.stays_plaintext`.
+- **The cross-source matcher's words go from its candidates, not from its links.**
+  A seal clears the verifier's rationale, and what its notes hold that is made
+  from the text, from every `match_candidates` row of the claims it seals, and
+  migration 542's trigger stores none while a claim of the pair is sealed. That
+  the verifier declined or failed on the pair stays noted, and a promotion is
+  refused for it as before. A sealed claim is not offered to the matcher or to a
+  rerank run. An unseal does not bring the words back.
+  A link the matcher wrote before the seal keeps its properties, as every link of
+  the claim does; the preview says so.
 - **Belief inputs and edge properties are not sealed.** The numbers, evidence type
   and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
   and the properties of its edges stay readable, and an edge added while the claim
