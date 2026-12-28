@@ -717,6 +717,27 @@ async fn the_retired_count_and_the_node_types_follow_the_ends(pool: PgPool) {
             1,
             "{end:?}: only the edge whose other end is readable"
         );
+        // Asked about the far node: its edges onto the hub count only when the
+        // viewer can read that node itself.
+        let end = match end {
+            EdgeEnd::Source => EdgeEnd::Target,
+            EdgeEnd::Target => EdgeEnd::Source,
+        };
+        for (node, want) in [(theirs, 0), (mine, 1)] {
+            let of = IncidentEdges {
+                node_id: node.0,
+                node_type: node.1,
+                end,
+                relationship: None,
+            };
+            assert_eq!(
+                EdgeRepository::count_retired_incident(&pool, &c.viewer, &of, now)
+                    .await
+                    .expect("count_retired_incident"),
+                want,
+                "{end:?}: the node's own end"
+            );
+        }
     }
     let types = |id| EdgeRepository::endpoint_types(&pool, &c.viewer, id);
     assert_eq!(types(mine.0).await.expect("types"), ["paper"]);
