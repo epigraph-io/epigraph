@@ -62,7 +62,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::errors::DbError;
+use crate::errors::{DbError, RefusalKind};
 use crate::repos::edge::{EDGE_IN_FORCE, EDGE_IN_FORCE_UNALIASED};
 use crate::visibility::Viewer;
 
@@ -170,14 +170,15 @@ pub(crate) async fn sealed_among_locked_conn(
 /// write, so the claims are locked for this step alone and not for the inserts.
 ///
 /// # Errors
-/// The failing statement's error, or a sealed claim whose row was not deleted
-/// (row security hides a refused row from a `DELETE`). The caller must then
-/// not commit.
+/// The failing statement's error, or `DbError::Refused` (`State`) for a sealed
+/// claim whose row was not deleted (row security hides a refused row from a
+/// `DELETE`). The refusal names the run and counts rows; it names no claim. The
+/// caller must then not commit.
 async fn unplace_sealed_conn(
     conn: &mut sqlx::PgConnection,
     run_id: Uuid,
     claims: &[Uuid],
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     let sealed: Vec<Uuid> = sealed_among_locked_conn(&mut *conn, claims)
         .await?
         .into_iter()
@@ -194,10 +195,13 @@ async fn unplace_sealed_conn(
     .await?
     .rows_affected();
     if deleted < sealed.len() as u64 {
-        return Err(sqlx::Error::Protocol(format!(
-            "run {run_id}: {} of its claims are sealed and only {deleted} rows could be deleted",
-            sealed.len()
-        )));
+        return Err(DbError::Refused {
+            kind: RefusalKind::State,
+            message: format!(
+                "run {run_id}: {} of its claims are sealed and only {deleted} rows could be deleted",
+                sealed.len()
+            ),
+        });
     }
     Ok(())
 }
@@ -434,7 +438,8 @@ impl ClusterRunRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if any insert fails, including a `42501`
-    /// refusal from row security.
+    /// refusal from row security, and `DbError::Refused` when a sealed
+    /// paragraph's row could not be deleted. The caller must then not commit.
     pub async fn insert_bridge_run(
         conn: &mut sqlx::PgConnection,
         assignments: &[(Uuid, u32)],
@@ -647,7 +652,8 @@ impl ClusterRunRepository {
     /// without it, a run is a sweep's garbage until the row arrives.
     ///
     /// # Errors
-    /// The first failing statement's error; nothing is committed then.
+    /// The first failing statement's error, or `DbError::Refused` when a sealed
+    /// claim's row could not be deleted; nothing is committed then.
     pub async fn write_louvain_clusters(
         pool: &PgPool,
         run_id: Uuid,
@@ -655,7 +661,7 @@ impl ClusterRunRepository {
         degraded: bool,
         memberships: &[(Uuid, Uuid)],
         inter_cluster_edges: Option<&[&str]>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), DbError> {
         let mut tx = pool.begin().await?;
         sqlx::query(
             "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded)
@@ -727,7 +733,8 @@ impl ClusterRunRepository {
 
         let ids: Vec<Uuid> = memberships.iter().map(|(claim, _)| *claim).collect();
         unplace_sealed_conn(&mut tx, run_id, &ids).await?;
-        tx.commit().await
+        tx.commit().await?;
+        Ok(())
     }
 
     /// The Louvain job's retention sweep: keep the newest `retain` Louvain

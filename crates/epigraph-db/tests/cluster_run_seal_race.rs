@@ -37,7 +37,7 @@ use epigraph_db::repos::cluster_neighborhood::{ClusterNeighborhoodRepository, Ne
 use epigraph_db::repos::cluster_run::{ClusterRunRepository, NewGraphCluster};
 use epigraph_db::repos::privatization::PrivatizationRepository;
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_db::{DbError, RefusalKind, ScopedPool, SessionGucMode};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
@@ -328,12 +328,11 @@ async fn claims_are_free_while_a_bridge_run_is_written(pool: PgPool) {
     claims_are_free_while_a_run_writes(pool, Writer::Bridge, CLUSTERS).await;
 }
 
-/// A sealed claim whose row a run cannot delete fails the run: nothing of it is
-/// stored. (Row security leaves a refused row out of a `DELETE` in silence; a
-/// trigger does the same here.)
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_run_that_cannot_unplace_a_sealed_claim_is_not_stored(pool: PgPool) {
-    let s = seed(&pool).await;
+/// Seal the claim, and keep every membership row from being deleted. (Row
+/// security leaves a refused row out of a `DELETE` in silence; a trigger does
+/// the same here.)
+async fn a_sealed_claim_whose_rows_stay(pool: &PgPool) -> Seeded {
+    let s = seed(pool).await;
     let mut tx = pool.begin().await.expect("begin the seal");
     seal(&mut tx, &s).await;
     tx.commit().await.expect("commit the seal");
@@ -343,8 +342,48 @@ async fn a_run_that_cannot_unplace_a_sealed_claim_is_not_stored(pool: PgPool) {
         "CREATE TRIGGER test_keep BEFORE DELETE ON public.claim_cluster_membership \
          FOR EACH ROW EXECUTE FUNCTION public.test_keep()",
     ] {
-        sqlx::query(ddl).execute(&pool).await.expect("the trigger");
+        sqlx::query(ddl).execute(pool).await.expect("the trigger");
     }
+    s
+}
+
+/// The refusal is one the repository wrote (`DbError::Refused`), not a driver
+/// error, and it names the run and no claim.
+fn assert_refused(refused: &DbError, run_id: Option<Uuid>, s: &Seeded) {
+    assert!(
+        matches!(
+            refused,
+            DbError::Refused {
+                kind: RefusalKind::State,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let text = refused.to_string();
+    assert!(text.contains("sealed"), "{text}");
+    if let Some(run_id) = run_id {
+        assert!(text.contains(&run_id.to_string()), "{text}");
+    }
+    for claim in [s.sealed, s.open] {
+        assert!(!text.contains(&claim.to_string()), "{text}");
+    }
+}
+
+/// Every row that says a clustering run exists.
+async fn runs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM graph_cluster_runs")
+        .fetch_one(pool)
+        .await
+        .expect("count the runs")
+}
+
+/// A sealed claim whose row a run cannot delete fails the run: nothing of it is
+/// stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_that_cannot_unplace_a_sealed_claim_is_not_stored(pool: PgPool) {
+    let s = a_sealed_claim_whose_rows_stay(&pool).await;
+    let before = runs(&pool).await;
     let nightly = viewer_fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
     let (run_id, id) = (Uuid::new_v4(), Uuid::new_v4());
     let cluster = NewGraphCluster {
@@ -364,8 +403,23 @@ async fn a_run_that_cannot_unplace_a_sealed_claim_is_not_stored(pool: PgPool) {
     )
     .await
     .expect_err("the sealed claim's row is still there");
-    assert!(refused.to_string().contains("sealed"), "{refused}");
+    assert_refused(&refused, Some(run_id), &s);
     assert!(placed(&pool, CLUSTERS, run_id).await.is_empty());
+    assert_eq!(runs(&pool).await, before, "no run row is stored either");
+}
+
+/// The bridge run gives its caller the same refusal, before the caller commits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bridge_run_that_cannot_unplace_a_sealed_claim_is_refused(pool: PgPool) {
+    let s = a_sealed_claim_whose_rows_stay(&pool).await;
+    let before = runs(&pool).await;
+    let mut tx = pool.begin().await.expect("begin the run");
+    let refused = ClusterRunRepository::insert_bridge_run(&mut tx, &[(s.sealed, 0), (s.open, 0)])
+        .await
+        .expect_err("the sealed claim's row is still there");
+    assert_refused(&refused, None, &s);
+    drop(tx);
+    assert_eq!(runs(&pool).await, before);
 }
 
 macro_rules! orders {
