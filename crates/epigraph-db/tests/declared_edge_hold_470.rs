@@ -1743,6 +1743,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         assert_eq!(whole_schema(&pool).await, before);
     }
     for (name, undo) in [
+        ("546", repo_file("docs/runbooks/546-undo.sql")),
         ("482", repo_file("docs/runbooks/482-undo.sql")),
         ("456", repo_file("docs/runbooks/456-undo.sql")),
         ("455", repo_file("docs/runbooks/455-undo.sql")),

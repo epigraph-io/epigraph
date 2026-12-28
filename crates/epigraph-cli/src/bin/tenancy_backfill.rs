@@ -3592,6 +3592,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // unsealed and the words are stored with no error (fails OPEN, silently). The
     // owner is the control here.
     ("epigraph_match_candidate_sealed_words", 542),
+    // 546: whether a publish may make a link public for the group of its source.
+    // It reads the FORCEd `group_memberships` and `groups`: under a non-member
+    // owner it finds no writer and leaves the link private with no error (fails
+    // CLOSED, silently; the source team's own links then stay private).
+    ("epigraph_edges_source_link_hold", 546),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7888,6 +7893,8 @@ mod definer_register_tests {
         "epigraph_community_member_clear_folds",
         // 542: no matcher words about a sealed claim.
         "epigraph_match_candidate_sealed_words",
+        // 546: a publish asks who states a claim's or a workflow's link.
+        "epigraph_edges_source_link_hold",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

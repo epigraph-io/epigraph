@@ -418,6 +418,10 @@ Then, for the `publicize` claims:
    as 120 does on INSERT. That declaration is not recorded, so the rule is narrowed: only edges
    whose whole `(visibility, owner_group_id, co_owner_group_id)` tuple equals the meet that the
    old tenancy produces get rewritten. Anything else was a declaration and is left alone.
+   A claim or workflow link whose source belongs to a group that neither the publisher nor the
+   person who stated the link writes for keeps its pair and is not counted (migration 546, trigger
+   `edges_tenancy_source_link_hold`): a public link speaks for the group of its source, so that
+   group states it. The claim itself is published.
 9. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
    the principal and details `{claim_ids, owner_group_ids, reason, edges_widened,
    evidence_kept_private, migration, session_user}`.

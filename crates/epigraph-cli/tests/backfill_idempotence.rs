@@ -1810,6 +1810,8 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// before both.
 /// 482 re-states 413's edge tenancy and 455's publicize, so its runbook goes
 /// before both.
+/// 546 re-states 491's propagation and reads columns of 472 and 426, so its
+/// runbook goes before theirs.
 /// 491 re-states 420's propagation (`public.` written out), so its runbook goes
 /// before 420's.
 /// 519's INSERT trigger runs 421's append-only function, so its runbook goes
@@ -1820,6 +1822,7 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/546-undo.sql",
         "../../docs/runbooks/517-undo.sql",
         "../../docs/runbooks/516-undo.sql",
         "../../docs/runbooks/503-undo.sql",

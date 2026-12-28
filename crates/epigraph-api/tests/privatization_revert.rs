@@ -649,6 +649,55 @@ async fn an_act_that_overlaps_the_apply_counts_as_later(pool: PgPool) {
     );
 }
 
+/// A revert gives back the links of an analysis that concludes on a moved claim,
+/// also the one to a conclusion the plan never touched.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_gives_back_the_links_of_an_analysis_of_its_claims(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let moved = viewer_fixture::seed_public_claim(&pool, world.actor, "moved").await;
+    let other = viewer_fixture::seed_public_claim(&pool, world.actor, "other").await;
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, concluded_claim_ids) \
+         VALUES ('t', 'x', $1, $2) RETURNING id",
+    )
+    .bind(world.actor)
+    .bind(vec![moved, other])
+    .fetch_one(&pool)
+    .await
+    .expect("seed the analysis");
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'analysis', $2, 'claim', 'concludes') RETURNING id",
+    )
+    .bind(analysis)
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the link");
+    let of = || async {
+        sqlx::query_as::<_, (String, Uuid)>(
+            "SELECT visibility::text, owner_group_id FROM edges WHERE id = $1",
+        )
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("read the link")
+    };
+    let before = of().await;
+    assert_eq!(before.0, "public", "CALIBRATION");
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[moved]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    assert_eq!(
+        of().await,
+        ("group".to_string(), world.target_group),
+        "the analysis is private now, and so is its link"
+    );
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(of().await, before);
+}
+
 /// An apply moves only the rows that still stand where the preview froze them,
 /// so the pre-image of every row it moved is where the row came from. Whether a
 /// revert may still use that pre-image is a second question, which

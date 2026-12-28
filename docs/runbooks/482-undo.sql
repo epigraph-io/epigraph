@@ -18,7 +18,8 @@
 -- reverts a later re-statement. Idempotent.
 --
 -- ORDER: run this BEFORE `docs/runbooks/455-undo.sql` and
--- `docs/runbooks/413-undo.sql`, which refuse while 482's bodies stand.
+-- `docs/runbooks/413-undo.sql`, which refuse while 482's bodies stand. Run
+-- `docs/runbooks/546-undo.sql` first: 546's trigger asks who owns a link by 482's rule.
 --
 -- WHAT IT LEAVES: edges written or re-met while 482 was applied stay their
 -- source claims' groups', and public (nothing widens); and 482's

@@ -1,0 +1,727 @@
+//! Migration 546: what becomes of a link when one of its ends moves.
+//!
+//! * The links of a moved claim are met with the pair of an analysis,
+//!   experiment or result at their other end, and so are the links of an
+//!   analysis that concludes on the moved claim.
+//! * A publish makes a link from a claim or a workflow public when the person
+//!   who publishes, or the person who stated the link, writes for the group of
+//!   its source. Otherwise the link keeps its private tuple.
+//! * `docs/runbooks/546-undo.sql` restores the catalog below 546, and both files
+//!   refuse (55000) over a body they do not know.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use std::borrow::Cow;
+
+use epigraph_db::visibility::Viewer;
+use sqlx::migrate::Migrator;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
+
+/// `(visibility, owner, co-owner)`.
+type Tuple = (String, Uuid, Option<Uuid>);
+
+fn public_of(group: Uuid) -> Tuple {
+    ("public".into(), group, None)
+}
+
+fn private_to(group: Uuid) -> Tuple {
+    ("group".into(), group, None)
+}
+
+async fn tuple(pool: &PgPool, edge: Uuid) -> Tuple {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id, co_owner_group_id FROM edges WHERE id = $1",
+    )
+    .bind(edge)
+    .fetch_one(pool)
+    .await
+    .expect("the link")
+}
+
+async fn insert_edge(
+    conn: &mut PgConnection,
+    source: (Uuid, &str),
+    target: (Uuid, &str),
+    relationship: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(source.0)
+    .bind(source.1)
+    .bind(target.0)
+    .bind(target.1)
+    .bind(relationship)
+    .execute(conn)
+    .await
+    .expect("write the link");
+    id
+}
+
+/// A link written with no principal, as a maintenance writer does.
+async fn seeded_edge(pool: &PgPool, s: (Uuid, &str), t: (Uuid, &str), rel: &str) -> Uuid {
+    let mut conn = pool.acquire().await.expect("acquire");
+    insert_edge(&mut conn, s, t, rel).await
+}
+
+async fn stamp(conn: &mut PgConnection, viewer: Option<&Viewer>, agent: Uuid) {
+    let csv = |ids: &[Uuid]| {
+        ids.iter()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let (groups, writable, principal) = viewer.map_or_else(Default::default, |v| {
+        (
+            csv(v.group_bind().expect("a scoped viewer")),
+            csv(v.writable_groups()),
+            agent.to_string(),
+        )
+    });
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', $1, false), \
+                set_config('epigraph.writable_group_ids', $2, false), \
+                set_config('epigraph.principal_id', $3, false)",
+    )
+    .bind(groups)
+    .bind(writable)
+    .bind(principal)
+    .execute(conn)
+    .await
+    .expect("stamp the session");
+}
+
+/// A link `agent` writes on the application role.
+async fn stated_by(pool: &PgPool, agent: Uuid, s: (Uuid, &str), t: (Uuid, &str)) -> Uuid {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    let (s, t) = ((s.0, s.1.to_string()), (t.0, t.1.to_string()));
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, Some(&viewer), agent).await;
+        let id = insert_edge(&mut conn, (s.0, &s.1), (t.0, &t.1), "supports").await;
+        stamp(&mut conn, None, agent).await;
+        (conn, id)
+    })
+    .await
+}
+
+/// `agent` publishes `claim` with the product act on the application role.
+/// Returns the number of links the audit event says it widened.
+async fn publish(pool: &PgPool, agent: Uuid, claim: Uuid) -> i64 {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    let outcome: String = fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, Some(&viewer), agent).await;
+        let out = sqlx::query_scalar(
+            "SELECT outcome FROM public.epigraph_publicize_claims(ARRAY[$1], 'test')",
+        )
+        .bind(claim)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the act");
+        stamp(&mut conn, None, agent).await;
+        (conn, out)
+    })
+    .await;
+    assert_eq!(outcome, "publicized");
+    sqlx::query_scalar(
+        "SELECT (details ->> 'edges_widened')::bigint FROM security_events \
+          WHERE event_type = 'claim.publicized' \
+            AND details -> 'claim_ids' @> jsonb_build_array($1::uuid)",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("the audit event")
+}
+
+/// Set a claim's visibility as a maintenance re-tenant does.
+async fn set_visibility(pool: &PgPool, claim: Uuid, visibility: &str) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("allow declassify");
+    sqlx::query("UPDATE claims SET visibility = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(visibility)
+        .execute(&mut *tx)
+        .await
+        .expect("re-tenant the claim");
+    tx.commit().await.expect("commit");
+}
+
+async fn public_claim_of(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let id = fixture::seed_group_claim(pool, agent, group, content).await;
+    set_visibility(pool, id, "public").await;
+    id
+}
+
+// ===========================================================================
+// 1. A publish and the group that states the link
+// ===========================================================================
+
+/// Two teams. The first has a public claim; the second has a private one that
+/// its own admin publishes.
+struct Teams {
+    first: Uuid,
+    first_writer: Uuid,
+    first_reader: Uuid,
+    second: Uuid,
+    second_admin: Uuid,
+    source: Uuid,
+}
+
+async fn teams(pool: &PgPool) -> Teams {
+    let (first_admin, _) = fixture::seed_human_operator(pool, "546-first").await;
+    let (first_writer, _) = fixture::seed_human_operator(pool, "546-writer").await;
+    let (first_reader, _) = fixture::seed_human_operator(pool, "546-reader").await;
+    let (second_admin, _) = fixture::seed_human_operator(pool, "546-second").await;
+    let first = fixture::verb_team_group(pool, "546 first", first_admin).await;
+    let second = fixture::verb_team_group(pool, "546 second", second_admin).await;
+    fixture::verb_team_group_add(pool, first, first_writer, "writer").await;
+    fixture::verb_team_group_add(pool, first, first_reader, "reader").await;
+    // Everybody who states a link here can read and write the second team.
+    fixture::verb_team_group_add(pool, second, first_writer, "writer").await;
+    fixture::verb_team_group_add(pool, second, first_reader, "writer").await;
+    Teams {
+        first,
+        first_writer,
+        first_reader,
+        second,
+        second_admin,
+        source: public_claim_of(pool, first_admin, first, "546 the first team's claim").await,
+    }
+}
+
+impl Teams {
+    async fn draft(&self, pool: &PgPool, content: &str) -> Uuid {
+        fixture::seed_group_claim(pool, self.second_admin, self.second, content).await
+    }
+}
+
+/// Remove `agent` from the team `group`, as the maintenance role.
+async fn team_group_remove(pool: &PgPool, group: Uuid, agent: Uuid) {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let r = sqlx::query("SELECT * FROM public.epigraph_team_group_remove_member($1, $2, $3)")
+            .bind(group)
+            .bind(agent)
+            .bind("546 test")
+            .execute(&mut *conn)
+            .await;
+        (conn, r)
+    })
+    .await
+    .expect("the maintenance role removes the team member");
+}
+
+/// Neither who published nor who stated the link writes for the source's team:
+/// the claim is public, the link stays as it was, and the audit event does not
+/// count it. The team can still state the link itself.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publish_leaves_a_link_its_source_team_did_not_state(pool: PgPool) {
+    let t = teams(&pool).await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let by_second = stated_by(&pool, t.second_admin, (t.source, "claim"), (draft, "claim")).await;
+    let unrecorded = seeded_edge(&pool, (t.source, "claim"), (draft, "claim"), "contradicts").await;
+    for edge in [by_second, unrecorded] {
+        assert_eq!(tuple(&pool, edge).await, private_to(t.second), "PREMISE");
+    }
+
+    assert_eq!(publish(&pool, t.second_admin, draft).await, 0);
+    for edge in [by_second, unrecorded] {
+        assert_eq!(tuple(&pool, edge).await, private_to(t.second));
+    }
+
+    let own = stated_by(&pool, t.first_writer, (t.source, "claim"), (draft, "claim")).await;
+    assert_eq!(tuple(&pool, own).await, public_of(t.first));
+}
+
+/// A reader of the source's team states nothing for it, whether they wrote the
+/// link or publish its target, and neither does a writer who has left it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reader_and_a_former_writer_state_nothing_for_the_source_team(pool: PgPool) {
+    let t = teams(&pool).await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let mut edges = Vec::new();
+    for agent in [t.first_reader, t.first_writer] {
+        edges.push(stated_by(&pool, agent, (t.source, "claim"), (draft, "claim")).await);
+    }
+    team_group_remove(&pool, t.first, t.first_writer).await;
+    fixture::verb_team_group_add(&pool, t.first, t.second_admin, "reader").await;
+
+    assert_eq!(publish(&pool, t.second_admin, draft).await, 0);
+    for edge in edges {
+        assert_eq!(tuple(&pool, edge).await, private_to(t.second));
+    }
+}
+
+/// A link that a writer of the source's team stated becomes public with the
+/// claim, whoever publishes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_the_source_team_stated_is_published_with_its_target(pool: PgPool) {
+    let t = teams(&pool).await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let edge = stated_by(&pool, t.first_writer, (t.source, "claim"), (draft, "claim")).await;
+    assert_eq!(tuple(&pool, edge).await, private_to(t.second), "PREMISE");
+
+    assert_eq!(publish(&pool, t.second_admin, draft).await, 1);
+    assert_eq!(tuple(&pool, edge).await, public_of(t.first));
+}
+
+/// The person who publishes writes for the source's team as well: the link
+/// becomes public although its writer is not recorded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publisher_who_writes_for_the_source_team_publishes_its_link(pool: PgPool) {
+    let t = teams(&pool).await;
+    fixture::verb_team_group_add(&pool, t.first, t.second_admin, "writer").await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let edge = seeded_edge(&pool, (t.source, "claim"), (draft, "claim"), "supports").await;
+    assert_eq!(tuple(&pool, edge).await, private_to(t.second), "PREMISE");
+
+    assert_eq!(publish(&pool, t.second_admin, draft).await, 1);
+    assert_eq!(tuple(&pool, edge).await, public_of(t.first));
+}
+
+/// The same question for a workflow's link, and none for a link whose source
+/// the world owns (it has no team) or for a session without a principal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_link_is_asked_and_a_world_link_and_maintenance_are_not(pool: PgPool) {
+    let t = teams(&pool).await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let workflow = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, visibility, owner_group_id) \
+         VALUES ($1, $1::text, 0, 'g', 'public', $2)",
+    )
+    .bind(workflow)
+    .bind(t.first)
+    .execute(&pool)
+    .await
+    .expect("seed the workflow");
+    let world = fixture::seed_public_claim(&pool, t.second_admin, "546 a world claim").await;
+    let plan = seeded_edge(&pool, (workflow, "workflow"), (draft, "claim"), "executes").await;
+    let ownerless = seeded_edge(&pool, (world, "claim"), (draft, "claim"), "supports").await;
+    for edge in [plan, ownerless] {
+        assert_eq!(tuple(&pool, edge).await, private_to(t.second), "PREMISE");
+    }
+
+    assert_eq!(publish(&pool, t.second_admin, draft).await, 1);
+    assert_eq!(tuple(&pool, plan).await, private_to(t.second));
+    assert_eq!(tuple(&pool, ownerless).await, public_of(Uuid::nil()));
+
+    // No principal: what a plan's revert and an operator's repair run as.
+    sqlx::query("UPDATE edges SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+        .bind(plan)
+        .bind(t.first)
+        .execute(&pool)
+        .await
+        .expect("a maintenance statement");
+    assert_eq!(tuple(&pool, plan).await, public_of(t.first));
+}
+
+/// An update that also asks for something else is stored, all but the widening.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_held_link_keeps_the_rest_of_the_update(pool: PgPool) {
+    let t = teams(&pool).await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let edge = seeded_edge(&pool, (t.source, "claim"), (draft, "claim"), "supports").await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+        .bind(t.second_admin.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("stamp");
+    let written = sqlx::query(
+        "UPDATE edges SET visibility = 'public', owner_group_id = $2, \
+                          properties = '{\"note\": \"kept\"}' WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(t.first)
+    .execute(&mut *tx)
+    .await
+    .expect("the update")
+    .rows_affected();
+    tx.commit().await.expect("commit");
+    assert_eq!(written, 1);
+    assert_eq!(tuple(&pool, edge).await, private_to(t.second));
+    let note: Option<String> =
+        sqlx::query_scalar("SELECT properties ->> 'note' FROM edges WHERE id = $1")
+            .bind(edge)
+            .fetch_one(&pool)
+            .await
+            .expect("read");
+    assert_eq!(note.as_deref(), Some("kept"));
+}
+
+/// What a publish by `agent` asks for one link: public, and `owner`'s. Clears
+/// the declaration as well when there is one.
+async fn widen_as(pool: &PgPool, agent: Uuid, edge: Uuid, owner: Uuid) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+        .bind(agent.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("stamp");
+    sqlx::query(
+        "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL, \
+                          declared_owner_group_id = NULL, declared_co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(owner)
+    .execute(&mut *tx)
+    .await
+    .expect("the update");
+    tx.commit().await.expect("commit");
+}
+
+/// A link to a workflow is asked like one to a claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_to_a_workflow_is_asked_too(pool: PgPool) {
+    let t = teams(&pool).await;
+    let plan = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, visibility, owner_group_id) \
+         VALUES ($1, $1::text, 0, 'g', 'group', $2)",
+    )
+    .bind(plan)
+    .bind(t.second)
+    .execute(&pool)
+    .await
+    .expect("seed the workflow");
+    let edge = seeded_edge(&pool, (t.source, "claim"), (plan, "workflow"), "supports").await;
+    assert_eq!(tuple(&pool, edge).await, private_to(t.second), "PREMISE");
+
+    widen_as(&pool, t.second_admin, edge, t.first).await;
+    assert_eq!(tuple(&pool, edge).await, private_to(t.second));
+}
+
+/// The writer of a link is a person: a team in that place states nothing for
+/// the one who founded it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_as_the_writer_does_not_stand_for_its_founder(pool: PgPool) {
+    let t = teams(&pool).await;
+    let founded = fixture::verb_team_group(&pool, "546 founded", t.first_writer).await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let edge = seeded_edge(&pool, (t.source, "claim"), (draft, "claim"), "supports").await;
+    sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(founded)
+        .execute(&pool)
+        .await
+        .expect("record a team as the writer");
+
+    widen_as(&pool, t.second_admin, edge, t.first).await;
+    assert_eq!(tuple(&pool, edge).await, private_to(t.second));
+}
+
+/// A declared link was private because somebody declared it so, not because of
+/// its ends. Taking the declaration back is not a publish, and is not asked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn taking_a_declaration_back_is_not_asked(pool: PgPool) {
+    let t = teams(&pool).await;
+    let target = public_claim_of(&pool, t.second_admin, t.second, "546 public target").await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports', 'group', $3) RETURNING id",
+    )
+    .bind(t.source)
+    .bind(target)
+    .bind(t.second)
+    .fetch_one(&pool)
+    .await
+    .expect("declare the link");
+    let declared: Option<Uuid> =
+        sqlx::query_scalar("SELECT declared_owner_group_id FROM edges WHERE id = $1")
+            .bind(edge)
+            .fetch_one(&pool)
+            .await
+            .expect("read");
+    assert_eq!(declared, Some(t.second), "PREMISE");
+
+    widen_as(&pool, t.second_admin, edge, t.first).await;
+    assert_eq!(tuple(&pool, edge).await, public_of(t.first));
+}
+
+// ===========================================================================
+// 2. An analysis, an experiment and a result at the end of a link
+// ===========================================================================
+
+async fn analysis(pool: &PgPool, agent: Uuid, claims: &[Uuid]) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, concluded_claim_ids) \
+         VALUES ('t', 'x', $1, $2) RETURNING id",
+    )
+    .bind(agent)
+    .bind(claims)
+    .fetch_one(pool)
+    .await
+    .expect("seed the analysis")
+}
+
+/// One of two conclusions moves to another group. Every link of the analysis is
+/// met with the pair the analysis has afterwards: the one to the moved claim,
+/// the one to the other conclusion, and the one from its evidence.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_links_of_an_analysis_follow_it_when_a_conclusion_moves(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "546-author").await;
+    let (_, third) = fixture::seed_agent_with_group(&pool, "546-third").await;
+    let moved = public_claim_of(&pool, author, group, "546 moved").await;
+    let other = public_claim_of(&pool, author, group, "546 other").await;
+    let evidence: Uuid = sqlx::query_scalar(
+        "INSERT INTO evidence (claim_id, evidence_type, content_hash) \
+         VALUES ($1, 'observation', sha256('546'::bytea)) RETURNING id",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the evidence");
+    let a = analysis(&pool, author, &[moved, other]).await;
+    let to_moved = seeded_edge(&pool, (a, "analysis"), (moved, "claim"), "concludes").await;
+    let to_other = seeded_edge(&pool, (a, "analysis"), (other, "claim"), "concludes").await;
+    let from_evidence = seeded_edge(
+        &pool,
+        (evidence, "evidence"),
+        (a, "analysis"),
+        "interpreted_by",
+    )
+    .await;
+    for e in [to_moved, to_other, from_evidence] {
+        assert_eq!(tuple(&pool, e).await.0, "public", "PREMISE");
+    }
+
+    set_visibility(&pool, moved, "group").await;
+    for e in [to_moved, to_other, from_evidence] {
+        assert_eq!(
+            tuple(&pool, e).await,
+            private_to(group),
+            "the analysis's group"
+        );
+    }
+
+    // The other conclusion goes to a third group. The analysis is now private to
+    // its author's own group (472), and the third group alone reads neither link.
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(other)
+        .bind(third)
+        .execute(&pool)
+        .await
+        .expect("move the other conclusion");
+    let pair: (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM analyses WHERE id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .expect("the analysis");
+    assert_eq!(pair, ("group".to_string(), group), "PREMISE");
+    assert_eq!(
+        tuple(&pool, to_other).await,
+        ("group".to_string(), group, Some(third)),
+        "read by who reads both ends"
+    );
+    assert_eq!(tuple(&pool, to_moved).await, private_to(group));
+}
+
+/// An experiment's and a result's link to a claim that is not the hypothesis:
+/// the claim moves, and the link is met with the pair of the experiment, on
+/// either side.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_of_an_experiment_or_result_is_met_with_its_pair(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "546-author").await;
+    let (_, third) = fixture::seed_agent_with_group(&pool, "546-third").await;
+    let hypothesis = fixture::seed_group_claim(&pool, author, group, "546 hypothesis").await;
+    let sample = public_claim_of(&pool, author, group, "546 sample").await;
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'p') RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(author)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the experiment");
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the result");
+    let links = [
+        seeded_edge(&pool, (x, "experiment"), (sample, "claim"), "supports").await,
+        seeded_edge(&pool, (sample, "claim"), (x, "experiment"), "supports").await,
+        seeded_edge(
+            &pool,
+            (r, "experiment_result"),
+            (sample, "claim"),
+            "supports",
+        )
+        .await,
+        seeded_edge(
+            &pool,
+            (sample, "claim"),
+            (r, "experiment_result"),
+            "supports",
+        )
+        .await,
+    ];
+    for e in links {
+        assert_eq!(tuple(&pool, e).await, private_to(group), "PREMISE");
+    }
+
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(sample)
+        .bind(third)
+        .execute(&pool)
+        .await
+        .expect("move the sample");
+    for e in links {
+        let (visibility, owner, co) = tuple(&pool, e).await;
+        assert_eq!(visibility, "group");
+        let mut readers = [Some(owner), co];
+        readers.sort();
+        let mut want = [Some(group), Some(third)];
+        want.sort();
+        assert_eq!(readers, want, "both groups are asked");
+    }
+}
+
+// ===========================================================================
+// 3. The migration and its undo
+// ===========================================================================
+
+fn up_to(max: i64) -> Migrator {
+    Migrator {
+        migrations: Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= max)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+}
+
+async fn migrate(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let done = up_to(max).run(&mut *conn).await;
+    if done.is_ok() {
+        sqlx::query("RESET ALL")
+            .execute(&mut *conn)
+            .await
+            .expect("RESET ALL");
+    } else {
+        drop(conn.detach());
+    }
+    done
+}
+
+/// Body, attributes, owner and ACL of 546's functions, and its trigger.
+async fn catalog(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws('|', p.proname, md5(p.prosrc), p.prosecdef, p.provolatile, \
+                          p.proconfig, p.proowner::regrole, p.proacl) \
+           FROM pg_proc p WHERE p.proname IN ('epigraph_propagate_tenancy', \
+                                              'epigraph_edges_source_link_hold') \
+         UNION ALL \
+         SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t \
+          WHERE t.tgname = 'edges_tenancy_source_link_hold' \
+          ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the catalog")
+}
+
+fn undo_sql() -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/546-undo.sql"),
+    )
+    .expect("the 546 undo runbook")
+}
+
+fn sqlstate(e: &sqlx::Error) -> Option<String> {
+    Some(e.as_database_error()?.code()?.into_owned())
+}
+
+const FOREIGN: &str = "CREATE OR REPLACE FUNCTION public.epigraph_propagate_tenancy() \
+     RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+     AS $$ BEGIN RETURN NULL; END $$";
+
+#[sqlx::test(migrations = false)]
+async fn the_546_undo_restores_the_catalog_below_546(pool: PgPool) {
+    migrate(&pool, 545).await.expect("below 546");
+    let before = catalog(&pool).await;
+    assert_eq!(before.len(), 1, "PREMISE: 491's body alone: {before:?}");
+    migrate(&pool, 546).await.expect("546");
+    let at = catalog(&pool).await;
+    assert_eq!(at.len(), 3, "{at:?}");
+    for run in 1..=2 {
+        sqlx::raw_sql(&undo_sql())
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("undo, run {run}: {e}"));
+        assert_eq!(catalog(&pool).await, before, "run {run}");
+    }
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 546")
+        .execute(&pool)
+        .await
+        .expect("forget 546");
+    migrate(&pool, 546).await.expect("546 again");
+    assert_eq!(catalog(&pool).await, at);
+}
+
+#[sqlx::test(migrations = false)]
+async fn migration_546_and_its_undo_refuse_a_foreign_body(pool: PgPool) {
+    migrate(&pool, 545).await.expect("below 546");
+    sqlx::raw_sql(FOREIGN)
+        .execute(&pool)
+        .await
+        .expect("foreign");
+    let at = catalog(&pool).await;
+    let e = migrate(&pool, 546).await.expect_err("546 refuses");
+    let code = match &e {
+        sqlx::migrate::MigrateError::Execute(e)
+        | sqlx::migrate::MigrateError::ExecuteMigration(e, _) => sqlstate(e),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("55000"), "{e}");
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    let e = sqlx::raw_sql(&undo_sql())
+        .execute(&mut *conn)
+        .await
+        .expect_err("the undo refuses");
+    drop(conn.detach());
+    assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
+    assert_eq!(catalog(&pool).await, at, "nothing changed");
+}
+
+/// 546's propagation reads the columns 472's undo drops, so that undo refuses
+/// while 546 stands, and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_472_undo_waits_for_the_546_undo(pool: PgPool) {
+    let undo_472 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/472-undo.sql"),
+    )
+    .expect("the 472 undo runbook");
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    let e = sqlx::raw_sql(&undo_472)
+        .execute(&mut conn)
+        .await
+        .expect_err("546 stands");
+    assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e:?}");
+    assert!(e.to_string().contains("Run 546-undo.sql first"), "{e}");
+}
