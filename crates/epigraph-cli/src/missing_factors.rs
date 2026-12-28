@@ -32,6 +32,9 @@
 //! [`LOCK_TIMEOUT`] on a lock another writer holds: keep a list to a few
 //! hundred links. Any failure rolls the whole list back.
 //!
+//! `--apply` writes no undo record. Save a copy of the affected factor and
+//! belief rows before it; `docs/runbooks/factor-audit.md` names them.
+//!
 //! A link reads its source's belief as it is at its turn. When a list holds
 //! two links in a row (A to B, B to C) and C comes first, C is folded from B's
 //! older belief: `--phase rewire-edges` refreshes it.

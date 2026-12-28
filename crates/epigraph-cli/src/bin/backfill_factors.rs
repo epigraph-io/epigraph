@@ -63,7 +63,9 @@
 //! Listed links (`--phase missing-factors --edges-from <list>`, never part of
 //! `all`): give each listed link the factor and the belief entry it misses,
 //! and touch no other link. It is a DRY RUN unless `--apply` is given: the
-//! same work in one transaction, printed link by link and rolled back. Take
+//! same work in one transaction, printed link by link and rolled back.
+//! `--apply` WRITES NO UNDO RECORD: save a copy of the affected factor and
+//! belief rows first (docs/runbooks/factor-audit.md names them). Take
 //! the list from a `factor-audit` manifest's header (`uncoupled_edge_ids`,
 //! `edge_entry_missing_ids`); see `epigraph_cli::missing_factors`.
 //!
@@ -126,6 +128,8 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
     /// missing-factors only: write. Without it that phase is a dry run.
+    /// Writes no undo record: save a copy of the affected factor and belief
+    /// rows first (docs/runbooks/factor-audit.md)
     #[arg(long, conflicts_with = "dry_run")]
     apply: bool,
     /// rewire-edges only: rewrite only edge-factor rows last written before

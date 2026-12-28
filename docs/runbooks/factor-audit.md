@@ -101,8 +101,13 @@ not stored again.
   target claims until it ends and gives up after ten seconds on a lock another
   writer holds, so keep a list to a few hundred links.
 - Any failure names its link and writes nothing of the list.
-- It keeps no undo record. Keep its output, and take a dry run of step 4
-  before and after.
+- **`--apply` writes no undo record**, and `factor-audit-reverse` does not undo
+  it. Before every `--apply`, save a copy of the rows it affects: the `factors`
+  and `mass_functions` rows of the listed links and of their target claims, the
+  targets' `claim_frames` rows, and the targets' `claims` rows, which hold the
+  stored belief it recomputes. Without that copy there is nothing to restore
+  from.
+- Keep its output, and take a dry run of step 4 before and after.
 
 ## Undo
 
