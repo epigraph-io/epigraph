@@ -18,6 +18,9 @@
 //!   `paper_id`, and an empty `query_paper`, exactly as for an unknown DOI.
 //! * Two agents' private ingests of one DOI give two rows; their public
 //!   ingests share one (the control: a public ingest behaves as before).
+//! * A public ingest of a document whose public paper belongs to another group
+//!   completes, and leaves the paper's title, journal and source digest as
+//!   they are (migration 543).
 //! * The queued entry point's walk writes the row with the ingest's tenancy
 //!   too, under the random id its answer announced.
 
@@ -285,6 +288,80 @@ async fn two_private_ingests_of_one_doi_are_two_papers_and_public_ones_share_one
         checked(&server, &vb, open).await["paper_id"],
         "two public ingests of one document share its one public paper"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_ingest_leaves_another_groups_paper_as_it_is(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (_, owner) = fixture::seed_agent_with_group(&pool, "paper-owner").await;
+    let (b, b_group) = fixture::seed_agent_with_group(&pool, "paper-b").await;
+    let doi = "10.9999/paper-tenancy-shared";
+    let row = "SELECT id, title, journal, source_digest FROM papers WHERE doi = $1";
+    type Row = (Uuid, Option<String>, Option<String>, Option<String>);
+    let paper: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, visibility, owner_group_id) VALUES ($1, 'public', $2) \
+         RETURNING id",
+    )
+    .bind(doi)
+    .bind(owner)
+    .fetch_one(&pool)
+    .await
+    .expect("the owner's public paper, with no title yet");
+
+    // Tier 1, so that the walk has a source digest to record.
+    let tier_1 = |doi: &str| {
+        let mut e = extraction(doi, "Title As B Read It");
+        e.source.journal = Some("Journal As B Read It".to_string());
+        e.source_text = Some("The text b ingested.".to_string());
+        e
+    };
+    let viewer = Viewer::resolve(&pool, b).await.expect("viewer");
+    let token = caller_token(b);
+    let ingest = |e: DocumentExtraction| {
+        let (server, viewer, token) = (&server, &viewer, &token);
+        async move {
+            do_ingest_document(server, viewer, &e, Some(token), VisibilityChoice::Public)
+                .await
+                .map_err(|e| e.message.to_string())
+                .expect("a second group's public ingest completes")
+        }
+    };
+    ingest(tier_1(doi)).await;
+    assert_eq!(
+        sqlx::query_as::<_, Row>(row)
+            .bind(doi)
+            .fetch_all(&pool)
+            .await
+            .expect("rows"),
+        vec![(paper, None, None, None)],
+        "one paper, unchanged"
+    );
+    let asserted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'asserts'",
+    )
+    .bind(paper)
+    .fetch_one(&pool)
+    .await
+    .expect("edges");
+    assert!(asserted > 0, "b's claims hang on the shared paper");
+
+    // CALIBRATION: the same extraction does record all three on b's own paper.
+    let own = "10.9999/paper-tenancy-own";
+    ingest(tier_1(own)).await;
+    let (id, title, journal, digest): Row = sqlx::query_as(row)
+        .bind(own)
+        .fetch_one(&pool)
+        .await
+        .expect("b's paper");
+    let holder: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM papers WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("owner");
+    assert_eq!(holder, b_group);
+    assert_eq!(title.as_deref(), Some("Title As B Read It"));
+    assert_eq!(journal.as_deref(), Some("Journal As B Read It"));
+    assert!(digest.is_some());
 }
 
 #[sqlx::test(migrations = "../../migrations")]

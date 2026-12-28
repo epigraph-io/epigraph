@@ -1116,8 +1116,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          an executor because a lost creation race runs the statement a second time. The row \
          security decides: the INSERT is admitted only for an owner group the session \
          writes, and the scope's conflicting row is always one the writer reads (public, or \
-         its own group's). The id and title it returns are the writer's own row's; it reads \
-         nothing else.",
+         its own group's), whose missing fields it fills only for a writer of the row's \
+         owner group (migration 543) and which it otherwise locks and returns as it is. The \
+         id and title it returns are that row's; it reads nothing else.",
     ),
     (
         "paper.rs",
@@ -4796,8 +4797,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "set_source_digest_if_null",
         "WRITE of one `papers.source_digest` (migration 377) on the document ingest's own \
          author-stamped transaction, for the paper row that transaction just got or created in \
-         its declared scope: an UPDATE guarded on `source_digest IS NULL` (row security admits \
-         only a row the session reads; 377's trigger refuses moving a set value), then a \
+         its declared scope: an UPDATE guarded on `source_digest IS NULL` and on the session \
+         writing the row's owner group (migration 543's policy; 377's trigger refuses moving \
+         a set value), then a \
          read-back of that one row's digest, which the caller compares with the one it \
          computed. A digest, never claim content.",
     ),

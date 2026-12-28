@@ -1871,7 +1871,8 @@ fn source_digest_of(extraction: &DocumentExtraction) -> Option<String> {
 
 /// Record a Tier-1 ingest's [`source_digest_of`] on its paper row, on the
 /// walk's transaction, when the row has none
-/// (`PaperRepository::set_source_digest_if_null`). A row that already records
+/// (`PaperRepository::set_source_digest_if_null`) and the author writes its
+/// owner group. A row that already records
 /// ANOTHER digest keeps it (set once) and the ingest goes on: the answer is
 /// the mismatch, for the response, and a WARN for the detached walk whose
 /// response nobody reads.
@@ -1890,6 +1891,14 @@ async fn record_source_digest(
     {
         epigraph_db::repos::SourceDigestSet::Set
         | epigraph_db::repos::SourceDigestSet::Unchanged => Ok(None),
+        epigraph_db::repos::SourceDigestSet::NotWritable => {
+            tracing::info!(
+                paper = %paper_id,
+                "{tool_name}: the paper records no source digest and belongs to another group; \
+                 none is recorded"
+            );
+            Ok(None)
+        }
         epigraph_db::repos::SourceDigestSet::Mismatch { stored } => {
             tracing::warn!(
                 paper = %paper_id,
@@ -2202,7 +2211,9 @@ async fn walk_document(
         record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
     // The title the row HOLDS, for the response only (backlog 288801f8): the
     // upsert is fill-only, so a re-ingest under another title keeps the stored
-    // one. Evidence text and provenance keep the extraction's.
+    // one. Evidence text and provenance keep the extraction's. A row of a group
+    // the author does not write can stay without a title; the response then
+    // names the document by the extraction's.
     let stored_title = paper.title.unwrap_or_else(|| paper_title.clone());
     // The source's recorded licence decides whether evidence may keep the
     // verbatim passage (backlog 8709d128). Read once, from the row, never

@@ -6261,6 +6261,7 @@ migration and keep them stopped until the last one has applied**
 | 525 | The review queue's partial index on `claims` (`idx_claims_candidate_queue`), built CONCURRENTLY: it reads `claims` twice and blocks no write, but waits for every transaction already open. No order against the binaries. A cancelled build leaves an INVALID index of that name, which a re-run skips: `DROP INDEX CONCURRENTLY idx_claims_candidate_queue;` first. Undo: `docs/runbooks/525-undo.sql`. |
 | 526 | The review queue's partial index on `edges` (`idx_edges_candidate_queue`), built CONCURRENTLY: it reads `edges` twice and blocks no write, but waits for every transaction already open. No order against the binaries. A cancelled build leaves an INVALID index of that name, which a re-run skips: `DROP INDEX CONCURRENTLY idx_edges_candidate_queue;` first. Undo: `docs/runbooks/526-undo.sql`. |
 | 527 | A bug report takes the claim dedup lock of its `(content_hash, author)` pair before it stores its claim. **Apply after 272, and install the binaries of this build before it or together with it**: every order works and the signature does not change, but an older binary waits longer (below). **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_submit_bug_report` is `3f5baec5a21321826cb61d6e2053f099` (272's body). **Afterwards** it is `507c6724a35e57c54a30422c2a95f52b`. A report filed while a large ingest of the same agent runs waits for that ingest: a binary of this build refuses it after 3 s with an answer that says to retry, and an older one waits until the ingest ends or the session's `statement_timeout`, where on 272 it did not wait at all. No row is read or changed, and no table is locked. **Undo:** `docs/runbooks/527-undo.sql`, before `272-undo.sql`. |
+| 543 | Only a writer of a paper's owner group changes the paper's title, journal or source digest (`papers_update`'s `WITH CHECK`); who may read or lock a paper is unchanged. **Install the binaries of this build before it, or together with it**: they work on either policy, and an older binary's ingest or `POST /api/v1/papers` of a public document whose paper belongs to another group is refused (42501, nothing written) once this is in. **Precondition** (`55000`, nothing changed): the policy is 246's. It takes `papers`' exclusive lock for a catalog change only (3 s `lock_timeout`; on 55P03 run it again). A public paper owned by the world group, as every paper older than 246 is, has no writer: an import no longer fills its missing title, journal or digest, and `epigraph_correct_paper_metadata` (376) corrects the first two. No row is changed. **Undo:** `docs/runbooks/543-undo.sql`, before `246-undo.sql`. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
@@ -6568,11 +6569,13 @@ undo, not damage.
 | `507-undo.sql` | 507 (restores 486's recorder body) | — | Changes nothing where `486-undo.sql` has run. Refuses over any other body. |
 | `514-undo.sql` | 514 (drops the policy) | — | Re-states no other policy and changes no row. |
 | `523-undo.sql` | 523 (restores 505's `epigraph_add_plan_claim_link` and 364's `epigraph_plan_step_skeleton`) | `505-undo.sql`, `482-undo.sql`, `364-undo.sql` | No binary needs rolling back. Refuses over any other body. Links written while 523 stood stay. |
+| `543-undo.sql` | 543 (restores 246's `papers_update`) | `246-undo.sql` | No binary needs rolling back. Refuses over any other policy. |
 | `edge-relationship-casefold-undo.sql` | the case-fold data runbook | — | Does not undo 175, and does not need to. |
 
 Chains to keep in order:
 
 - **440 → 439 → 389 → 185 → 153 → 123**, with **130** (and 131 before it) also before 123.
+- **543 → 246.**
 - **523 → 505 → 482 → 455 → 413** (and 456 before 455); **523 → 364**.
   Re-applying 482 alone restores its `epigraph_add_plan_claim_link` body: re-apply 505 after it, then 523.
   Re-applying 505 alone restores its own: re-apply 523 after it.
