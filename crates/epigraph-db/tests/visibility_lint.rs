@@ -3007,6 +3007,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          stamp.",
     ),
     (
+        "claim_visibility.rs",
+        "note_links_before_take_back_conn",
+        "READ of link ids through 545's definer `epigraph_links_before_take_back` on a STAMPED \
+         transaction, returning nothing: the definer keeps them, hashed, for the take-back that \
+         follows on the same transaction, and reads only at ends the session's own groups read.",
+    ),
+    (
         "workflow_visibility.rs",
         "share_rows_conn",
         "WRITE through 524's definer `epigraph_share_workflow_rows` on a STAMPED transaction: \
@@ -3425,7 +3432,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "rows_of_lineages",
         "READ of `workflows` ids for a lock, never returned to a caller of the crate: every \
          generation of the named plans that the session's row security lets it read, for \
-         `lock_lineages_for_deprecation` and `lock_lineages_for_audience_change`.",
+         `lock_lineages_for_deprecation`, `lock_lineages_for_audience_change` and \
+         `ClaimRepository::note_links_before_take_back_conn`.",
     ),
     (
         "workflow.rs",

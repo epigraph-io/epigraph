@@ -1950,7 +1950,291 @@ async fn un_marks_of_one_canonical_at_once_do_not_deadlock(pool: PgPool) {
 }
 
 // ===========================================================================
-// 6. The migrations and their undo
+// 6. What lands while a take-back waits
+// ===========================================================================
+
+/// Somebody who does not read the claim once it is taken back; with `team`, a writer
+/// of it.
+async fn outsider(pool: &PgPool, label: &str, team: Option<Uuid>) -> Person {
+    let q = person(pool, label).await;
+    if let Some(team) = team {
+        member(pool, team, q.agent, "writer").await;
+    }
+    q
+}
+
+/// The two take-backs, by the name and start of [`ACTS`].
+fn take_backs() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ACTS.into_iter()
+        .filter(|(name, _)| name.starts_with("take"))
+}
+
+/// A link to `claim` signed by `signer`, as SQL for its own session.
+fn signed_link(id: Uuid, from: Uuid, claim: Uuid, signer: Uuid) -> Act {
+    Act::Sql(
+        format!(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, signature, signer_id) \
+             VALUES ('{id}', '{from}', 'claim', '{claim}', 'claim', 'supports', \
+                     decode(repeat('ab', 64), 'hex'), '{signer}')"
+        )
+        .leak(),
+    )
+}
+
+/// The links among `ids` that `agent` reads.
+async fn reads_links(pool: &PgPool, agent: Uuid, ids: &[Uuid]) -> i64 {
+    let mut conn = session(pool, agent).await;
+    sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY ($1)")
+        .bind(ids)
+        .fetch_one(&mut conn)
+        .await
+        .expect("links")
+}
+
+/// The act for real, or as the dry run does it: rehearsed, then rolled back.
+async fn take_back(
+    conn: &mut PgConnection,
+    act: &Act,
+    dry: bool,
+) -> Result<Vec<String>, sqlx::Error> {
+    conn.execute("BEGIN").await?;
+    if dry {
+        conn.execute("SET LOCAL epigraph.narrowing_rehearsal = 'on'")
+            .await?;
+    }
+    let out = run(&mut *conn, act).await;
+    conn.execute(if dry || out.is_err() {
+        "ROLLBACK"
+    } else {
+        "COMMIT"
+    })
+    .await?;
+    out
+}
+
+/// A signed link that is open when a take-back starts and lands while it waits does
+/// not refuse it: the claim moves and the link moves with it, so a stranger reads
+/// neither. The dry run says the same. The link is there for the next request, which
+/// is refused. Waited for in one turn of the lock and over several. Mutation: read the
+/// links after the locks.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_signed_link_that_lands_during_the_wait_does_not_refuse_a_take_back(pool: PgPool) {
+    let p = person(&pool, "545-late").await;
+    let stranger = person(&pool, "545-late-stranger").await;
+    let mut wrong = Vec::new();
+    for (name, at) in take_backs() {
+        let label = format!("545-late {at}");
+        let q = outsider(&pool, &label, (at == "shared").then_some(p.team)).await;
+        for signed in [true, false] {
+            for hold in [0, 1000] {
+                for dry in [false, true] {
+                    let what = format!("{name}, signed {signed}, held {hold} ms, dry {dry}");
+                    let moved = an_end(&pool, &p, at).await;
+                    let from = an_end(&pool, &q, "public").await;
+                    let id = Uuid::new_v4();
+                    let act = act_on(name, moved, p.team);
+                    let mut writer = session(&pool, q.agent).await;
+                    let mut actor = session(&pool, p.agent).await;
+                    let pids = (backend(&mut actor).await, backend(&mut writer).await);
+                    writer.execute("BEGIN").await.expect("begin");
+                    if signed {
+                        run(&mut writer, &signed_link(id, from, moved, q.agent)).await
+                    } else {
+                        let sql = format!(
+                            "INSERT INTO edges (id, source_id, source_type, target_id, \
+                                                target_type, relationship) \
+                             VALUES ('{id}', '{from}', 'claim', '{moved}', 'claim', 'supports')"
+                        );
+                        run(&mut writer, &Act::Sql(sql.leak())).await
+                    }
+                    .unwrap_or_else(|e| panic!("{what}: the link: {e}"));
+                    let task = {
+                        let act = act.clone();
+                        tokio::spawn(async move {
+                            let out = take_back(&mut actor, &act, dry).await;
+                            (actor, out)
+                        })
+                    };
+                    let waited = blocked(&pool, &task, pids.0, pids.1).await;
+                    tokio::time::sleep(Duration::from_millis(hold)).await;
+                    writer.execute("COMMIT").await.expect("commit");
+                    let (mut actor, out) = task.await.expect("the take-back");
+                    let said = out.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let (is, meet) = edge_and_meet(&pool, id).await;
+                    let reads = reads_links(&pool, stranger.agent, &[id]).await;
+                    let want = i64::from(dry && at == "public");
+                    println!("545 {what}: waited {waited}, {said:?}, a stranger reads {reads}");
+                    if !waited || said != ["narrowed"] || (!dry && is != meet) || reads != want {
+                        wrong.push(what.clone());
+                    }
+                    if dry {
+                        let next = take_back(&mut actor, &act, false).await.expect("the next");
+                        let want = if signed {
+                            "refused_built_on"
+                        } else {
+                            "narrowed"
+                        };
+                        if next != [want] {
+                            wrong.push(format!("{what}: the next request {next:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// What still refuses: a signed link that was there when the request came, for the act
+/// and its dry run; and evidence, a challenge or a belief entry, there before or landed
+/// during the wait. Mutation: leave these out of the rule for what lands late.
+#[sqlx::test(migrations = "../../migrations")]
+async fn what_was_built_on_before_or_is_no_link_still_refuses_a_take_back(pool: PgPool) {
+    let p = person(&pool, "545-built").await;
+    let frame = fixture::seed_frame(&pool, "545-built").await;
+    let mut wrong = Vec::new();
+    for (name, at) in take_backs() {
+        let label = format!("545-built {at}");
+        let q = outsider(&pool, &label, (at == "shared").then_some(p.team)).await;
+        for (kind, late) in [
+            ("signed link", false),
+            ("evidence", true),
+            ("evidence", false),
+            ("challenge", true),
+            ("challenge", false),
+            ("belief entry", true),
+            ("belief entry", false),
+        ] {
+            // Evidence from a writer of the team is the team's (114).
+            if kind == "evidence" && at == "shared" {
+                continue;
+            }
+            let what = format!("{name}, {kind}, late {late}");
+            let moved = an_end(&pool, &p, at).await;
+            let by = q.agent;
+            let built = match kind {
+                "signed link" => {
+                    let from = an_end(&pool, &q, "public").await;
+                    signed_link(Uuid::new_v4(), from, moved, by)
+                }
+                "evidence" => Act::Sql(
+                    format!(
+                        "INSERT INTO evidence (claim_id, evidence_type, content_hash) \
+                         VALUES ('{moved}', 'document', sha256('{moved}'::bytea))"
+                    )
+                    .leak(),
+                ),
+                "challenge" => Act::Sql(
+                    format!(
+                        "INSERT INTO challenges (claim_id, challenger_id, challenge_type, \
+                                                 explanation) \
+                         VALUES ('{moved}', '{by}', 'factual_error', 'no')"
+                    )
+                    .leak(),
+                ),
+                _ => Act::Sql(
+                    format!(
+                        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+                         VALUES ('{moved}', '{frame}', '{by}', '{{\"0\": 0.8, \"0,1\": 0.2}}')"
+                    )
+                    .leak(),
+                ),
+            };
+            let act = act_on(name, moved, p.team);
+            let mut writer = session(&pool, by).await;
+            let mut actor = session(&pool, p.agent).await;
+            let pids = (backend(&mut actor).await, backend(&mut writer).await);
+            writer.execute("BEGIN").await.expect("begin");
+            run(&mut writer, &built)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let said = if late {
+                let task = {
+                    let act = act.clone();
+                    tokio::spawn(async move { take_back(&mut actor, &act, false).await })
+                };
+                let waited = blocked(&pool, &task, pids.0, pids.1).await;
+                writer.execute("COMMIT").await.expect("commit");
+                assert!(waited, "{what}: it did not wait");
+                task.await.expect("the take-back").expect("an answer")
+            } else {
+                writer.execute("COMMIT").await.expect("commit");
+                let dry = take_back(&mut actor, &act, true).await.expect("dry run");
+                let real = take_back(&mut actor, &act, false).await.expect("an answer");
+                assert_eq!(dry, real, "{what}");
+                real
+            };
+            println!("545 {what}: {said:?}");
+            if said != ["refused_built_on"] {
+                wrong.push(format!("{what}: {said:?}"));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// One request that asks again after `VIS04` judges by the links it found first: one
+/// that lands between its two tries does not refuse the second, one that was there does.
+/// Mutation: read the links again on each try.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_request_that_tries_again_keeps_the_links_it_found_first(pool: PgPool) {
+    let p = person(&pool, "545-again").await;
+    for (name, at) in take_backs() {
+        let label = format!("545-again {at}");
+        let q = outsider(&pool, &label, (at == "shared").then_some(p.team)).await;
+        for early in [false, true] {
+            let moved = an_end(&pool, &p, at).await;
+            let from = an_end(&pool, &q, "public").await;
+            let other = an_end(&pool, &q, "public").await;
+            if early {
+                alone(
+                    &pool,
+                    q.agent,
+                    signed_link(Uuid::new_v4(), other, moved, q.agent),
+                )
+                .await;
+            }
+            let mut writer = session(&pool, q.agent).await;
+            writer.execute("BEGIN").await.expect("begin");
+            run(
+                &mut writer,
+                &signed_link(Uuid::new_v4(), from, moved, q.agent),
+            )
+            .await
+            .expect("the link");
+            let mut actor = session(&pool, p.agent).await;
+            actor
+                .execute("SET lock_timeout = '600ms'")
+                .await
+                .expect("set");
+            actor.execute("BEGIN").await.expect("begin");
+            ClaimRepository::note_links_before_take_back_conn(&mut actor, &[moved], &[])
+                .await
+                .expect("the links");
+            actor.execute("SAVEPOINT try").await.expect("savepoint");
+            let act = act_on(name, moved, p.team);
+            let e = run(&mut actor, &act).await.expect_err("the writer is open");
+            assert_eq!(code(&e), "40001 VIS04", "{name}");
+            actor
+                .execute("ROLLBACK TO SAVEPOINT try")
+                .await
+                .expect("rollback");
+            writer.execute("COMMIT").await.expect("commit");
+            let said = run(&mut actor, &act).await.expect("the second try");
+            let want = if early {
+                "refused_built_on"
+            } else {
+                "narrowed"
+            };
+            assert_eq!(said, [want], "{name}, one was there first: {early}");
+            actor.execute("COMMIT").await.expect("commit");
+        }
+    }
+}
+
+// ===========================================================================
+// 7. The migrations and their undo
 // ===========================================================================
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");

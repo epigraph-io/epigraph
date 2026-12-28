@@ -3596,6 +3596,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // privatization batch, as 237's lock does for a plan edit. Refuses an elevated
     // session (WFO01); returns nothing.
     ("epigraph_lock_workflows_for_audience_change", 545),
+    // 545: the links a take-back judges by, read before it waits. Refuses
+    // (42501, loud) unless its owner reads every row.
+    ("epigraph_links_before_take_back", 545),
+    // 545: 396's built-on question with those links given. Under a non-member
+    // owner it sees only the rows the caller reads and can answer "not built
+    // on" (fail OPEN, quiet), as `epigraph_narrowing_built_on` above.
+    ("epigraph_take_back_built_on", 545),
     // 538: the two answers about the whole FORCEd event log. Under a non-member
     // owner both read only the rows about no private claim or edge, with no
     // error: the latest version comes out too low, so the snapshot route refuses
@@ -5605,6 +5612,19 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_lock_workflows_for_audience_change",
         "public.epigraph_lock_workflows_for_audience_change(uuid[])",
         true,
+    ),
+    // 545: narrow_claims (MCP and REST) reads the links it judges by before it
+    // waits for a lock. It answers hashed ids, for ends the session reads.
+    (
+        "epigraph_links_before_take_back",
+        "public.epigraph_links_before_take_back(uuid[], uuid[])",
+        true,
+    ),
+    // 545: asked by epigraph_narrow_claims only.
+    (
+        "epigraph_take_back_built_on",
+        "public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])",
+        false,
     ),
     // 524: share_claims_with_team and narrow_claims (MCP and REST) call the two
     // acts, and read the plan, on the request DSN. The plan function reads as

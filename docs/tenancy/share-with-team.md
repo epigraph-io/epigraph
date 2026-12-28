@@ -662,7 +662,12 @@ The roles:
     nobody outside the narrower audience has built on the claim since (R8: a writer-owned
     evidence row, BBA, trace or challenge, or a BBA, challenge or signed edge by an agent that
     does not read the target); `admitted_by: undo_window`. Inside the window but built on, the
-    refusal is `SHR13 built on: maintenance only`. Residual: an unsigned edge, or an evidence row
+    refusal is `SHR13 built on: maintenance only`. The act first waits for the links being
+    written to the claim (545). A signed edge that lands during that wait does not count: the
+    links are read before the request takes a lock, and kept for all its tries. The act goes
+    through and the edge takes the claim's new audience. A new request made later sees the edge
+    and is refused. Evidence, a BBA, a trace or a challenge that lands during the wait refuses,
+    as one from before does. Residual: an unsigned edge, or an evidence row
     or trace a member of the source group wrote through its membership, is not seen by R8.
   * Those audit rows are written by the definers only (a restrictive policy on
     `security_events`, whose privileged arms also pin `created_at = now()`), so an app session

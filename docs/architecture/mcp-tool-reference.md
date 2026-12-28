@@ -958,7 +958,10 @@ never shared is not: its author takes it private as below.
   `publicize_claims` or `share_claims_with_team` of those same claims
   (`admitted_by: undo_window`), and only while nobody outside the narrower
   audience has built on them since: a BBA, a challenge, a signed edge, a
-  writer-owned row.
+  writer-owned row. The edges are those there when the request starts. One that
+  is written while it waits for its locks does not refuse it: the claim goes
+  back and the edge takes the new audience. A later request sees that edge and
+  is refused. A BBA, a challenge or a writer-owned row counts whenever it lands.
 
 Anything else is refused and nothing changes: `SHR11` when readers would lose
 the claim (an operator narrows it), `SHR13` when it was built on. Leaving

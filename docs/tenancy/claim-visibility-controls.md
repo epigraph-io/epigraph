@@ -380,7 +380,8 @@ so an owner or visibility change, or a link, cannot slip in between the decision
 The `workflows` rows of the plans that run the claims are locked before them, in the same way.
 The wait is in short turns that hold nothing in between, so a link writer that goes on to write
 the claim is never ended for it; after 5 seconds, or the session's `lock_timeout` when shorter,
-the act answers `VIS04`, retry (409 `lock_conflict`), and nothing was changed.
+the act answers `VIS04`, retry (409 `lock_conflict`), and nothing was changed. `narrow_claims` waits
+in the same way; which links refuse it is decided before that wait (share-with-team, section 4.5).
 
 Every id is classified first, in this order, and nothing changes unless every id comes out
 `publicize` or `already_public`:
@@ -680,7 +681,9 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   that is unsigned, or signed by an agent that does not read the home group, counts whoever drew it:
   the sharer's own later `add_step` too. "Since" is decided by a list of the rows' links in the
   share's audit row. That row is the sharer's to read, so it holds only links the sharer reads, and
-  a link it leaves out for that reason counts by its time. It is also refused (`refused_records_since`) once the workflow has a run record or
+  a link it leaves out for that reason counts by its time. A link that lands while the undo waits
+  for its locks does not count, as for a claim (share-with-team, section 4.5); the row then goes home and the link with it,
+  unless it brought the plan a step that is still the team's. It is also refused (`refused_records_since`) once the workflow has a run record or
   an outcome report that the share's audit row does not list, whoever filed it, the sharer
   included: `records_since` counts them and `records_since_ids` names the ones the caller reads. A
   share whose audit row has no such lists is refused as `refused_records_unknown`.

@@ -4312,7 +4312,7 @@ impl WorkflowRepository {
     }
 
     /// Every generation this session reads of the lineages of `ids`, in id order.
-    async fn rows_of_lineages(
+    pub(crate) async fn rows_of_lineages(
         conn: &mut sqlx::PgConnection,
         ids: &[Uuid],
     ) -> Result<Vec<Uuid>, DbError> {

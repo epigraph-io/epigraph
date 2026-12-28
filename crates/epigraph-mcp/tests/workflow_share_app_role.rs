@@ -1862,6 +1862,82 @@ async fn a_share_of_rows_alone_waits_for_its_home_group_before_it_holds_one(pool
     assert_eq!(outcome_of(&done, wf), "shared", "{done}");
 }
 
+/// Links to the workflow's row and to a claim of its plan, open when it is taken back
+/// and landed while that waits (it waits for the row first), do not refuse it: the
+/// workflow goes home and the links are the teammate's no longer. The dry run answers
+/// the same, and the next request, which finds the links, is refused. Mutation: read
+/// the links after the plan rows are locked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn links_that_land_while_a_workflow_is_taken_back_do_not_refuse_it(pool: PgPool) {
+    let c = cast(&pool, "wfq").await;
+    for (name, dry) in [("wfq-act", false), ("wfq-dry-run", true)] {
+        let wf = ingest(&pool, &c.s, c.alice, c.home, name, 0).await;
+        let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+            .await
+            .expect("share");
+        let undo = || {
+            (
+                strings(&done["undo"]["claim_ids"]),
+                strings(&done["undo"]["workflow_ids"]),
+            )
+        };
+        let step = plan_claims(&pool, &[wf], false).await[0];
+        let note = fixture::seed_group_claim(&pool, c.bob, c.team, &format!("on {name}")).await;
+        let mut writer = pool.begin().await.expect("begin");
+        let mut links = Vec::new();
+        for (end, ty) in [(wf, "workflow"), (step, "claim")] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, signer_id, signature) \
+                 VALUES ($1, 'claim', $2, $3, 'relates_to', $4, \
+                         decode(repeat('ab', 64), 'hex')) RETURNING id",
+            )
+            .bind(note)
+            .bind(end)
+            .bind(ty)
+            .bind(c.bob)
+            .fetch_one(&mut *writer)
+            .await
+            .expect("link");
+            links.push(id);
+        }
+        {
+            let (claims, rows) = undo();
+            let back = take_back_run(&pool, &c.s, c.alice, claims, rows, dry);
+            tokio::pin!(back);
+            until_it_waits(&pool, &mut back).await;
+            writer.commit().await.expect("commit");
+            let said = back.await.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(outcome_of(&said, wf), "returned", "{name}: {said}");
+        }
+        let reads = |agent: Uuid| {
+            let (pool, s, links) = (&pool, &c.s, &links);
+            async move {
+                let v = viewer(pool, agent).await;
+                let mut conn = s.scoped.acquire_as(&v).await.expect("conn");
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM edges WHERE id = ANY($1)")
+                    .bind(links)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("links")
+            }
+        };
+        if dry {
+            assert_eq!(row_owner(&pool, wf).await, c.team);
+            let (claims, rows) = undo();
+            let err = take_back(&pool, &c.s, c.alice, claims, rows)
+                .await
+                .expect_err("a later request finds the links");
+            assert!(err.message.contains("built on"), "{err:?}");
+            assert_eq!(reads(c.bob).await, 2);
+        } else {
+            assert_eq!(row_owner(&pool, wf).await, c.home);
+            assert_eq!(reads(c.bob).await, 0);
+            assert_eq!(reads(c.alice).await, 2, "she reads both groups");
+        }
+    }
+}
+
 /// A teammate's step that waited while the workflow was taken back is told
 /// that there is no such workflow, as for any the caller does not read.
 #[sqlx::test(migrations = "../../migrations")]

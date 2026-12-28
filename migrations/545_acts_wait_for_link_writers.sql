@@ -34,17 +34,28 @@
 -- claims: a writer waiting inside its INSERT for a claim already holds the table. Only
 -- claims the caller could take back are locked; any other one refuses the act.
 --
--- WHAT CHANGES IN THE FIVE FUNCTIONS. Only the statements that lock:
+-- LINKS THAT LAND WHILE A TAKE-BACK WAITS. A signed link by somebody who will not read
+-- the claim refuses a take-back (396), and so does a link on a workflow's row (524).
+-- From here only one the request could know about does: `epigraph_links_before_take_back`
+-- reads the links before the request takes its first lock and keeps the answer for the
+-- transaction, so asking again after `VIS04` gives the same set. One that lands
+-- during the wait is private to the claim's group like the others once the act is
+-- through. It is not judged by `created_at`, which is when its transaction began. Late
+-- evidence, challenges and belief entries refuse as before. The next request finds the
+-- link and is refused.
+--
+-- WHAT CHANGES IN THE FIVE FUNCTIONS. The statements that lock, and in the two
+-- take-backs which links count:
 -- `epigraph_lock_claims_for_share` (479), `epigraph_publicize_claims` (482),
 -- `epigraph_narrow_claims` (516), `epigraph_share_workflow_rows` and
--- `epigraph_return_workflow_rows` (524). Each definition is read, that statement replaced and
+-- `epigraph_return_workflow_rows` (524). Each definition is read, those statements replaced and
 -- the result compared with the expected one, as 478 does; owner, ACL and comment stay.
 --
 -- GUARD: refuses (55000) over any other body of the five. A later migration that
 -- re-states one of them starts from the body this file leaves.
 --
 -- DEPLOY: after 544, in the same run; BEFORE the binaries, whose shares,
--- take-backs and privatization batches call the lock functions. An older binary runs unchanged on it.
+-- take-backs and privatization batches call its functions. An older binary runs unchanged on it.
 -- UNDO: `docs/runbooks/545-undo.sql`, before `544-undo.sql` and the undo of any of the
 -- five; roll the binaries back first.
 SET LOCAL lock_timeout = '3s';
@@ -244,6 +255,100 @@ COMMENT ON FUNCTION public.epigraph_lock_claims_for_narrowing(
     'Migration 545: the locks epigraph_narrow_claims takes before it reads its claims, on those '
     'its caller could take back.';
 
+-- What a take-back judges by: the links at these claims (the signed ones; no other
+-- counts there) and workflow rows before the request waits for anything. The first call of
+-- a transaction reads them; a later one gets the same answer, and reads only for an
+-- end it had not been asked about. A setting of the transaction keeps them, made before
+-- the savepoint of a try that fails. It holds a hash of each link's id, so that no session
+-- learns the id of a link it does not read, and answers for no end the session does not
+-- read. A session that sets it by hand could as well stamp another principal (074).
+CREATE FUNCTION public.epigraph_links_before_take_back(p_claims uuid[], p_workflows uuid[])
+RETURNS uuid[]
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_readable uuid[] := COALESCE(public.epigraph_session_groups(), ARRAY[]::uuid[]);
+    v_kept jsonb := NULLIF(pg_catalog.current_setting('epigraph.take_back_links', true), '')::jsonb;
+    v_ends uuid[] := ARRAY(SELECT x::uuid FROM jsonb_array_elements_text(v_kept -> 'ends') x);
+    v_links uuid[] := ARRAY(SELECT x::uuid FROM jsonb_array_elements_text(v_kept -> 'links') x);
+    v_claims uuid[];
+    v_rows uuid[];
+BEGIN
+    IF NOT public.epigraph_definer_bypass() THEN
+        RAISE EXCEPTION 'epigraph tenancy: the links before a take-back need a maintenance-role '
+                        'owner; refusing to read them row-security-filtered'
+            USING ERRCODE = '42501';
+    END IF;
+    v_claims := ARRAY(SELECT c.id FROM public.claims c
+                       WHERE c.id = ANY (p_claims) AND NOT c.id = ANY (v_ends)
+                         AND (c.visibility::text = 'public'
+                              OR c.owner_group_id = ANY (v_readable)));
+    v_rows := ARRAY(SELECT w.id FROM public.workflows w
+                     WHERE w.id = ANY (p_workflows) AND NOT w.id = ANY (v_ends)
+                       AND (w.visibility::text = 'public'
+                            OR w.owner_group_id = ANY (v_readable)));
+    IF cardinality(v_claims) + cardinality(v_rows) > 0 THEN
+        v_ends := v_ends || v_claims || v_rows;
+        v_links := v_links || ARRAY(
+            SELECT pg_catalog.md5(e.id::text)::uuid FROM public.edges e
+             WHERE e.source_type = 'claim' AND e.source_id = ANY (v_claims)
+               AND e.signer_id IS NOT NULL
+            UNION
+            SELECT pg_catalog.md5(e.id::text)::uuid FROM public.edges e
+             WHERE e.target_type = 'claim' AND e.target_id = ANY (v_claims)
+               AND e.signer_id IS NOT NULL
+            UNION
+            SELECT pg_catalog.md5(e.id::text)::uuid FROM public.edges e
+             WHERE e.source_type = 'workflow' AND e.source_id = ANY (v_rows)
+            UNION
+            SELECT pg_catalog.md5(e.id::text)::uuid FROM public.edges e
+             WHERE e.target_type = 'workflow' AND e.target_id = ANY (v_rows));
+        PERFORM pg_catalog.set_config('epigraph.take_back_links',
+            pg_catalog.jsonb_build_object('ends', v_ends, 'links', v_links)::text, true);
+    END IF;
+    RETURN v_links;
+END $$;
+COMMENT ON FUNCTION public.epigraph_links_before_take_back(uuid[], uuid[]) IS
+    'Migration 545: the links (hashed ids) a take-back of these claims and workflow rows judges '
+    'by: those there when the request first asked.';
+
+-- 396's `epigraph_narrowing_built_on`, with the links that count given.
+CREATE FUNCTION public.epigraph_take_back_built_on(
+    p_claim uuid, p_target uuid, p_since timestamptz, p_links uuid[])
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM public.mass_functions m
+         WHERE m.claim_id = p_claim AND m.created_at >= p_since
+           AND (m.writer_owned
+                OR (m.source_agent_id IS NOT NULL
+                    AND NOT public.epigraph_reads_group(m.source_agent_id, p_target))))
+    OR EXISTS (
+        SELECT 1 FROM public.challenges ch
+         WHERE ch.claim_id = p_claim AND ch.created_at >= p_since
+           AND (ch.writer_owned
+                OR (ch.challenger_id IS NOT NULL
+                    AND NOT public.epigraph_reads_group(ch.challenger_id, p_target))))
+    OR EXISTS (
+        SELECT 1 FROM public.evidence ev
+         WHERE ev.claim_id = p_claim AND ev.created_at >= p_since AND ev.writer_owned)
+    OR EXISTS (
+        SELECT 1 FROM public.reasoning_traces rt
+         WHERE rt.claim_id = p_claim AND rt.created_at >= p_since AND rt.writer_owned)
+    OR EXISTS (
+        SELECT 1 FROM public.edges e
+         WHERE ((e.source_id = p_claim AND e.source_type = 'claim')
+                OR (e.target_id = p_claim AND e.target_type = 'claim'))
+           AND e.created_at >= p_since
+           AND e.signer_id IS NOT NULL
+           AND pg_catalog.md5(e.id::text)::uuid = ANY (p_links)
+           AND NOT public.epigraph_reads_group(e.signer_id, p_target))
+$$;
+COMMENT ON FUNCTION public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[]) IS
+    'Migration 545: whether somebody who will not read the claim built on it since; of the links '
+    'only those in p_links (epigraph_links_before_take_back) count.';
+
 DO $do$
 DECLARE
     r record;
@@ -256,11 +361,11 @@ BEGIN
         ('public.epigraph_publicize_claims(uuid[], text)',
          'e47dfb11e4beefc1ba40992450049900', 'e56658690b41d6a880ead9917acd280d'),
         ('public.epigraph_narrow_claims(uuid[], text, text)',
-         'c8f39f660cd2c3c723464f3294e7722e', '2394cc5571ce455f900d876ab4d6cf2b'),
+         'c8f39f660cd2c3c723464f3294e7722e', '5c8ec34a6e20d37ecfb64b4581a3abf4'),
         ('public.epigraph_share_workflow_rows(uuid[], uuid, text)',
          '1ee5c40a372a6acaa82f0f8d42fb1cf1', 'ed0566993820f74bea75602615b80a8c'),
         ('public.epigraph_return_workflow_rows(uuid[], text)',
-         '5108e4b4b4e4a1eeb6f8dedabebedc6f', '2f82ce88aae84151144b1c808be7f46a')) x(fn, was, becomes)
+         '5108e4b4b4e4a1eeb6f8dedabebedc6f', 'e229d98208e46002e7c311d1cb211645')) x(fn, was, becomes)
     LOOP
         SELECT md5(p.prosrc) INTO v_md5 FROM pg_catalog.pg_proc p
          WHERE p.oid = to_regprocedure(r.fn);
@@ -312,12 +417,22 @@ $new$);
     EXECUTE v_def;
     -- epigraph_narrow_claims
     v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)'));
+    v_def := replace(v_def, $old$    v_authors uuid[];
+BEGIN
+$old$, $new$    v_authors uuid[];
+    v_links uuid[];  -- 545
+BEGIN
+$new$);
     v_def := replace(v_def, $old$    PERFORM 1 FROM public.claims c
       WHERE c.id = ANY(v_ids)
         AND (c.visibility::text = 'public' OR c.owner_group_id = ANY(v_readable))
       ORDER BY c.id FOR NO KEY UPDATE;
-$old$, $new$    -- 545: against the links being written to them too.
+$old$, $new$    -- 545: against the links being written to them too, and first the links there are.
+    v_links := public.epigraph_links_before_take_back(v_ids, ARRAY[]::uuid[]);
     PERFORM public.epigraph_lock_claims_for_narrowing(v_ids, p_to, v_readable, v_home, v_person);
+$new$);
+    v_def := replace(v_def, $old$                      AND public.epigraph_narrowing_built_on(c2.id, c2.tgt, c2.ev_at)
+$old$, $new$                      AND public.epigraph_take_back_built_on(c2.id, c2.tgt, c2.ev_at, v_links)
 $new$);
     EXECUTE v_def;
     -- epigraph_share_workflow_rows
@@ -345,6 +460,12 @@ $new$);
     EXECUTE v_def;
     -- epigraph_return_workflow_rows
     v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_return_workflow_rows(uuid[], text)'));
+    v_def := replace(v_def, $old$    v_unread boolean := false;
+BEGIN
+$old$, $new$    v_unread boolean := false;
+    v_links uuid[];  -- 545
+BEGIN
+$new$);
     v_def := replace(v_def, $old$    SELECT count(*) INTO v_all FROM public.workflows w
      WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group'
        AND w.owner_group_id IS DISTINCT FROM v_home;
@@ -354,7 +475,9 @@ $new$);
            AND w.owner_group_id IS DISTINCT FROM v_home
          ORDER BY w.id FOR UPDATE SKIP LOCKED) l;
     v_away := COALESCE(v_away, ARRAY[]::uuid[]);
-$old$, $new$    -- 545: a link to one of them may be being written; that is short.
+$old$, $new$    -- 545: a link to one of them may be being written; that is short. What it adds
+    -- meanwhile does not refuse: first the links there are.
+    v_links := public.epigraph_links_before_take_back(ARRAY[]::uuid[], v_rows);
     FOR v_try IN 1..40 LOOP
         SELECT count(*) INTO v_all FROM public.workflows w
          WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group'
@@ -369,13 +492,19 @@ $old$, $new$    -- 545: a link to one of them may be being written; that is shor
         PERFORM pg_catalog.pg_sleep(0.025);
     END LOOP;
 $new$);
+    v_def := replace(v_def, $old$                         WHERE ((e.source_type = 'workflow' AND e.source_id = a.id)
+                                OR (e.target_type = 'workflow' AND e.target_id = a.id))
+                           -- `created_at` is when$old$, $new$                         WHERE ((e.source_type = 'workflow' AND e.source_id = a.id)
+                                OR (e.target_type = 'workflow' AND e.target_id = a.id))
+                           AND pg_catalog.md5(e.id::text)::uuid = ANY (v_links)  -- 545
+                           -- `created_at` is when$new$);
     EXECUTE v_def;
 
     IF (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])')) IS DISTINCT FROM 'd5d5749499fa79806f91f8aad58592f7'
        OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_publicize_claims(uuid[], text)')) IS DISTINCT FROM 'e56658690b41d6a880ead9917acd280d'
-       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)')) IS DISTINCT FROM '2394cc5571ce455f900d876ab4d6cf2b'
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)')) IS DISTINCT FROM '5c8ec34a6e20d37ecfb64b4581a3abf4'
        OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_share_workflow_rows(uuid[], uuid, text)')) IS DISTINCT FROM 'ed0566993820f74bea75602615b80a8c'
-       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_return_workflow_rows(uuid[], text)')) IS DISTINCT FROM '2f82ce88aae84151144b1c808be7f46a' THEN
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_return_workflow_rows(uuid[], text)')) IS DISTINCT FROM 'e229d98208e46002e7c311d1cb211645' THEN
         RAISE EXCEPTION '545: an edited body is not the expected one; nothing was changed'
             USING ERRCODE = '55000';
     END IF;
@@ -388,7 +517,9 @@ BEGIN
         FOREACH f IN ARRAY ARRAY[
         'public.epigraph_lock_claims_for_audience_change(uuid[], uuid[], uuid[])',
         'public.epigraph_lock_workflows_for_audience_change(uuid[])',
-        'public.epigraph_lock_claims_for_narrowing(uuid[], text, uuid[], uuid, boolean)'] LOOP
+        'public.epigraph_lock_claims_for_narrowing(uuid[], text, uuid[], uuid, boolean)',
+        'public.epigraph_links_before_take_back(uuid[], uuid[])',
+        'public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])'] LOOP
             EXECUTE format('ALTER FUNCTION %s OWNER TO epigraph_maintenance', f);
         END LOOP;
     ELSE
@@ -398,7 +529,9 @@ BEGIN
     FOREACH f IN ARRAY ARRAY[
         'public.epigraph_lock_claims_for_audience_change(uuid[], uuid[], uuid[])',
         'public.epigraph_lock_workflows_for_audience_change(uuid[])',
-        'public.epigraph_lock_claims_for_narrowing(uuid[], text, uuid[], uuid, boolean)'] LOOP
+        'public.epigraph_lock_claims_for_narrowing(uuid[], text, uuid[], uuid, boolean)',
+        'public.epigraph_links_before_take_back(uuid[], uuid[])',
+        'public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])'] LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
     END LOOP;
 END $$;
@@ -406,6 +539,8 @@ DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
         GRANT EXECUTE ON FUNCTION public.epigraph_lock_workflows_for_audience_change(uuid[])
+            TO epigraph_app;
+        GRANT EXECUTE ON FUNCTION public.epigraph_links_before_take_back(uuid[], uuid[])
             TO epigraph_app;
     END IF;
 END $$;
