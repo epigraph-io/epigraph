@@ -29,6 +29,8 @@ mod start;
 
 pub use start::{boot, BootHandles};
 
+use std::cell::RefCell;
+use std::ffi::OsString;
 use std::fmt;
 use std::sync::Arc;
 
@@ -51,6 +53,9 @@ pub enum BootRefusal {
     /// `MAINTENANCE_DATABASE_URL` is set in a request-serving process
     /// (operator decision D9, [`crate::state::request_unit_may_start`]).
     MaintenanceDsn(&'static str),
+    /// This variable is set to something that is not valid Unicode. Read as
+    /// unset, a key or a gate would be dropped in silence.
+    NotUnicode(String),
     /// The JWT key gate ([`epigraph_auth::check_kernel_jwt_keys`]) refused
     /// the configured keys; the reason does not echo a key.
     JwtKeys(String),
@@ -131,6 +136,7 @@ impl fmt::Display for BootRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MaintenanceDsn(refusal) => f.write_str(refusal),
+            Self::NotUnicode(var) => f.write_str(&crate::not_unicode(var)),
             Self::JwtKeys(reason) => f.write_str(reason),
             Self::RateLimit(reason) => write!(f, "rate limiting is misconfigured: {reason}"),
             Self::Serving(reason) => write!(f, "serving is misconfigured: {reason}"),
@@ -276,13 +282,39 @@ impl fmt::Debug for EnvPosture {
 /// 7. a resource-metadata URL that cannot be embedded in a header;
 /// 8. an Explorer address that cannot be redirected to.
 ///
+/// A variable these gates read that is set but is not Unicode is refused too,
+/// before any refusal that follows from reading it as unset.
+///
 /// It logs nothing: what is in force is the caller's to log, from the
 /// returned [`EnvPosture`].
 ///
 /// # Errors
 /// The first [`BootRefusal`] met, in the order above.
 pub fn check_env_gates() -> Result<EnvPosture, BootRefusal> {
-    check_env_gates_from(|name| std::env::var(name).ok(), |path| std::fs::read(path))
+    check_env_gates_from_os(|name| std::env::var_os(name), |path| std::fs::read(path))
+}
+
+/// [`check_env_gates`] over the raw values `get_os` answers. The first
+/// variable read that is not Unicode is the refusal, whatever the gates made of
+/// its absence.
+fn check_env_gates_from_os(
+    get_os: impl Fn(&str) -> Option<OsString>,
+    read_file: impl Fn(&str) -> std::io::Result<Vec<u8>>,
+) -> Result<EnvPosture, BootRefusal> {
+    let refused = RefCell::new(None);
+    let posture = check_env_gates_from(
+        |name| {
+            crate::unicode_value(name, get_os(name)).unwrap_or_else(|_| {
+                refused.borrow_mut().get_or_insert_with(|| name.to_string());
+                None
+            })
+        },
+        read_file,
+    );
+    match refused.into_inner() {
+        Some(var) => Err(BootRefusal::NotUnicode(var)),
+        None => posture,
+    }
 }
 
 /// [`check_env_gates`] reading each variable through `get` (its value, `None`
@@ -508,6 +540,77 @@ mod env_gate_tests {
         assert!(matches!(r, BootRefusal::MaintenanceDsn(_)), "{r:?}");
         assert_eq!(r.line(), D9_LINE);
         assert!(!r.line().contains("secret"), "{}", r.line());
+    }
+
+    /// Every variable the gates read, one at a time, set to bytes that are not
+    /// Unicode: refused by name, without the value. The names are recorded
+    /// from the gates' own reads, so a variable added to them is covered.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_unicode_is_refused_and_not_read_as_unset() {
+        use std::collections::BTreeSet;
+        use std::os::unix::ffi::OsStringExt;
+
+        // A configured relying party, and none (which reads every passkey
+        // variable to say so).
+        let clean: [&[(&str, &str)]; 2] = [
+            &[
+                INSECURE,
+                ("EPIGRAPH_WEBAUTHN_RP_ID", "example.org"),
+                ("EPIGRAPH_WEBAUTHN_ORIGIN", "https://example.org"),
+                ("EPIGRAPH_WEBAUTHN_ALLOW_SOFTWARE_ATTESTATION", "1"),
+            ],
+            &[INSECURE],
+        ];
+        let mut covered = BTreeSet::new();
+        for vars in clean {
+            let read = RefCell::new(BTreeSet::new());
+            let value = |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(*v))
+            };
+            let no_file =
+                |_: &str| Err::<Vec<u8>, _>(std::io::Error::from(std::io::ErrorKind::NotFound));
+            check_env_gates_from_os(
+                |name| {
+                    read.borrow_mut().insert(name.to_string());
+                    value(name)
+                },
+                no_file,
+            )
+            .expect("CALIBRATION: the clean environment passes");
+            for var in read.into_inner() {
+                let r = check_env_gates_from_os(
+                    |name| {
+                        if name == var {
+                            Some(OsString::from_vec(b"made-up-value-\xff".to_vec()))
+                        } else {
+                            value(name)
+                        }
+                    },
+                    no_file,
+                )
+                .expect_err(&var);
+                assert!(
+                    matches!(&r, BootRefusal::NotUnicode(v) if *v == var),
+                    "{r:?}"
+                );
+                assert!(r.line().contains(&var), "{}", r.line());
+                assert!(!r.line().contains("made-up"), "{}", r.line());
+                covered.insert(var);
+            }
+        }
+        for var in [
+            epigraph_db::MAINTENANCE_DATABASE_URL,
+            epigraph_auth::JWT_SIGNING_KEY_VAR,
+            "EPIGRAPH_JWT_SECRET",
+        ]
+        .iter()
+        .chain(epigraph_passkey::config::ALL_ENV)
+        {
+            assert!(covered.contains(*var), "CALIBRATION: {var} was not read");
+        }
     }
 
     #[test]

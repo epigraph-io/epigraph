@@ -328,7 +328,8 @@ pub async fn boot(extensions: Vec<RouterExtension>) -> Result<(Router, BootHandl
     // provider that owns `claims.embedding` may, the rule the
     // `embedding_generation` job handler in the `drain_jobs` timer (D9)
     // already applies. A non-owning provider still serves query embedding.
-    let (embedding_service, provider_kind) = crate::embedding_restore::embedding_service_from_env();
+    let (embedding_service, provider_kind) =
+        crate::embedding_restore::embedding_service_from_env().map_err(BootRefusal::NotUnicode)?;
     if !provider_kind.may_restore_claim_embeddings() {
         tracing::warn!(
             provider = provider_kind.as_str(),
@@ -390,9 +391,12 @@ pub async fn boot(extensions: Vec<RouterExtension>) -> Result<(Router, BootHandl
     .map_err(BootRefusal::EdgeSigner)?;
     let edge_signer = crate::edge_signer::boot(
         scoped.inner(),
-        std::env::var(crate::edge_signer::ENV_KEY_FILE)
-            .ok()
-            .as_deref(),
+        crate::unicode_value(
+            crate::edge_signer::ENV_KEY_FILE,
+            std::env::var_os(crate::edge_signer::ENV_KEY_FILE),
+        )
+        .map_err(BootRefusal::NotUnicode)?
+        .as_deref(),
         expected_signer,
         crate::edge_signer::BorrowedSigner::from_env_value(
             std::env::var(crate::edge_signer::ENV_ALLOW_BORROWED_SIGNER)

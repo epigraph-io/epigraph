@@ -780,7 +780,7 @@ For the others, anything else is off.
 |---|---|---|
 | `DATABASE_URL` | — (required) | The application DSN. A missing value panics with `DATABASE_URL must be set when running with db feature`. |
 | `MAINTENANCE_DATABASE_URL` | must be unset | Set (and non-blank) → exit 1 before anything else. |
-| `EPIGRAPH_JWT_SECRET` | — | HMAC secret for access tokens, at least 32 bytes and not the committed development literal, or the server exits 1 with `FATAL: ...`. Beside `EPIGRAPH_JWT_SIGNING_KEY` it only ACCEPTS HS256 tokens (the migration window) and may be unset. |
+| `EPIGRAPH_JWT_SECRET` | — | HMAC secret for access tokens, at least 32 bytes, not the committed development literal, not blank, with at least 5 different bytes and not one unit shorter than 16 bytes repeated, or the server exits 1 with `FATAL: ...`. Beside `EPIGRAPH_JWT_SIGNING_KEY` it only ACCEPTS HS256 tokens (the migration window) and may be unset. |
 | `EPIGRAPH_JWT_SIGNING_KEY` | unset | Ed25519 seed, 64 hex characters. Set → every token is signed EdDSA and the public key is served at `/.well-known/jwks.json`. Malformed → exit 1, even with `EPIGRAPH_ALLOW_INSECURE_SECRET`. See "Token signing keys". |
 | `EPIGRAPH_ALLOW_INSECURE_SECRET` | off | `1`/`true`/`yes` skips the JWT secret check. Local development and CI only. |
 | `EPIGRAPH_PROVIDERS_CONFIG` | `./providers.toml` | Path to the identity-provider file. Missing → startup panic. |
@@ -847,7 +847,7 @@ For the others, anything else is off.
 | `--agent-identity-pubkey` / `EPIGRAPH_AGENT_IDENTITY_PUBKEY` with `EPIGRAPH_AGENT_SIGNING_KEY_FILE` or `EPIGRAPH_AGENT_SIGNING_KEY` (environment only, exactly one) | unset | The separate-signing-key mode: the host registered the identity, and the process signs with a different, active `signing` key of that agent. stdio only. Excludes `--agent-key`. Prefer `EPIGRAPH_AGENT_SIGNING_KEY_FILE`: a path to a regular file (not a symlink) owned by the process's uid, mode 0600 or 0400, holding the 64 hex characters; anything else → exit 1. `EPIGRAPH_AGENT_SIGNING_KEY` puts the key itself in `/proc/<pid>/environ` for the life of the process. Both set → exit 1. |
 | `--openai-api-key` / `OPENAI_API_KEY` | unset | Embeddings. Unset → embedding is disabled (`embeddings disabled (no API key)`): claims are stored without vectors and semantic recall over them is unavailable. No mock vectors are generated. |
 | `--listen` | stdio | `host:port` or `unix:/abs/path`. |
-| `--jwt-secret` / `EPIGRAPH_JWT_SECRET` | — | A TCP `--listen` needs this or `--jwt-jwks`. At least 32 bytes. The same secret as the API. Beside `--jwt-jwks` it is the HS256 accept window. |
+| `--jwt-secret` / `EPIGRAPH_JWT_SECRET` | — | A TCP `--listen` needs this or `--jwt-jwks`. The same secret as the API, under the same checks. Beside `--jwt-jwks` it is the HS256 accept window. |
 | `--jwt-jwks` / `EPIGRAPH_JWT_JWKS` | unset | The API's `/.well-known/jwks.json`, for an API that signs EdDSA: verify-only by public key. A set that is not all Ed25519 keys is a boot error. |
 | `--allow-unauthenticated-http` | off | Unix-socket listeners only. The listener is read-only and public-only (a zero-membership reader agent); writes and group reads use `--jwt-secret`. The former `--allow-unauthenticated-writes` opt-in was removed (backlog 1646c653): passing it is a boot error. |
 | `--allowed-host` / `EPIGRAPH_MCP_ALLOWED_HOSTS` | — | Extra `Host`/`Origin` names for the HTTP listener. |
@@ -6295,6 +6295,24 @@ that still writes, stop it, and run `epigraph-migrate` again.
 Building the indexes of 475 and 480 by hand first (their rows above) spares the
 migrations those scans. It does not replace the stop.
 
+### Stricter start-up checks (no migration): check the JWT secret first
+
+The API, and every MCP server given `EPIGRAPH_JWT_SECRET`, refuses to start with
+a secret that is blank, has fewer than 5 different bytes, or repeats one unit
+shorter than 16 bytes. A server that runs today on such a secret stops at its
+next restart. A secret from `openssl rand` passes. This prints `ok` or
+`refused` for the secret in its environment, and never the secret:
+
+```bash
+python3 -c 'import os; s = os.environb.get(b"EPIGRAPH_JWT_SECRET", b""); print("refused" if len(s) < 32 or len(set(s)) < 5 or any(s[p:] == s[:-p] for p in range(1, 16)) else "ok")'
+```
+
+Replacing the secret ends every HS256 token it signed; restart the API and every
+verifier together.
+
+A variable the start-up checks read whose value is not valid Unicode refuses the
+start and is named; it used to count as unset.
+
 ### An analysis recorded between 472 and its binary
 
 A binary built before 472 names no conclusions, so an analysis it records on a
@@ -6764,7 +6782,7 @@ Do not improvise it against a live database without that entry's context.
 | Symptom (exact text where the code emits one) | Cause and fix |
 |---|---|
 | `ERROR: MAINTENANCE_DATABASE_URL is set; a request-serving process never holds the maintenance DSN (operator decision D9). ...` | The API or an MCP unit has the maintenance DSN in its environment (an EnvironmentFile, `.env`, or an MCP client's env block). Remove it. |
-| `FATAL: EPIGRAPH_JWT_SECRET is empty. ...` / `... is N bytes; minimum is 32` / `... is the committed dev literal; refusing to start in production` | Set a real secret of at least 32 bytes, or `EPIGRAPH_JWT_SIGNING_KEY`. `EPIGRAPH_ALLOW_INSECURE_SECRET=1` is for development and CI only. |
+| `FATAL: EPIGRAPH_JWT_SECRET is empty. ...` / `... is N bytes; minimum is 32` / `... is blank` / `... repeated ...` / `... is the committed dev literal; refusing to start in production` | Set a generated secret (`openssl rand -hex 32`), or `EPIGRAPH_JWT_SIGNING_KEY`. `EPIGRAPH_ALLOW_INSECURE_SECRET=1` is for development and CI only. |
 | `FATAL: EPIGRAPH_JWT_SIGNING_KEY is not hex. ...` / `... is N bytes; an Ed25519 seed is 32 (64 hex characters)` | Fix the key: 64 hex characters. The opt-out does not skip this check. |
 | `failed to build providers registry: "providers.toml not found at ..."` | Create `providers.toml` (empty is valid) or set `EPIGRAPH_PROVIDERS_CONFIG`. The template is `providers.toml.example`. |
 | `failed to build providers registry: "provider '...': auto_provision is enabled with no allowed_emails/allowed_domains ..."` | Populate the allowlists, or set `EPIGRAPH_ALLOW_ALL_IDENTITIES=true`. `EPIGRAPH_ENV` unset counts as production. |

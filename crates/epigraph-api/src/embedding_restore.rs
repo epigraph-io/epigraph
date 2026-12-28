@@ -86,6 +86,12 @@ impl EmbeddingProviderKind {
     }
 }
 
+/// An embedding service and the provider it calls.
+pub type SelectedEmbedding = (
+    std::sync::Arc<dyn epigraph_embeddings::EmbeddingService>,
+    EmbeddingProviderKind,
+);
+
 /// Create the embedding service based on environment configuration.
 ///
 /// Provider priority: OpenAI (text) > Jina (multimodal fallback) > Mock (dev).
@@ -113,18 +119,20 @@ impl EmbeddingProviderKind {
 /// D9): the request server uses it for query embedding and the `drain_jobs`
 /// timer for the job handler, and the two must select the provider by one
 /// rule rather than two copies of it.
-#[must_use]
-pub fn embedding_service_from_env() -> (
-    std::sync::Arc<dyn epigraph_embeddings::EmbeddingService>,
-    EmbeddingProviderKind,
-) {
+///
+/// # Errors
+/// The name of the key variable that is set but is not Unicode: read as unset,
+/// it would select another provider.
+pub fn embedding_service_from_env() -> Result<SelectedEmbedding, String> {
     let dimension: usize = std::env::var("EMBEDDING_DIMENSION")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1536);
 
     // Try OpenAI first — must match the model used by backfill_embeddings.py
-    if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
+    if let Some(api_key) =
+        crate::unicode_value("OPENAI_API_KEY", std::env::var_os("OPENAI_API_KEY"))?
+    {
         if !api_key.is_empty() {
             let config = epigraph_embeddings::EmbeddingConfig::openai(dimension);
             match epigraph_embeddings::OpenAiProvider::new(config, api_key) {
@@ -142,7 +150,7 @@ pub fn embedding_service_from_env() -> (
                         dim = dimension,
                         "Embedding service: OpenAI (text-only)"
                     );
-                    return (std::sync::Arc::new(provider), EmbeddingProviderKind::OpenAi);
+                    return Ok((std::sync::Arc::new(provider), EmbeddingProviderKind::OpenAi));
                 }
                 Err(e) => {
                     tracing::warn!("OpenAI provider init failed: {e}, trying Jina fallback");
@@ -153,7 +161,7 @@ pub fn embedding_service_from_env() -> (
 
     // Jina fallback — works for text too, but produces different vectors than
     // what's stored in the DB. Only use if OpenAI is unavailable.
-    if let Ok(api_key) = std::env::var("JINA_API_KEY") {
+    if let Some(api_key) = crate::unicode_value("JINA_API_KEY", std::env::var_os("JINA_API_KEY"))? {
         if !api_key.is_empty() {
             let config = epigraph_embeddings::EmbeddingConfig::jina(dimension);
             match epigraph_embeddings::JinaProvider::new(config, api_key) {
@@ -163,7 +171,7 @@ pub fn embedding_service_from_env() -> (
                         "Embedding service: Jina v4 (multimodal) — \
                          text queries may not match OpenAI-embedded claims"
                     );
-                    return (std::sync::Arc::new(provider), EmbeddingProviderKind::Jina);
+                    return Ok((std::sync::Arc::new(provider), EmbeddingProviderKind::Jina));
                 }
                 Err(e) => {
                     tracing::warn!("Jina provider init failed: {e}, falling back to mock");
@@ -179,7 +187,7 @@ pub fn embedding_service_from_env() -> (
         dim = dimension,
         "Embedding service: Mock (development only)"
     );
-    (std::sync::Arc::new(provider), EmbeddingProviderKind::Mock)
+    Ok((std::sync::Arc::new(provider), EmbeddingProviderKind::Mock))
 }
 
 /// The production [`epigraph_jobs::EmbeddingJobService`].

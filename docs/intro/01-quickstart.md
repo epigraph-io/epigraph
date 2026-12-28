@@ -174,7 +174,8 @@ Two pieces of configuration are mandatory. The server refuses to start
 without either.
 
 1. **A JWT secret of at least 32 bytes** in `EPIGRAPH_JWT_SECRET`. The server
-   also refuses the development literal compiled into the code. For local
+   also refuses a blank or repetitive secret and the development literal
+   compiled into the code. For local
    experiments only, `EPIGRAPH_ALLOW_INSECURE_SECRET=1` skips this check
    (`true` and `yes` work too).
 2. **A `providers.toml` file**: `./providers.toml` in the working directory,

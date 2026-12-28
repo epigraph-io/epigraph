@@ -231,7 +231,8 @@ async fn main() {
     let maintenance = scoped.inner().clone();
     let scoped = Arc::new(scoped.with_maintenance_pool(maintenance));
     let queue = epigraph_jobs::PostgresJobQueue::new(scoped.inner().clone());
-    let (embedder, provider) = epigraph_api::embedding_restore::embedding_service_from_env();
+    let (embedder, provider) = epigraph_api::embedding_restore::embedding_service_from_env()
+        .unwrap_or_else(|var| fail(&format!("{var} is set, but is not valid Unicode")));
     let runner = jobs_drain::build_job_runner(
         Arc::clone(&scoped),
         Arc::new(queue.clone()),

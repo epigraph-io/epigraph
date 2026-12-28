@@ -102,7 +102,8 @@ const DYNAMIC_READERS: &[DynamicReader] = &[
         file: "crates/epigraph-api/src/boot.rs",
         lookups: &["get"],
         computed: 1,
-        why: "`check_env_gates`'s `std::env::var` closure passed to `check_env_gates_from`, \
+        why:
+            "`check_env_gates`'s `std::env::var_os` closure, which reaches `check_env_gates_from`, \
               whose `get` calls pass literals and the `epigraph_db::MAINTENANCE_DATABASE_URL` \
               and `epigraph_auth::JWT_SIGNING_KEY_VAR` constants (the settings types it hands \
               `get` to are listed under their own files)",
@@ -151,7 +152,7 @@ const DYNAMIC_READERS: &[DynamicReader] = &[
         file: "crates/epigraph-api/src/state.rs",
         lookups: &["lookup"],
         computed: 1,
-        why: "`AppState::default_jwt_config`'s `std::env::var` closure passed to \
+        why: "`AppState::default_jwt_config`'s `std::env::var_os` closure passed to \
               `jwt_config_from_lookup`, whose `lookup` calls pass literals and \
               `epigraph_auth::JWT_SIGNING_KEY_VAR`",
     },
