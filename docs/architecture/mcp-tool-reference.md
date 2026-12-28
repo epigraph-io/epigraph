@@ -983,7 +983,9 @@ with one; the act needs one. (A server from before `dry_run` requires a reason, 
 it refuses a dry run instead of acting.) Left out, the call acts, unlike
 `publicize_claims` and `share_claims_with_team`. An unknown field is refused.
 `AGM12` asks for a retry: other writes were using the author records, and nothing
-was changed.
+was changed. `VIS04` with `data.code` `lock_conflict` asks for one too: a claim, or a
+link being written to it, stayed in use for 5 seconds. `publicize_claims` and
+`share_claims_with_team` answer the same.
 
 **Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |

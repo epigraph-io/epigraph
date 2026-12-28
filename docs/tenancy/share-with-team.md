@@ -401,6 +401,8 @@ everything in terms of that set.
     and the claims at the other end of the edges it recomputes, and the public claims that the
     authors 476 takes along are credited on, as a narrowing or a publicize locks its own claims.
     The claims downstream of the share (section 4.6) are locked in that same statement.
+    Since 545 the claims that move are locked against links being written to them too, in
+    short turns: one that stays in use is answered `VIS04`, retry.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 

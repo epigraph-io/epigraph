@@ -373,10 +373,13 @@ extensions, definer or not.
 
 For each claim, in one transaction and all-or-nothing:
 
-The claims it may act on (the group-visible rows the session reads) are locked first, `FOR NO
-KEY UPDATE` in id order. A row another session is changing is waited for, and the
-classification then reads what that session committed, so an owner or visibility change cannot
-slip in between the decision and the write.
+The claims it may act on (the group-visible rows the session reads) are locked first, `FOR
+UPDATE` in id order (545; `FOR NO KEY UPDATE` before). A row another session is changing, or is
+writing a link to, is waited for, and the classification then reads what that session committed,
+so an owner or visibility change, or a link, cannot slip in between the decision and the write.
+The wait is in short turns that hold nothing in between, so a link writer that goes on to write
+the claim is never ended for it; after 5 seconds, or the session's `lock_timeout` when shorter,
+the act answers `VIS04`, retry (409 `lock_conflict`), and nothing was changed.
 
 Every id is classified first, in this order, and nothing changes unless every id comes out
 `publicize` or `already_public`:
@@ -559,7 +562,8 @@ those that stay because something else names them (migration 516;
   `PUT /api/v1/agents/me/default-group` and (209) `PUT /api/v1/agents/:id/default-group`, with
   the same bodies and the `claims:write` scope, on
   `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. An act that
-  lost a deadlock, or a share that met a late claim another change holds, is a 409 with the code `lock_conflict`
+  lost a deadlock or whose claims stayed in use (545), or a share that met a late claim another
+  change holds, is a 409 with the code `lock_conflict`
   (`docs/conventions/lock-conflict-retry.md`): nothing moved, send it again (a share: preview
   it again first). A claim the
   caller cannot read is 404, exactly as a missing one.

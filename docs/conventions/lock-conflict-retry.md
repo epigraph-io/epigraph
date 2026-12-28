@@ -39,8 +39,9 @@ fields in its `data`:
 
 `resolve_challenge` and `withdraw_challenge` have other words for a deadlock,
 and their `data` also names the challenge. A share has words of its own for a
-claim that was joined to it while it ran and that another change holds: they
-open with `VIS04:`, and the code beside them is still `lock_conflict`. `batch_submit_claims` answers per
+claim that was joined to it while it ran and that another change holds, and so do
+publishing, sharing and taking back for claims that stay in use: they open with
+`VIS04:`, and the code beside them is still `lock_conflict`. `batch_submit_claims` answers per
 entry: a refused entry has `code` and `retryable` beside its `error` and
 `kind`, nothing of that entry was kept, and that entry alone can be sent again.
 
@@ -62,6 +63,9 @@ revisions along unless `hull` is false.
 - the acts that settle a dispute (resolve or withdraw a challenge, resolve a
   conflict) and those that publish, share or narrow claims, for a deadlock;
 - a share, preview included, for a late claim that another change holds;
+- a publication, share or take-back whose claims, or links being written to them,
+  another writer kept for 5 seconds, or for the session's `lock_timeout` when that
+  is shorter (545);
 - every write of a claim that waited three seconds for the lock that keeps two
   rows of one text apart, because a document ingest or another write holds it
   (or, rarely, one whose lock has the same 32-bit key);

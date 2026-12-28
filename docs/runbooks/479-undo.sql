@@ -3,7 +3,8 @@
 -- four-argument `epigraph_share_claims_with_team` byte for byte, and drop the
 -- frame-assignment trigger and the four functions 479 added.
 --
--- ORDER: AFTER docs/runbooks/484-undo.sql (484 re-states this attach body), and
+-- ORDER: AFTER docs/runbooks/545-undo.sql (545 edits a function this drops) and
+-- docs/runbooks/484-undo.sql (484 re-states this attach body), and
 -- BEFORE docs/runbooks/476-undo.sql (the share calls 476's functions while 479
 -- stands; then 475's), docs/runbooks/469-undo.sql and
 -- docs/runbooks/456-undo.sql, whose preconditions refuse 479's bodies. The
@@ -27,6 +28,12 @@ DECLARE
     v_attach text;
     v_share text;
 BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace = 'public'::regnamespace
+                  AND p.proname = 'epigraph_lock_claims_for_audience_change') THEN
+        RAISE EXCEPTION '479-undo: migration 545 is in place and edits a function this drops. '
+                        'Run 545-undo.sql first; nothing was changed' USING ERRCODE = '55000';
+    END IF;
     SELECT md5(p.prosrc) INTO v_attach FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_attach_writer_owner()');
     SELECT md5(p.prosrc) INTO v_share FROM pg_catalog.pg_proc p

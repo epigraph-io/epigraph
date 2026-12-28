@@ -266,7 +266,7 @@ over restating, because restating invites an accidental downgrade.
 | `claims` | `supersedes` | 074 arm 1 |
 | `claims` | `step_lineage_id` | 074 arm 2 |
 | the 17 claim-derived tables (`evidence`, `triples`, `claim_versions`, …) | `claim_id` | 074's `epigraph_derived_require_tenancy` |
-| `edges` | `source_id` / `target_id` | `epigraph_edges_tenancy` (120, last re-stated by 482: the endpoint meet, or between two public claims the source claim's group) |
+| `edges` | `source_id` / `target_id` | `epigraph_edges_tenancy` (120, last re-stated by 544, which locks both ends first: the endpoint meet, or between two public claims the source claim's group) |
 
 **Inheritance is checked even when you also declare.** The parent arms run
 *before* the "fully declared" arm, so binding `supersedes` to a group-private
