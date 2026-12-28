@@ -69,7 +69,7 @@
 //! claim rows, so retry a `40P01` in any case.
 
 use serde::Serialize;
-use sqlx::FromRow;
+use sqlx::{Acquire, FromRow};
 use uuid::Uuid;
 
 use crate::errors::{DbError, RefusalKind};
@@ -481,8 +481,12 @@ impl ExternalIdentityRepository {
         }
         match holder {
             Some((_, old, _)) => {
+                // A savepoint of its own: a refusal can come after the act has
+                // retired the claim itself, and that must not be read below as
+                // another write's doing.
+                let mut act = conn.begin().await?;
                 let done = ClaimRepository::supersede_act_conn(
-                    &mut *conn,
+                    &mut act,
                     key,
                     ClaimId::from_uuid(old),
                     &import.claim.content,
@@ -492,12 +496,19 @@ impl ExternalIdentityRepository {
                 )
                 .await;
                 let (new, old) = match done {
-                    Ok(ids) => ids,
+                    Ok(ids) => {
+                        act.commit().await?;
+                        ids
+                    }
                     Err(refusal @ DbError::Refused { .. }) => {
-                        // The holder was current when it was read above, so a
-                        // retired one lost a race. Its own refusal is final for
-                        // that claim, not for this identity. When this read
-                        // fails, the refusal is still the answer.
+                        // The holder was current when it was read above, so
+                        // with this act undone a retired one lost a race. The
+                        // refusal is then final for that claim, not for this
+                        // identity. When it cannot be told, the refusal is
+                        // still the answer.
+                        if act.rollback().await.is_err() {
+                            return Err(refusal);
+                        }
                         let still_current: Result<Option<bool>, _> = sqlx::query_scalar(
                             r#"-- VISIBILITY-EXEMPT: WRITE path. Classifies the refusal of the import's own supersession, on the caller's stamped transaction.
                              SELECT is_current FROM claims WHERE id = $1"#,

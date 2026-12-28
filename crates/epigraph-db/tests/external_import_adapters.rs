@@ -1139,6 +1139,46 @@ async fn a_lost_race_between_two_identities_says_that_a_repeat_can_succeed(pool:
     );
 }
 
+/// Only another write makes an import repeatable: one refused after it has
+/// retired the holder itself keeps its own refusal (here by a stand-in trigger
+/// on each edge the act writes).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refusal_no_other_write_caused_keeps_its_own_text(pool: PgPool) {
+    let to = Importer::new(&pool, "k9own").await;
+    let id = ext("nanopub", "RA1", None);
+    to.claim(&id, "one").await.expect("insert");
+    let before = to.footprint().await;
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.zz_stand_in() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'LNK01: stand-in refusal' USING ERRCODE = '42501'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("function");
+    for relationship in ["supersedes", "AUTHORED"] {
+        sqlx::raw_sql(&format!(
+            "CREATE TRIGGER zz_stand_in BEFORE INSERT ON edges FOR EACH ROW \
+             WHEN (NEW.relationship = '{relationship}') \
+             EXECUTE FUNCTION public.zz_stand_in()"
+        ))
+        .execute(&pool)
+        .await
+        .expect("trigger");
+        let out = to.claim(&id, "two").await;
+        let Err(DbError::Refused { message, .. }) = &out else {
+            panic!("the act's own refusal: {out:?}");
+        };
+        assert!(message.contains("stand-in refusal"), "{message}");
+        assert!(!message.contains("import it again"), "{message}");
+        sqlx::raw_sql("DROP TRIGGER zz_stand_in ON edges")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+    }
+    assert_eq!(to.footprint().await, before, "a refused import wrote");
+}
+
 /// `agent`'s re-assertions of `claim`: the identity each one names.
 async fn reassertions(pool: &PgPool, agent: Uuid, claim: Uuid) -> Vec<Value> {
     sqlx::query_scalar(
