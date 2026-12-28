@@ -2305,6 +2305,11 @@ pub async fn get_edge(
 /// Returns all edges where the claim is either source or target (1-hop),
 /// plus edges connected to those neighbors (2-hop).
 ///
+/// Only edges in force are returned and walked, as MCP `get_neighborhood`
+/// does; `include_retired=true` adds the retired ones (`valid_to` in the
+/// past). A retired edge then neither crowds a live one out of the cap nor
+/// leads the walk to a node that nothing in force connects.
+///
 /// Requires a Bearer token (PR-03: registered on the `protected` router).
 #[cfg(feature = "db")]
 pub async fn claim_neighborhood(
@@ -2336,6 +2341,13 @@ pub async fn claim_neighborhood(
 
     let max_depth = params.depth.unwrap_or(2).min(3); // Cap at 3 hops
 
+    // Judged on the database clock, once for the whole walk.
+    let in_force_at = if params.include_retired.unwrap_or(false) {
+        None
+    } else {
+        Some(EdgeRepository::db_now(&mut *read).await?)
+    };
+
     // Breadth-first, both directions, one hop per pass (the first always runs).
     // Each read asks SQL for one row more than the answer may hold and the walk
     // stops at the first edge past the cap, so neither a hub nor a wide
@@ -2362,7 +2374,7 @@ pub async fn claim_neighborhood(
                     &mut *read,
                     &viewer,
                     &of,
-                    None,
+                    in_force_at,
                     MAX_NEIGHBORHOOD_EDGES as i64 + 1,
                 )
                 .await?;
@@ -2443,6 +2455,9 @@ pub async fn claim_neighborhood(
 #[derive(Debug, Deserialize)]
 pub struct NeighborhoodParams {
     pub depth: Option<u32>,
+    /// Also return edges that are no longer in force. Default false.
+    #[serde(default)]
+    pub include_retired: Option<bool>,
     /// Optional requester agent ID for partition-aware content filtering
     #[serde(default)]
     pub agent_id: Option<Uuid>,

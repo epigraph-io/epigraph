@@ -427,6 +427,7 @@ async fn claim_neighborhood_serves_the_viewers_own_group_private_edge(pool: PgPo
         Path(centre),
         Query(NeighborhoodParams {
             depth: Some(1),
+            include_retired: None,
             agent_id: None,
         }),
     )

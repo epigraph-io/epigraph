@@ -30,6 +30,7 @@ async fn neighborhood(pool: &PgPool, claim: Uuid, depth: Option<u32>) -> Neighbo
         Path(claim),
         Query(NeighborhoodParams {
             depth,
+            include_retired: None,
             agent_id: None,
         }),
     )

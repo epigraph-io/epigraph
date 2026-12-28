@@ -77,6 +77,7 @@ async fn neighborhood(
         Path(claim),
         Query(NeighborhoodParams {
             depth: Some(3),
+            include_retired: None,
             agent_id: None,
         }),
     )
