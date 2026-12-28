@@ -652,7 +652,11 @@ inserts at the 0-indexed slot i of the `step_follows` chain, and the returned
 - The exception: when the plan's `step_follows` pairs fork or cycle (two
   generations of one `canonical_name` sharing reordered steps) there is no
   single chain, and readers fall back to stored `plan_index` order, where an
-  unindexed step is listed last.
+  unindexed step is listed last. An add that the plan would then not read at the
+  slot asked for, or that would move another step, is refused with nothing
+  written, and the message names the step with two links. An append still works;
+  so does the insert once the wrong link is withdrawn (`delete_edge`), or one of
+  the steps is taken out (`delete_step`) and put back.
 
 **Idempotence and atomicity.** Idempotent on `(canonical_name, step_text)`
 via a deterministic claim id. All-or-nothing.
@@ -2337,7 +2341,7 @@ Two limits come from claims and edges being shared or incomplete:
 - `parent_claim_ids` can name a step that only another generation put the
   operation under, when both generations execute both claims.
 - A step that `add_step` appends to a plan of several phases goes under the
-  oldest phase but is chained after the last step, so the reading usually gives
+  plan's first phase but is chained after the last step, so the reading usually gives
   `step_order_not_unique` and `step_order_contradicts_phases`.
 
 A reconstructed order is not the frozen plan. It has no digest to pin, and it
