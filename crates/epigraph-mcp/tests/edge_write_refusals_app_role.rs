@@ -227,3 +227,97 @@ async fn a_stranger_cannot_retire_another_writers_edge_over_http(pool: PgPool) {
         .expect("the edge's writer retires its own edge");
     assert!(!edge_state(&pool, edge).await.0, "retracted");
 }
+
+/// A public edge owned by `owner`, from a public claim onto one that is hidden
+/// from everyone but `other` (`gone`: onto no row), written with triggers off.
+async fn edge_past_sight(pool: &PgPool, owner: Uuid, other: Uuid, gone: bool) -> Uuid {
+    let group = personal_group_of(pool, owner).await;
+    let source = fixture::seed_public_claim(pool, owner, "past sight: source").await;
+    let others = personal_group_of(pool, other).await;
+    let target = if gone {
+        Uuid::new_v4()
+    } else {
+        fixture::seed_group_claim(pool, other, others, "past sight: target").await
+    };
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    let id = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, writer_group_id) \
+         VALUES ($1, 'claim', $2, 'claim', 'relates_to', 'public', $3, $3) RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(group)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed edge");
+    tx.commit().await.expect("commit");
+    id
+}
+
+/// An owner relabels and ends its own edge also when it cannot read the other
+/// end, whether that end is hidden or gone. Everyone else is told what an
+/// unknown id is told, and nothing is written: also when the edge belongs to
+/// the server's own agent, on whose stamp a caller without a token writes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_owner_ends_its_edge_onto_a_claim_it_cannot_read(pool: PgPool) {
+    let (server, server_agent, _) = app_role_server(&pool).await;
+    let (owner, owner_token, owner_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let (_, stranger_token, stranger_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let other = seed_caller(&pool, &["claims:write"]).await.0;
+    let delete = |id: Uuid| DeleteEdgeParams {
+        edge_id: id.to_string(),
+    };
+    let retire = |id: Uuid| PatchEdgeParams {
+        edge_id: id.to_string(),
+        valid_to: Some("now".to_string()),
+        properties: Some(serde_json::json!({"note": "patched"})),
+    };
+
+    for gone in [false, true] {
+        let edge = edge_past_sight(&pool, owner, other, gone).await;
+        let servers = edge_past_sight(&pool, server_agent, other, gone).await;
+        for (id, token) in [
+            (edge, Some(&stranger_token)),
+            (servers, Some(&stranger_token)),
+            (servers, None),
+        ] {
+            let before = edge_state(&pool, id).await;
+            let mut answers = Vec::new();
+            for asked in [id, Uuid::new_v4()] {
+                let patched = do_patch_edge(&server, &stranger_viewer, retire(asked), token)
+                    .await
+                    .expect_err("patch");
+                let deleted = do_delete_edge(&server, &stranger_viewer, delete(asked), token)
+                    .await
+                    .expect_err("delete");
+                answers.push([patched, deleted].map(|e| {
+                    assert_eq!(e.message, format!("edge {asked} not found"));
+                    (e.code, e.data)
+                }));
+            }
+            assert_eq!(answers[0], answers[1], "gone: {gone}");
+            assert_eq!(edge_state(&pool, id).await, before, "gone: {gone}");
+        }
+
+        do_patch_edge(&server, &owner_viewer, patch(edge), Some(&owner_token))
+            .await
+            .unwrap_or_else(|e| panic!("the owner relabels its edge (gone: {gone}): {e:?}"));
+        let (open, properties, _) = edge_state(&pool, edge).await;
+        assert!(open && properties["note"] == "patched", "gone: {gone}");
+        do_delete_edge(&server, &owner_viewer, delete(edge), Some(&owner_token))
+            .await
+            .unwrap_or_else(|e| panic!("the owner ends its edge (gone: {gone}): {e:?}"));
+        assert!(!edge_state(&pool, edge).await.0, "gone: {gone}");
+
+        let second = edge_past_sight(&pool, owner, other, gone).await;
+        do_patch_edge(&server, &owner_viewer, retire(second), Some(&owner_token))
+            .await
+            .unwrap_or_else(|e| panic!("the owner retires its edge (gone: {gone}): {e:?}"));
+        assert!(!edge_state(&pool, second).await.0, "gone: {gone}");
+    }
+}

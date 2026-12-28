@@ -3800,13 +3800,6 @@ impl EdgeRepository {
     /// spliced, and both of the edge's ends: an edge onto a node the viewer
     /// cannot read is not readable, whatever tenancy the edge row carries.
     ///
-    /// The caller-read gate for MCP `patch_edge` / `delete_edge`. Their writes
-    /// run under the server agent's stamp, so without this a caller that cannot
-    /// read an edge (one touching another group's private claim) could still
-    /// retire or relabel it by naming its id, as long as the server agent could
-    /// write it (batch H-a review, atomicity-authz). Run it on the same
-    /// transaction as the write.
-    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     pub async fn visible_to(
@@ -3815,6 +3808,42 @@ impl EdgeRepository {
         id: Uuid,
     ) -> Result<bool, DbError> {
         Ok(Self::get_visible(conn, viewer, id).await?.is_some())
+    }
+
+    /// May `viewer` name the edge `id` in a change? Yes when it can read the
+    /// edge ([`Self::visible_to`]). Yes also when the edge itself is readable
+    /// and `viewer` writes for its owner or co-owner: an owner ends or relabels
+    /// its own edge also after an end is gone or no longer readable to it, and
+    /// both cases answer alike.
+    ///
+    /// The caller gate for MCP `patch_edge` / `delete_edge`. Their writes run
+    /// under the write identity's stamp, so this asks the CALLER's viewer, for
+    /// ownership too: an edge only the server's agent could write stays "not
+    /// found" to a caller who cannot read it (batch H-a review,
+    /// atomicity-authz). Run it on the same transaction as the write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn may_be_changed_by(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            "SELECT EXISTS (SELECT 1 FROM edges e \
+                            WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */ \
+                              AND (e.owner_group_id = ANY ($2::uuid[]) \
+                                   OR e.co_owner_group_id = ANY ($2::uuid[])))",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql)
+            .bind(id)
+            .bind(viewer.writable_groups());
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(&mut *conn).await? || Self::visible_to(conn, viewer, id).await?)
     }
 
     /// The edge `id` as `viewer` reads it, retired or in force; `None` when no

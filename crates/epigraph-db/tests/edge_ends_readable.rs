@@ -528,6 +528,92 @@ async fn a_page_is_full_and_in_order_past_edges_that_are_not_shown(pool: PgPool)
     }
 }
 
+/// Gives the edge `id` an owner, and with a `co_owner` makes it private to the
+/// two groups; with triggers off, so that an end may be gone.
+async fn own_edge(pool: &PgPool, id: Uuid, owner: Uuid, co_owner: Option<Uuid>) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    sqlx::query(
+        "UPDATE edges SET owner_group_id = $2, co_owner_group_id = $3, \
+                visibility = CASE WHEN $3::uuid IS NULL THEN 'public' ELSE 'group' END \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(co_owner)
+    .execute(&mut *tx)
+    .await
+    .expect("give the edge an owner");
+    tx.commit().await.expect("commit");
+}
+
+/// An owner may name its own edge in a change also when it cannot read an end:
+/// one that is gone and one that is hidden alike. Nobody else may: not a reader
+/// of the owner's group, and not another writer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_with_an_unreadable_end_may_be_changed_by_its_owner_only(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (stranger, _) = seed_agent_with_group(&pool, "eer-stranger").await;
+    let stranger = Viewer::resolve(&pool, stranger).await.expect("resolve");
+    let reader = seed_agent_with_group(&pool, "eer-reader").await.0;
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(c.mine)
+    .bind(reader)
+    .execute(&pool)
+    .await
+    .expect("a reader of the owner's group");
+    let reader = Viewer::resolve(&pool, reader).await.expect("resolve");
+    let mut conn = pool.acquire().await.expect("acquire");
+    let hub = (c.hub, "claim");
+    let hidden = (c.node(&pool, "claim", Who::Theirs).await, "claim");
+    let public = (c.node(&pool, "claim", Who::Public).await, "claim");
+    let gone = (Uuid::new_v4(), "claim");
+    for (far, everyone) in [(hidden, false), (gone, false), (public, true)] {
+        for owner in [c.mine, c.world] {
+            let e = c.edge(&pool, hub, far, false).await;
+            own_edge(&pool, e, owner, None).await;
+            let own = owner == c.mine;
+            for (who, viewer, want) in [
+                ("owner", &c.viewer, own || everyone),
+                ("reader", &reader, everyone),
+                ("stranger", &stranger, everyone),
+            ] {
+                assert_eq!(
+                    EdgeRepository::may_be_changed_by(&mut conn, viewer, e)
+                        .await
+                        .expect("may_be_changed_by"),
+                    want,
+                    "{who}, {far:?}, {owner}"
+                );
+            }
+        }
+    }
+    // The edge's own tenancy still decides first: one of two groups is readable
+    // to a member of both only. Such a member writes for either.
+    let e = c.edge(&pool, hub, gone, false).await;
+    own_edge(&pool, e, c.theirs, Some(c.mine)).await;
+    let may = EdgeRepository::may_be_changed_by(&mut conn, &c.viewer, e).await;
+    assert!(!may.expect("one group"), "a member of one");
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(c.theirs)
+    .bind(c.agent)
+    .execute(&pool)
+    .await
+    .expect("the co-owner's writer also reads the owner's group");
+    let both = Viewer::resolve(&pool, c.agent).await.expect("resolve");
+    let may = EdgeRepository::may_be_changed_by(&mut conn, &both, e).await;
+    assert!(may.expect("both groups"), "a writer of the co-owner");
+}
+
 /// The two answers `get_neighborhood` gives beside its page follow the same
 /// rule: the count of retired edges, and the node's types.
 #[sqlx::test(migrations = "../../migrations")]
