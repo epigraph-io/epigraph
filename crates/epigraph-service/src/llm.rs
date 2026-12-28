@@ -692,9 +692,10 @@ impl LlmProvider for AnthropicClient {
 // =============================================================================
 
 /// The wait a `retry-after` header states, in seconds: a number of them, or an
-/// HTTP date counted from `now` and rounded up. 0 when the header is absent, is
-/// neither, or names a time that has passed. Not capped: the caller decides
-/// whether it can wait that long.
+/// HTTP date in any of the three forms of RFC 9110, counted from `now` and
+/// rounded up. A number too large for the type is the largest one. 0 when the
+/// header is absent, is neither, or names a time that has passed. Not capped:
+/// the caller decides whether it can wait that long.
 fn stated_wait_secs(
     headers: &reqwest::header::HeaderMap,
     now: chrono::DateTime<chrono::Utc>,
@@ -706,12 +707,28 @@ fn stated_wait_secs(
     else {
         return 0;
     };
-    value.parse().unwrap_or_else(|_| {
-        chrono::DateTime::parse_from_rfc2822(value).map_or(0, |at| {
-            let left = at.signed_duration_since(now).num_milliseconds();
-            u64::try_from(left).unwrap_or(0).div_ceil(1000)
-        })
+    if let Ok(secs) = value.parse() {
+        return secs;
+    }
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return u64::MAX;
+    }
+    http_date(value).map_or(0, |at| {
+        let left = at.signed_duration_since(now).num_milliseconds();
+        u64::try_from(left).unwrap_or(0).div_ceil(1000)
     })
+}
+
+/// An HTTP date: the preferred form, or one of the two obsolete ones (RFC 850
+/// and `asctime`) that a recipient still has to accept.
+fn http_date(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc2822(value) {
+        return Some(at.to_utc());
+    }
+    ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+        .iter()
+        .find_map(|form| chrono::NaiveDateTime::parse_from_str(value, form).ok())
+        .map(|at| at.and_utc())
 }
 
 /// Extract JSON from text that may contain markdown code blocks
@@ -1312,13 +1329,21 @@ mod tests {
         }
 
         #[test]
-        fn a_retry_after_date_is_counted_from_now() {
+        fn a_retry_after_header_is_read_in_every_form() {
             let now = chrono::DateTime::parse_from_rfc3339("2026-01-05T10:00:00.5Z")
                 .unwrap()
                 .to_utc();
             for (value, wanted) in [
                 ("Mon, 05 Jan 2026 10:02:00 GMT", 120),
                 ("Mon, 05 Jan 2026 09:59:00 GMT", 0),
+                ("Monday, 05-Jan-26 10:02:00 GMT", 120),
+                ("Mon Jan  5 10:02:00 2026", 120),
+                ("18446744073709551615", u64::MAX),
+                ("18446744073709551616", u64::MAX),
+                ("-5", 0),
+                ("1.5", 0),
+                ("soon", 0),
+                ("", 0),
             ] {
                 let mut headers = reqwest::header::HeaderMap::new();
                 headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
