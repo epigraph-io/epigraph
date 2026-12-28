@@ -26,7 +26,7 @@ mod common;
 use common::*;
 
 use epigraph_db::{ScopedPool, SessionGucMode, DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
-use epigraph_mcp::errors::ATTACH_TOOLS;
+use epigraph_mcp::errors::{ATTACH_TOOLS, LINK_TOOLS};
 use epigraph_mcp::EpiGraphMcpFull;
 use rmcp::model::{CallToolRequestParams, ErrorCode, ErrorData};
 use rmcp::service::RunningService;
@@ -468,6 +468,111 @@ async fn an_attach_tool_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPoo
     for (tool, args) in &calls {
         match call(&client, tool, args).await {
             Ok(out) if *tool == "batch_submit_claims" && out.to_string().contains("\"kind\"") => {
+                wrong.push(format!("CALIBRATION {tool}: {out}"));
+            }
+            Ok(_) => {}
+            Err(e) => wrong.push(format!("CALIBRATION {tool}: {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = client.cancel().await;
+}
+
+/// Every tool of `LINK_TOOLS` answers a lost lock conflict in the same way, and with
+/// nothing written: a link, a mark and a supersession, the last two of a claim that has
+/// a link to move. A batch that writes entry by entry says it in the entry's row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
+    let (client, agent, group) = connect(&pool).await;
+    let mut c = Vec::new();
+    for n in 0..15 {
+        c.push(own_claim(&pool, agent, group, &format!("link end {n}")).await);
+    }
+    for (from, to) in [(c[0], c[14]), (c[2], c[14])] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'supports')",
+        )
+        .bind(from)
+        .bind(to)
+        .execute(&pool)
+        .await
+        .expect("a link to move");
+    }
+    let batch = |a: Uuid, b: Uuid, mode: &str| {
+        json!({ "mode": mode, "edges": [{ "source_claim_id": a, "target_claim_id": b,
+                                          "relationship": "supports" }] })
+    };
+    let calls = [
+        ("batch_link_epistemic", batch(c[3], c[4], "all_or_nothing")),
+        (
+            "link_alternative",
+            json!({ "claim_a": c[5], "claim_b": c[6], "target_claim_id": c[13] }),
+        ),
+        (
+            "link_epistemic",
+            json!({ "source_claim_id": c[7], "target_claim_id": c[8], "relationship": "supports" }),
+        ),
+        (
+            "link_hierarchical",
+            json!({ "source_claim_id": c[9], "target_claim_id": c[10],
+                    "relationship": "decomposes_to" }),
+        ),
+        (
+            "mark_duplicate",
+            json!({ "claim_id": c[0], "canonical_id": c[1], "reason": "the same claim" }),
+        ),
+        (
+            "supersede_claim",
+            json!({ "claim_id": c[2], "content": "a better link end", "truth_value": 0.6,
+                    "reason": "wording" }),
+        ),
+    ];
+    assert_eq!(
+        calls.iter().map(|c| c.0).collect::<Vec<_>>(),
+        LINK_TOOLS,
+        "one call per link tool"
+    );
+    let single = batch(c[11], c[12], "per_edge");
+    let before = rows(&pool).await;
+    let mut wrong = Vec::new();
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+        ("XX000", "link fault marker"),
+    ] {
+        fault(&pool, &["edges"], sqlstate, message).await;
+        for (tool, args) in &calls {
+            let got = call(&client, tool, args).await;
+            if !right_answer(tool, sqlstate, &got) {
+                wrong.push(format!("{sqlstate} {tool}: {got:?}"));
+            }
+        }
+        let got = call(&client, "batch_link_epistemic", &single).await;
+        let row = got.as_ref().map(|b| b["results"][0].clone());
+        let ok = row.as_ref().is_ok_and(|r| {
+            r["status"] == "failed"
+                && if sqlstate == "XX000" {
+                    r["error_data"]["code"].is_null() && !r.to_string().contains("lock_conflict")
+                } else {
+                    r["error"] == LOCK_CONFLICT_RETRY
+                        && r["error_data"]
+                            == json!({ "kind": "conflict", "code": "lock_conflict",
+                                       "retryable": true })
+                }
+        });
+        if !ok {
+            wrong.push(format!("{sqlstate} per_edge: {got:?}"));
+        }
+        no_fault(&pool).await;
+        let after = rows(&pool).await;
+        if after != before {
+            wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
+        }
+    }
+    for (tool, args) in calls.iter().chain([&("batch_link_epistemic", single)]) {
+        match call(&client, tool, args).await {
+            Ok(out) if out["totals"]["created"] == 0 => {
                 wrong.push(format!("CALIBRATION {tool}: {out}"));
             }
             Ok(_) => {}

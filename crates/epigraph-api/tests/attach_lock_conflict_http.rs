@@ -4,7 +4,7 @@
 //! An attach takes the claim's lock, as a publish, a share and a narrowing do,
 //! so PostgreSQL may end it to let the other act through (`40P01`), or end its
 //! wait in a session that sets a `lock_timeout` (`55P03`). Every route of
-//! `ATTACH_ROUTES` answers that as publish and share do: 409 with
+//! `ATTACH_ROUTES` and `LINK_ROUTES` answers that as publish and share do: 409 with
 //! `LOCK_CONFLICT_RETRY` and the code `lock_conflict`, and nothing written.
 //!
 //! The per-route table raises each SQLSTATE from a trigger on the attached
@@ -33,7 +33,7 @@ use axum::body::Body;
 use axum::http::{Method, Request};
 use axum::Router;
 use epigraph_api::edge_signer::{self, ApiEdgeSigner};
-use epigraph_api::middleware::attach_conflict::ATTACH_ROUTES;
+use epigraph_api::middleware::attach_conflict::{ATTACH_ROUTES, LINK_ROUTES};
 use epigraph_api::{create_router, ApiConfig, AppState};
 use epigraph_crypto::AgentSigner;
 use epigraph_db::{ScopedPool, SessionGucMode, DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
@@ -614,23 +614,124 @@ async fn an_attach_route_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPo
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A route that is not an attach keeps its answer: the same fault on an edge
-/// insert is a server fault that shows no cause.
+/// Every write of a link row ends as `sqlstate` / `message`.
+async fn link_fault(pool: &PgPool, sqlstate: &str, message: &str) {
+    fault(pool, &[], sqlstate, message).await;
+    sqlx::query(
+        "CREATE OR REPLACE TRIGGER zz_test_link_fault BEFORE INSERT OR UPDATE ON edges \
+         FOR EACH ROW EXECUTE FUNCTION test_attach_fault()",
+    )
+    .execute(pool)
+    .await
+    .expect("link fault trigger");
+}
+
+/// Every route of `LINK_ROUTES` answers a lost lock conflict in the same way, and with
+/// nothing written: a link, a mark and a supersession, the last two of a claim that has
+/// a link to move.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_link_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "alc-links").await;
+    let mut c = Vec::new();
+    for n in 0..8 {
+        c.push(fixture::seed_group_claim(&pool, agent, group, &format!("link end {n}")).await);
+    }
+    for (from, to) in [(c[0], c[7]), (c[2], c[7])] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'supports')",
+        )
+        .bind(from)
+        .bind(to)
+        .execute(&pool)
+        .await
+        .expect("a link to move");
+    }
+    let post = Method::POST;
+    let calls: Vec<Call> = vec![
+        (
+            post.clone(),
+            "/api/v1/claims/:id/dedup",
+            format!("/api/v1/claims/{}/dedup", c[0]),
+            json!({ "canonical_id": c[1], "reason": "the same claim" }),
+        ),
+        (
+            post.clone(),
+            "/api/v1/claims/:id/supersede",
+            format!("/api/v1/claims/{}/supersede", c[2]),
+            json!({ "content": "a better link end", "truth_value": 0.6, "reason": "wording" }),
+        ),
+        (
+            post.clone(),
+            "/api/v1/edges",
+            "/api/v1/edges".to_string(),
+            json!({ "source_id": c[3], "source_type": "claim", "target_id": c[4],
+                    "target_type": "claim", "relationship": "supports" }),
+        ),
+        (
+            post,
+            "/api/v1/edges/hierarchical",
+            "/api/v1/edges/hierarchical".to_string(),
+            json!({ "source_claim_id": c[5], "target_claim_id": c[6],
+                    "relationship": "decomposes_to" }),
+        ),
+    ];
+    assert_eq!(
+        calls.iter().map(|c| (c.0.clone(), c.1)).collect::<Vec<_>>(),
+        LINK_ROUTES,
+        "one request per link route"
+    );
+    let before = rows(&pool).await;
+    let mut wrong = Vec::new();
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+        ("XX000", "link fault marker"),
+    ] {
+        link_fault(&pool, sqlstate, message).await;
+        for (method, route, path, body) in &calls {
+            let (status, got) = send(&app, agent, method, path, body).await;
+            let ok = if sqlstate == "XX000" {
+                status == 500
+                    && !got.to_string().contains(message)
+                    && !got.to_string().contains("lock_conflict")
+            } else {
+                is_retry(status, &got, LOCK_CONFLICT_RETRY)
+            };
+            if !ok {
+                wrong.push(format!("{sqlstate} {method} {route}: {status} {got}"));
+            }
+        }
+        no_fault(&pool).await;
+        let after = rows(&pool).await;
+        if after != before {
+            wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
+        }
+    }
+    for (method, route, path, body) in &calls {
+        let (status, got) = send(&app, agent, method, path, body).await;
+        if !(200..300).contains(&status) {
+            wrong.push(format!("CALIBRATION {method} {route}: {status} {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A route on neither list keeps its answer: the same fault on the insert of a
+/// frame is a server fault that shows no cause.
 #[sqlx::test(migrations = "../../migrations")]
 async fn another_routes_lock_conflict_keeps_its_answer(pool: PgPool) {
     let app = app(&pool).await;
-    let (agent, group) = fixture::seed_agent_with_group(&pool, "alc-edges").await;
-    let a = fixture::seed_group_claim(&pool, agent, group, "edge source").await;
-    let b = fixture::seed_group_claim(&pool, agent, group, "edge target").await;
-    let body = json!({ "source_id": a, "source_type": "claim", "target_id": b,
-                       "target_type": "claim", "relationship": "relates_to" });
-    fault(&pool, &["edges"], "40P01", "deadlock detected").await;
-    let (status, got) = send(&app, agent, &Method::POST, "/api/v1/edges", &body).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "alc-frames").await;
+    let body = json!({ "name": "alc-frame", "hypotheses": ["a", "b"] });
+    fault(&pool, &["frames"], "40P01", "deadlock detected").await;
+    let (status, got) = send(&app, agent, &Method::POST, "/api/v1/frames", &body).await;
     assert_eq!(status, 500, "{got}");
     assert!(!got.to_string().contains("deadlock"), "{got}");
     assert!(!got.to_string().contains("lock_conflict"), "{got}");
     no_fault(&pool).await;
-    let (status, got) = send(&app, agent, &Method::POST, "/api/v1/edges", &body).await;
+    let (status, got) = send(&app, agent, &Method::POST, "/api/v1/frames", &body).await;
     assert!((200..300).contains(&status), "CALIBRATION: {status} {got}");
 }
 
