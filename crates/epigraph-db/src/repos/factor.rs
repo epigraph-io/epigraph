@@ -628,12 +628,16 @@ impl FactorRepository {
     /// of `ids` that has one, as CDST BP's `AltSetMembership`:
     /// `(claim, the other claims it is mutually exclusive with)`.
     ///
-    /// Seeded from `ids` and walked over the in-force `alternative_of` edges
-    /// `viewer` can read (as the factors loaded beside it are), stepping only onto claims `viewer` can read. The view it
-    /// replaces computed the transitive closure of every `alternative_of`
-    /// edge in the corpus on every CDST run, and through the raw pool it saw
-    /// only public edges (it is `security_invoker`), so a member's own
-    /// group's alternative sets were silently left out.
+    /// Seeded from `ids` and walked over the committed, in-force
+    /// `alternative_of` edges `viewer` can read (as the factors loaded beside
+    /// it are), between claims that are current and committed and that
+    /// `viewer` can read: a retired claim, and a claim or link that waits for
+    /// a decision or was rejected, is no rival and joins no two sets.
+    ///
+    /// The view it replaces computed the transitive closure of every
+    /// `alternative_of` edge in the corpus on every CDST run, and through the
+    /// raw pool it saw only public edges (it is `security_invoker`), so a
+    /// member's own group's alternative sets were silently left out.
     ///
     /// # Errors
     /// `DbError` when the statement fails.
@@ -647,7 +651,10 @@ impl FactorRepository {
         }
         let sql = viewer.splice(
             "WITH RECURSIVE closure(a, b) AS ( \
-                 SELECT s.id, s.id FROM unnest($1::uuid[]) AS s(id) \
+                 SELECT s.id, s.id FROM claims s \
+                  WHERE s.id = ANY($1::uuid[]) \
+                    AND s.is_current AND s.candidate_state = 'committed' \
+                    /* {VISIBILITY:s} */ \
                  UNION \
                  SELECT cl.a, CASE WHEN e.source_id = cl.b THEN e.target_id \
                                    ELSE e.source_id END \
@@ -655,11 +662,13 @@ impl FactorRepository {
                    JOIN edges e ON (e.source_id = cl.b OR e.target_id = cl.b) \
                   WHERE e.relationship = 'alternative_of' \
                     AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                    AND e.candidate_state = 'committed' \
                     AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ \
                     AND EXISTS (SELECT 1 FROM claims m \
                                  WHERE m.id = CASE WHEN e.source_id = cl.b THEN e.target_id \
                                                    ELSE e.source_id END \
+                                   AND m.is_current AND m.candidate_state = 'committed' \
                                    /* {VISIBILITY:m} */) \
              ) \
              SELECT cl.a, array_agg(DISTINCT cl.b ORDER BY cl.b) \
