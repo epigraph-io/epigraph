@@ -2074,14 +2074,16 @@ async fn entry(pool: &PgPool, link: Uuid, target: Uuid, retracted: bool) {
 async fn factor_audit_names_the_links_without_a_belief_entry(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
     let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
-    let c = public_claims(&pool, 12).await;
+    let c = public_claims(&pool, 15).await;
     let source = c[0];
-    exec(
-        &pool,
-        "UPDATE claims SET belief = 0.8, plausibility = 0.9 WHERE id = $1",
-        source,
-    )
-    .await;
+    for believed in [source, c[12]] {
+        exec(
+            &pool,
+            "UPDATE claims SET belief = 0.8, plausibility = 0.9 WHERE id = $1",
+            believed,
+        )
+        .await;
+    }
     let missing = edge(&pool, source, c[1], "supports", "{}").await;
     let against = edge(&pool, source, c[2], "CONTRADICTS", "{}").await;
     let held = edge(&pool, source, c[3], "supports", "{}").await;
@@ -2102,6 +2104,10 @@ async fn factor_audit_names_the_links_without_a_belief_entry(pool: PgPool) {
     retract(&pool, retired).await;
     let candidate = edge(&pool, source, c[7], "supports", "{}").await;
     as_candidate(&pool, "edges", candidate).await;
+    let from_candidate = edge(&pool, c[12], c[13], "supports", "{}").await;
+    as_candidate(&pool, "claims", c[12]).await;
+    let to_candidate = edge(&pool, source, c[14], "supports", "{}").await;
+    as_candidate(&pool, "claims", c[14]).await;
     let to_old = edge(&pool, source, c[8], "supports", "{}").await;
     exec(
         &pool,
@@ -2123,7 +2129,7 @@ async fn factor_audit_names_the_links_without_a_belief_entry(pool: PgPool) {
         manifest_header(&out)["edge_entry_missing_ids"],
         serde_json::json!(want),
         "held={held} withdrawn={withdrawn} unmoving={unmoving} retired={retired} \
-         candidate={candidate} \
+         candidate={candidate} from_candidate={from_candidate} to_candidate={to_candidate} \
          repeat={repeat} to_old={to_old} neutral={neutral} beliefless={beliefless}\n{}",
         r.show()
     );

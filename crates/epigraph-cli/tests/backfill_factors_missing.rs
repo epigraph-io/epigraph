@@ -733,3 +733,85 @@ async fn an_apply_refuses_a_calibration_that_does_not_load(pool: PgPool) {
     let dry = backfill_env(&pool, &args[..4], &env).await;
     assert_eq!(dry.code, Some(0), "{}", dry.all);
 }
+
+/// A row as a candidate, past the guard that refuses the way back.
+async fn as_candidate(pool: &PgPool, table: &str, id: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE {table} SET candidate_state = 'candidate' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("candidate row");
+    tx.commit().await.unwrap();
+}
+
+/// Neither half is written for a link that is a candidate or touches one: the
+/// link itself, its source, its target.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_with_a_candidate_part_is_left(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let mut links = Vec::new();
+    for (n, part) in ["link", "source", "target"].into_iter().enumerate() {
+        let n = n as u128;
+        let source = claim(&pool, agent, 1 + n, Some((0.8, 0.9))).await;
+        let target = claim(&pool, agent, 10 + n, None).await;
+        let link = supports(&pool, source, target).await;
+        drop_factor(&pool, link).await;
+        match part {
+            "link" => as_candidate(&pool, "edges", link).await,
+            "source" => as_candidate(&pool, "claims", source).await,
+            _ => as_candidate(&pool, "claims", target).await,
+        }
+        links.push((part, link));
+    }
+    let list: Vec<Uuid> = links.iter().map(|(_, link)| *link).collect();
+    let r = repair(&pool, &list, &["--apply"]).await;
+    assert_eq!(r.code, Some(0), "{}", r.all);
+    for (part, link) in links {
+        assert_eq!(
+            r.line(link),
+            "skipped: the link or one of its claims is not committed",
+            "{part}: {}",
+            r.all
+        );
+        assert_eq!(halves(&pool, link).await, (0, 0), "{part}: {}", r.all);
+    }
+}
+
+/// A factor of the link's type and pair counts in any frame: one that was
+/// filed in a named frame is not joined by a second one without a frame.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_factor_in_a_named_frame_counts(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let source = claim(&pool, agent, 1, Some((0.8, 0.9))).await;
+    let target = claim(&pool, agent, 10, None).await;
+    let link = supports(&pool, source, target).await;
+    let frame = fixture::seed_frame(&pool, "a named frame").await;
+    let moved = sqlx::query(
+        "UPDATE factors SET frame_id = $2 WHERE properties->>'source_edge_id' = $1::text",
+    )
+    .bind(link)
+    .bind(frame)
+    .execute(&pool)
+    .await
+    .expect("file the factor in the frame")
+    .rows_affected();
+    assert_eq!(moved, 1, "PREMISE: the trigger minted one factor");
+    let r = repair(&pool, &[link], &["--apply"]).await;
+    assert!(r.line(link).starts_with("factor: present; "), "{}", r.all);
+    let factors: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM factors WHERE variable_ids @> ARRAY[$1, $2]::uuid[]",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("count factors");
+    assert_eq!(factors, 1, "{}", r.all);
+}
