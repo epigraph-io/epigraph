@@ -502,6 +502,11 @@ impl EvidenceRepository {
     /// claim is that team's: a session that can add evidence for the claim's
     /// team cannot name another group there.
     ///
+    /// When an operator's or an admin's move narrows the claim, the row goes to
+    /// the claim's group, and it stays that group's when the claim is published
+    /// again: the name is not kept. After `epigraph-operator restrict-claims`,
+    /// `reown-reverse` on its manifest gives the row its named owner back.
+    ///
     /// One text on one claim is one row per named group. Two people who file
     /// the same text for the same team are one observation of the team, and the
     /// second is a duplicate; without a name, on another party's claim, they
