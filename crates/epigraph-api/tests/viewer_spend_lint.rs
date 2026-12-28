@@ -404,6 +404,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `retract_conn` retires the caller's own pre-link assessment row, read
     // through the viewer (`get_for_claim_frame`); its definer decides on the
     // stamped session principal and audits it.
+    // refusal: `refuse_unlisted_words_on_sealed_claim`, on the write transaction
+    // after the claim's lock: whether this claim is sealed, a boolean read under
+    // row security, never a row.
     (
         "assess.rs",
         "assess_claim",
@@ -416,6 +419,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ScopedBeliefRepository::upsert",
             "belief::create_edge_under_savepoint",
             "derivation_scope::retain_for_cache",
+            "sealed_bba::refuse_unlisted_words_on_sealed_claim",
             "sqlx::query(INSERT).execute",
             "sqlx::query(SELECT).execute",
         ],
@@ -477,6 +481,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // security; `EventRepository::list` filters readers by payload) and read
     // nothing: `contradiction.predicted` on the write transaction, the rest
     // through `record_event` after the commit.
+    // refusal: `refuse_unlisted_words_on_sealed_claim`, on the write transaction
+    // after the claim's lock: whether this claim is sealed, a boolean read under
+    // row security, never a row.
     (
         "belief.rs",
         "submit_evidence",
@@ -501,6 +508,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "record_event",
             "record_event",
             "record_event",
+            "sealed_bba::refuse_unlisted_words_on_sealed_claim",
             "sqlx::query(INSERT).execute",
             "sqlx::query_as(SELECT).fetch_all",
             "sqlx::query_as(SELECT).fetch_all",
