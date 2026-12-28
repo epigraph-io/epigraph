@@ -340,8 +340,9 @@
 //!   `middleware/provenance.rs::record_provenance`,
 //!   `oauth/providers/provision.rs::emit_oauth_audit`,
 //!   `routes/events.rs::retain_visible_events` (deleted by backlog 8fcc36a0),
-//!   `routes/graph_query_utils.rs::load_subgraph`,
-//!   `routes/independence.rs::analyze_independence`,
+//!   `routes/graph_query_utils.rs::load_subgraph` and
+//!   `routes/independence.rs::analyze_independence` (both deleted: no route
+//!   called them any more),
 //!   `routes/webhooks.rs::{retain_visible_subscriptions, agent_principal_exists,
 //!   agent_is_not_operated, agent_may_receive, deliver_event}`,
 //!   `routes/workflows.rs::{get_or_create_system_agent,
@@ -359,7 +360,7 @@
 //!   statements on it — and is added above. Shard 6 gave it a
 //!   `load_subgraph_conn(&mut PgConnection, …)` primitive so
 //!   `routes/edges.rs::graph_full` could stamp, keeping the `&PgPool` spelling
-//!   for `routes/graph_query.rs`, which is outside that shard and stays counted.
+//!   for `routes/graph_query.rs` until that route was stamped too.
 //!   That primitive is a ROUTE-LAYER `_conn` function, and no lint in this
 //!   workspace reaches it: `visibility_lint.rs`'s two connection rules scan
 //!   `crates/epigraph-db/src/repos` only, and this register's needle sees
