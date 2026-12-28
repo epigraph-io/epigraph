@@ -187,6 +187,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-db/src/repos/claim_theme.rs", Unmarked, "count_summaries find_boundary_claims find_by_label get_claim_embedding_str get_claim_theme_distance get_summary get_theme_embeddings list_summaries overview_page", "theme pages: sizes and members of the map"),
     ("crates/epigraph-db/src/repos/claim_visibility.rs", Write, "claims_not_writable_on_session mirror_refolded_cache_into_truth_conn private_claims_not_writable_on_session", "the ownership check of a write, and the mirror of a claim's own belief"),
     ("crates/epigraph-db/src/repos/claim_withdrawal.rs", Write, "const:REVIVE_PROBE_SQL const:REVIVE_SQL", "the revive act on the claim named"),
+    ("crates/epigraph-db/src/repos/cluster_run.rs", Write, "sealed_among_locked_conn", "locks the claims a run is about to store, by id, in whatever state"),
     ("crates/epigraph-db/src/repos/cluster_run.rs", Unmarked, "bridge_edges bridge_paragraphs claim_placement louvain_claim_nodes", "clusters: every current claim has a place, as on the map"),
     ("crates/epigraph-db/src/repos/compound_valuation.rs", ById, "atom_cache_batch compound_own_rows refuting_edges_into", "the stored beliefs of the atoms of the compound named, over live edges"),
     ("crates/epigraph-db/src/repos/corpus_stats.rs", Filtered, "cross_source_sweep_status_conn", "CROSS_SOURCE_SEED_RULE, added by format!, tests the state"),

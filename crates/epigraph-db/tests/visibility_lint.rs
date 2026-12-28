@@ -4646,6 +4646,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          rows of runs that no longer exist. Returns nothing; the membership DELETE is \
          owner-scoped by row security (migration 115) and the rest goes by the FK cascade.",
     ),
+    (
+        "cluster_run.rs",
+        "sealed_among_locked_conn",
+        "LOCK of the `claims` rows a clustering run is about to place, by id and projecting \
+         nothing, then a READ of `claim_encryption` that projects back ids the caller passed in. \
+         Private to the crate; called by the two membership writers of the nightly run on the \
+         maintenance pool. A viewer-filtered answer would let the run place a sealed claim it \
+         was not told about.",
+    ),
     // Atlas W2 (migration 210): the nightly's writes of a team or public map.
     (
         "atlas_map.rs",

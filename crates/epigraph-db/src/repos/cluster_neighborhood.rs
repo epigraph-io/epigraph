@@ -12,6 +12,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::repos::cluster_run::sealed_among_locked_conn;
 use crate::repos::edge::EDGE_IN_FORCE;
 
 /// One neighbourhood to write: its `graph_neighborhoods` row and its members.
@@ -50,7 +51,9 @@ impl ClusterNeighborhoodRepository {
     }
 
     /// Write one theme's neighbourhoods for run `run_id`, each with one
-    /// membership row per member, in one transaction.
+    /// membership row per member, in one transaction. A member sealed since the
+    /// caller read it gets no row ([`sealed_among_locked_conn`]); `size` stays
+    /// the count the caller gave, as it does when a seal deletes a row.
     ///
     /// # Errors
     /// The first failing statement's error; nothing is committed then.
@@ -61,6 +64,11 @@ impl ClusterNeighborhoodRepository {
         neighborhoods: &[NewNeighborhood],
     ) -> Result<(), sqlx::Error> {
         let mut tx = pool.begin().await?;
+        let members: Vec<Uuid> = neighborhoods
+            .iter()
+            .flat_map(|n| n.members.iter().copied())
+            .collect();
+        let sealed = sealed_among_locked_conn(&mut tx, &members).await?;
         for n in neighborhoods {
             sqlx::query(
                 "INSERT INTO graph_neighborhoods
@@ -77,7 +85,7 @@ impl ClusterNeighborhoodRepository {
             .execute(&mut *tx)
             .await?;
 
-            for claim_id in &n.members {
+            for claim_id in n.members.iter().filter(|m| !sealed.contains(m)) {
                 sqlx::query(
                     "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id)
                      VALUES ($1, $2, $3)",

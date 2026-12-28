@@ -56,6 +56,8 @@
 //! computed over every member, so no route serves them: `graph_view.rs`
 //! recomputes them per viewer.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -125,6 +127,40 @@ pub struct NewGraphCluster {
 /// Membership rows are written in batches of this many `(claim, cluster)`
 /// pairs, one multi-row `INSERT` each.
 const MEMBERSHIP_BATCH: usize = 1000;
+
+/// Those of `claims` that are sealed now, looked up under a lock that keeps a
+/// seal of any of them from starting until `conn`'s transaction ends.
+///
+/// A clustering run reads its claims long before it writes their membership
+/// rows. The seal deletes the rows that exist when it runs, so each writer
+/// calls this first and leaves the sealed claims out: a seal that came before
+/// is seen here, and one that comes after waits for the rows and deletes them.
+///
+/// Two statements, not one: the lock waits for a seal in progress, and the
+/// second statement's snapshot then includes it. The insert is no
+/// substitute: `claim_cluster_membership` has no foreign key to `claims`, so
+/// writing a row locks no claim.
+/// `FOR KEY SHARE` conflicts with the seal's `FOR UPDATE`, taken in the same
+/// id order (`PrivatizationRepository::lock_claims_for_seal_conn`), and with
+/// no ordinary edit of a claim.
+///
+/// # Errors
+/// The failing statement's error.
+pub(crate) async fn sealed_among_locked_conn(
+    conn: &mut sqlx::PgConnection,
+    claims: &[Uuid],
+) -> Result<HashSet<Uuid>, sqlx::Error> {
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+        .bind(claims)
+        .execute(&mut *conn)
+        .await?;
+    let sealed: Vec<Uuid> =
+        sqlx::query_scalar("SELECT claim_id FROM claim_encryption WHERE claim_id = ANY($1)")
+            .bind(claims)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(sealed.into_iter().collect())
+}
 
 pub struct ClusterRunRepository;
 
@@ -545,7 +581,10 @@ impl ClusterRunRepository {
     /// column default, `'louvain'` (migration 028), which [`Self::latest`]
     /// selects on), one `graph_clusters` row per entry of `clusters`, then
     /// one `claim_cluster_membership` row per `(claim_id, cluster_id)` of
-    /// `memberships`, in batches of 1000. With `inter_cluster_edges` set, it
+    /// `memberships`, in batches of 1000. A claim sealed since the caller read
+    /// it gets no row ([`sealed_among_locked_conn`]); its cluster's `size` and
+    /// `mean_betp` stay as the caller computed them, as they do when a seal
+    /// deletes a row. With `inter_cluster_edges` set, it
     /// then aggregates `cluster_edges` for the run: per unordered pair of
     /// distinct clusters, the count of edges in force of those relationships
     /// between their members.
@@ -593,7 +632,14 @@ impl ClusterRunRepository {
             .await?;
         }
 
-        for batch in memberships.chunks(MEMBERSHIP_BATCH) {
+        let ids: Vec<Uuid> = memberships.iter().map(|(claim, _)| *claim).collect();
+        let sealed = sealed_among_locked_conn(&mut tx, &ids).await?;
+        let placed: Vec<(Uuid, Uuid)> = memberships
+            .iter()
+            .filter(|(claim, _)| !sealed.contains(claim))
+            .copied()
+            .collect();
+        for batch in placed.chunks(MEMBERSHIP_BATCH) {
             let mut q = String::from(
                 "INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id) VALUES ",
             );
