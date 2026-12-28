@@ -53,6 +53,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `atlas_meaning` | admin | Hand-run export/apply halves of the Atlas "by meaning" hierarchy for one map. |
 | `atlas_links` | admin | Hand-run export/apply halves of the Atlas "by links" hierarchy for one map. |
 | `atlas_naming` | admin | Hand-run LLM naming of one Atlas map's groups. |
+| `delete_empty_centroids` | admin | Deletes the stored cluster centroids whose cluster has no member left. A dry run without `--apply`, which needs a `--reason`. |
 | `cache_owner_audit` | one-shot | Read-only measurement for the cache-owner repair (backlog `d33a5c9f`). |
 | `hypothesis_fold_census` | one-shot | Read-only census of hypotheses whose belief is not one fold on their status frame, run before any recompute (backlog `4146768d`). |
 | `model_dependence_census` | one-shot | Read-only census of agent assessments by the model behind them, with a dry-run refold of the claims they share under a model-family grouping (backlog `c308b118`). Changes no belief. |
