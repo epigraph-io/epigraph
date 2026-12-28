@@ -874,7 +874,8 @@ impl AgentRepository {
     /// A node from before that key was used here is under the key derived from
     /// `org:<name>`, which is one key for several names and an author's key for
     /// others: it is taken only when it is an identifier labelled
-    /// `organization` that has exactly this name.
+    /// `organization` and nothing else, that has exactly this name and no ROR id
+    /// or ORCID, as the server stored it.
     ///
     /// # Errors
     /// As [`Self::create_seed_derived_conn`], or `DbError::QueryFailed` if a
@@ -915,7 +916,8 @@ impl AgentRepository {
         Ok(sqlx::query_scalar(
             "SELECT id FROM agents \
               WHERE public_key = $1 AND scope_group_id IS NULL AND key_kind = $2 \
-                AND display_name = $3 AND 'organization' = ANY(labels)",
+                AND display_name = $3 AND labels = ARRAY['organization'] \
+                AND ror_id IS NULL AND orcid IS NULL",
         )
         .bind(derived.as_slice())
         .bind(KEY_KIND_SEED_DERIVED)

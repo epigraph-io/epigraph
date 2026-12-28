@@ -455,12 +455,26 @@ async fn a_public_organization_is_the_node_stored_for_that_name(pool: PgPool) {
     let (human, own) = viewer_fixture::seed_human_operator(&pool, "org-held-human").await;
     operated_author(&pool, human, "Idony Farrant").await;
     // An organization of its own for each case.
-    for (n, (own_key, same_name, kind, label, taken)) in [
-        (false, true, "seed-derived", "organization", true),
-        (false, false, "seed-derived", "organization", false),
-        (false, true, "ed25519", "organization", false),
-        (false, true, "seed-derived", "person", false),
-        (true, true, "ed25519", "organization", false),
+    let org = &["organization"][..];
+    let ror = Some("042nb2s44");
+    let orcid = Some("0000-0002-1825-0097");
+    for (n, (own_key, same_name, kind, labels, ror, orcid, taken)) in [
+        (false, true, "seed-derived", org, None, None, true),
+        (false, false, "seed-derived", org, None, None, false),
+        (false, true, "ed25519", org, None, None, false),
+        (false, true, "seed-derived", &["person"], None, None, false),
+        (
+            false,
+            true,
+            "seed-derived",
+            &["organization", "x"],
+            None,
+            None,
+            false,
+        ),
+        (false, true, "seed-derived", org, ror, None, false),
+        (false, true, "seed-derived", org, None, orcid, false),
+        (true, true, "ed25519", org, None, None, false),
     ]
     .into_iter()
     .enumerate()
@@ -474,13 +488,15 @@ async fn a_public_organization_is_the_node_stored_for_that_name(pool: PgPool) {
         };
         let name = if same_name { &node } else { "org:another" };
         let held: Uuid = sqlx::query_scalar(
-            "INSERT INTO agents (public_key, display_name, key_kind, labels) \
-             VALUES ($1, $2, $3, ARRAY[$4]) RETURNING id",
+            "INSERT INTO agents (public_key, display_name, key_kind, labels, ror_id, orcid) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
         )
         .bind(key.as_slice())
         .bind(name)
         .bind(kind)
-        .bind(label)
+        .bind(labels)
+        .bind(ror)
+        .bind(orcid)
         .fetch_one(&pool)
         .await
         .expect("a holder");
@@ -489,7 +505,7 @@ async fn a_public_organization_is_the_node_stored_for_that_name(pool: PgPool) {
         assert_eq!(
             (org == held, created),
             (taken, !taken),
-            "{name} {kind} {label}"
+            "{name} {kind} {labels:?} {ror:?} {orcid:?}"
         );
     }
 }
