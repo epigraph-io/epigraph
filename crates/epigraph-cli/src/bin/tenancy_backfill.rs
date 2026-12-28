@@ -1215,9 +1215,10 @@ async fn backfill_agent_keyed(
 /// its own row, [`MET_ENDPOINTS`]).
 ///
 /// An edge that also names an endpoint which no longer exists is SKIPPED and
-/// counted: an UPDATE of `edges` fires `edges_validate_refs` on every row it
-/// writes, so writing one would abort the statement and leave every other edge
-/// unsettled (as [`REGISTRY_EDGE_DANGLING`]).
+/// counted: an UPDATE that changes an edge's audience makes
+/// `edges_validate_refs` check both ends (530), so writing one would abort the
+/// statement and leave every other edge unsettled (as
+/// [`REGISTRY_EDGE_DANGLING`]).
 ///
 /// `apply` writes; otherwise the same rows are only counted, which is what
 /// `verify` fails on and what a full dry run reports: the check and the repair
@@ -1461,8 +1462,8 @@ fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String
 const REGISTRY_EDGE_HELD: &str = "held: needs three groups";
 
 /// The label of an edge [`registry_edge_remeet`] skips because its other
-/// endpoint no longer exists: an UPDATE of `edges` fires `edges_validate_refs`
-/// on every row it writes, so writing it would abort the whole statement
+/// endpoint no longer exists: `edges_validate_refs` checks both ends of an edge
+/// whose audience changes, so writing it would abort the whole statement
 /// (migration 175's header; 258 section 4 skips the same rows). Takes
 /// precedence over [`REGISTRY_EDGE_HELD`].
 const REGISTRY_EDGE_DANGLING: &str = "skipped: dangling endpoint";

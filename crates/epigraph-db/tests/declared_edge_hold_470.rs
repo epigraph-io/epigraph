@@ -684,8 +684,9 @@ async fn a_hold_ends_with_any_endpoint_type(pool: PgPool) {
     }
 }
 
-/// An edge whose other endpoint was deleted cannot be updated at all. The
-/// remaining endpoint still changes freely; the edge stays held.
+/// An edge whose other endpoint was deleted takes no update that changes who
+/// reads it (530), so it stays held. It can be edited, and the remaining
+/// endpoint still changes freely.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_held_edge_with_a_deleted_end_blocks_no_change(pool: PgPool) {
     let w = world(&pool).await;
@@ -700,11 +701,22 @@ async fn a_held_edge_with_a_deleted_end_blocks_no_change(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("delete the frame");
-    let r = sqlx::query("UPDATE edges SET properties = '{\"n\": 1}'::jsonb WHERE id = $1")
+    // Public ends leave room for the declaration, so this move would end the
+    // hold: it is refused for the end that is gone, which it does not touch.
+    let r = sqlx::query("UPDATE edges SET source_id = $2 WHERE id = $1")
         .bind(edge)
+        .bind(w.b)
         .execute(&pool)
         .await;
-    assert_eq!(refusal(r).0, "23503", "CALIBRATION: the edge dangles");
+    let (code, message) = refusal(r);
+    assert_eq!(code, "23503", "CALIBRATION: the edge dangles");
+    assert!(message.contains(&frame.to_string()), "{message}");
+    sqlx::query("UPDATE edges SET properties = '{\"n\": 1}'::jsonb WHERE id = $1")
+        .bind(edge)
+        .execute(&pool)
+        .await
+        .expect("an edit that leaves the readers alone");
+    assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
 
     sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
         .bind(w.a)
