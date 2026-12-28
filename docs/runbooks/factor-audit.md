@@ -130,6 +130,10 @@ not stored again.
   the time in `claims.belief_folded_at`; and what other runs derived from a
   target's new belief since, which `--phase rewire-edges` refreshes. The
   removal queues the targets in `belief_recompute_queue`, as the run did.
+  The log `mass_function_masses_writes` keeps a row for each removed entry.
+- An undo record does not outlive a migration that adds or removes a column of
+  `factors`, `mass_functions` or `claim_frames`: the undo then takes every such
+  row for one written since, and refuses.
 - Keep its output, and take a dry run of step 4 before and after.
 
 ## Undo

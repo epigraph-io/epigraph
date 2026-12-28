@@ -23,8 +23,14 @@
 //! What it does not take back: an empty `binary_truth` frame the run may have
 //! been the first to need, the belief propagation messages of a factor it
 //! removes (they go with the factor, and are derived), `claims.belief_folded_at`
-//! (stamped with the time of the reversal), and what another run derived from a
-//! target's new belief in the meantime (`--phase rewire-edges` refreshes it).
+//! (stamped with the time of the reversal), what another run derived from a
+//! target's new belief in the meantime (`--phase rewire-edges` refreshes it),
+//! and the write log's row (`mass_function_masses_writes`) of an entry it
+//! removes, which nothing reads once the entry is gone.
+//!
+//! A recorded row is compared whole. A migration that adds or removes a column
+//! of these tables after the run therefore reads as a later write, and the
+//! reversal refuses.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
