@@ -2841,6 +2841,32 @@ impl AgentRepository {
         Ok(())
     }
 
+    /// Refuse a session whose principal's declared agent scopes in `group_id`
+    /// do not admit every kind of row `POST /api/v1/submit/packet` writes
+    /// there: the claim, its evidence and their edges. This asks migration
+    /// 370's row doors' question of the roles those doors ask it of, before
+    /// anything is written.
+    ///
+    /// # Errors
+    /// The doors' own refusal ([`DbError::is_agent_scope_refusal`]), or
+    /// `DbError::QueryFailed` if the call fails.
+    pub async fn require_submit_scopes(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT public.epigraph_require_session_agent_scope($1, c.class) \
+               FROM unnest(ARRAY['claim_write', 'evidence_write', 'edge_write']) c(class) \
+              WHERE pg_catalog.pg_has_role(current_user, 'epigraph_app', 'USAGE') \
+                AND NOT (SELECT r.rolsuper FROM pg_catalog.pg_roles r \
+                          WHERE r.rolname = current_user)",
+        )
+        .bind(group_id)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// How `agent_id` is bound to a human operator (migration 122, widened by
     /// migration 149): `Some("human_operator")` ([`HUMAN_OPERATOR_BINDING`]),
     /// `Some("live_link")` ([`LIVE_LINK_BINDING`]), `Some("client_allowlist")`

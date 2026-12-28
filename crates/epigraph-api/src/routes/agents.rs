@@ -1093,7 +1093,7 @@ async fn author_verdict(
 
 /// Whether `caller` writes the group that a claim by `author` naming no
 /// visibility goes to: the submit's resolution, its stamp, then the claims
-/// trigger's checks of the writer.
+/// trigger's checks of the writer and the agent scopes its rows need.
 #[cfg(feature = "db")]
 async fn default_write(
     conn: &mut sqlx::PgConnection,
@@ -1125,6 +1125,7 @@ async fn default_write(
         return Ok(false);
     }
     AgentRepository::require_writer_authority(conn, author, Some(caller), group).await?;
+    AgentRepository::require_submit_scopes(conn, group).await?;
     Ok(true)
 }
 

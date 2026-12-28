@@ -2683,6 +2683,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "require_submit_scopes",
+        "CHECK through migration 370's `epigraph_require_session_agent_scope` SECURITY DEFINER \
+         function: returns nothing, raises the row doors' own refusal for the stamped principal \
+         in the NAMED group. Reads no corpus row, so a Viewer has nothing to filter.",
+    ),
+    (
+        "agent.rs",
         "author_naming",
         "CHECK through migration 122's `epigraph_operator_binding_armed` / `_enforced` and \
          149's `epigraph_human_of` SECURITY DEFINER functions: the binding facts of the NAMED \
