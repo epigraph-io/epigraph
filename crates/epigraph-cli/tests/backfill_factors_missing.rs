@@ -83,12 +83,18 @@ impl Run {
 }
 
 async fn backfill(pool: &PgPool, args: &[&str]) -> Run {
+    backfill_env(pool, args, &[]).await
+}
+
+/// [`backfill`] with more environment variables.
+async fn backfill_env(pool: &PgPool, args: &[&str], env: &[(&str, &str)]) -> Run {
     let out = Command::new(env!("CARGO_BIN_EXE_backfill_factors"))
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RUST_LOG", "warn")
         .env("DATABASE_URL", fixture::database_url_for(pool).await)
         .env("EPIGRAPH_API_URL", health())
+        .envs(env.iter().copied())
         .current_dir(std::env::temp_dir())
         .args(args)
         .output()
@@ -697,4 +703,33 @@ async fn sealed_links_are_repaired_and_counted(pool: PgPool) {
         assert!(r.line(link).ends_with("; sealed"), "{}", r.all);
         assert_eq!(halves(&pool, link).await, (1, 1), "{}", r.all);
     }
+}
+
+/// With a calibration file that does not load the entries would be weighted by
+/// built-in numbers: an apply refuses, and a dry run still answers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_refuses_a_calibration_that_does_not_load(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let source = claim(&pool, agent, 1, Some((0.8, 0.9))).await;
+    let target = claim(&pool, agent, 10, None).await;
+    let link = supports(&pool, source, target).await;
+    let list = List::of(&[link]);
+    let args = [
+        "--phase",
+        "missing-factors",
+        "--edges-from",
+        list.0.to_str().unwrap(),
+        "--apply",
+    ];
+    let env = [("CALIBRATION_PATH", "/nonexistent/calibration.toml")];
+    let r = backfill_env(&pool, &args, &env).await;
+    assert_eq!(r.code, Some(2), "{}", r.all);
+    assert!(
+        r.all.contains("refusing --phase missing-factors --apply"),
+        "{}",
+        r.all
+    );
+    assert_eq!(halves(&pool, link).await.1, 0, "{}", r.all);
+    let dry = backfill_env(&pool, &args[..4], &env).await;
+    assert_eq!(dry.code, Some(0), "{}", dry.all);
 }

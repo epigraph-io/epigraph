@@ -65,8 +65,9 @@
 //! and touch no other link. It is a DRY RUN unless `--apply` is given: the
 //! same work in one transaction, printed link by link and rolled back.
 //! `--apply` WRITES NO UNDO RECORD: save a copy of the affected factor and
-//! belief rows first (docs/runbooks/factor-audit.md names them). Take
-//! the list from a `factor-audit` manifest's header (`uncoupled_edge_ids`,
+//! belief rows first (docs/runbooks/factor-audit.md names them). It refuses
+//! (exit 2) when the calibration file did not load. A link that repeats one
+//! which holds the entry gets none. Take the list from a `factor-audit` manifest's header (`uncoupled_edge_ids`,
 //! `edge_entry_missing_ids`); see `epigraph_cli::missing_factors`.
 //!
 //! A flag that would do nothing in the chosen mode is refused (exit 2) rather
@@ -358,15 +359,19 @@ async fn main() {
     for warning in epigraph_engine::calibration::CalibrationConfig::startup_warnings() {
         tracing::warn!("calibration: {warning}");
     }
-    if !cli.sources_from_waves.is_empty() {
+    let refused_run = if !cli.sources_from_waves.is_empty() {
+        Some("a targeted rewire")
+    } else if cli.phase == Phase::MissingFactors && cli.apply {
+        Some("--phase missing-factors --apply")
+    } else {
+        None
+    };
+    if let Some(run) = refused_run {
         // A calibration that did not load would weight every row under the
-        // wrong vocabulary (backlog d83b998a): a targeted run refuses.
+        // wrong vocabulary (backlog d83b998a): these runs refuse.
         let problems = epigraph_engine::calibration::CalibrationConfig::startup_problems();
         if !problems.is_empty() {
-            eprintln!(
-                "backfill_factors: refusing a targeted rewire: {}",
-                problems.join("; ")
-            );
+            eprintln!("backfill_factors: refusing {run}: {}", problems.join("; "));
             std::process::exit(2);
         }
     }
