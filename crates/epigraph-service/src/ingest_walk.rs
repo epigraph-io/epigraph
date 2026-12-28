@@ -1394,11 +1394,15 @@ impl<'a> DsHalfRun<'a> {
     }
 
     /// Begin the batch that writes the first of `claims`: its transaction,
-    /// holding its claims, and how many of `claims` it covers.
+    /// holding its claims, and how many of `claims` it covers. `edges` are the
+    /// edges it wires, one per claim, or empty: the pairs of its symmetric ones
+    /// are locked before the claims (`EdgeRepository::lock_symmetric_pairs_conn`
+    /// states the order).
     async fn begin_batch(
         &mut self,
         viewer: &epigraph_db::visibility::Viewer,
         claims: &[Uuid],
+        edges: &[usize],
     ) -> Result<(IngestTx<'a>, usize), String> {
         loop {
             let len = ds_batch_len(claims, &self.not_lockable);
@@ -1407,6 +1411,15 @@ impl<'a> DsHalfRun<'a> {
                 begin_ingest_tx(self.server, self.author, "ingest_document_ds", self.grant)
                     .await
                     .map_err(|e| e.to_string())?;
+            let pairs: Vec<(Uuid, Uuid, &str)> = edges
+                .iter()
+                .take(len)
+                .map(|&i| &self.edges[i])
+                .map(|e| (e.source_id, e.target_id, e.relationship.as_str()))
+                .collect();
+            EdgeRepository::lock_symmetric_pairs_conn(&mut tx, &pairs)
+                .await
+                .map_err(|e| e.to_string())?;
             let locked: HashSet<Uuid> =
                 ClaimRepository::current_state_locked(&mut *tx, viewer, batch)
                     .await
@@ -1433,7 +1446,7 @@ impl<'a> DsHalfRun<'a> {
         let claims: Vec<Uuid> = atoms.iter().map(|a| a.claim_id).collect();
         let mut done = 0_usize;
         while done < atoms.len() {
-            let (mut tx, len) = self.begin_batch(viewer, &claims[done..]).await?;
+            let (mut tx, len) = self.begin_batch(viewer, &claims[done..], &[]).await?;
             let batch = &atoms[done..done + len];
             let (frame_id, wired) =
                 ds_auto::auto_wire_ds_batch(&mut tx, viewer, batch, self.agent_id).await?;
@@ -1452,7 +1465,9 @@ impl<'a> DsHalfRun<'a> {
                 let targets: Vec<Uuid> = open.iter().map(|&i| self.edges[i].target_id).collect();
                 let mut done = 0_usize;
                 while done < open.len() {
-                    let (mut tx, len) = self.begin_batch(viewer, &targets[done..]).await?;
+                    let (mut tx, len) = self
+                        .begin_batch(viewer, &targets[done..], &open[done..])
+                        .await?;
                     let mut states = Vec::with_capacity(len);
                     for &i in &open[done..done + len] {
                         states.push((i, self.wire_edge(viewer, &mut tx, &self.edges[i]).await?));
@@ -1508,7 +1523,13 @@ impl<'a> DsHalfRun<'a> {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-                if wired {
+                // Wired on this edge, or on another one that states its fact.
+                if wired
+                    || EdgeRepository::counted_repeat_locked_conn(&mut *conn, viewer, e.edge_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                {
                     FactorState::Wired
                 } else {
                     FactorState::Missing

@@ -1644,6 +1644,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "PaperRepository::get_or_create_stored",
         ],
     ),
+    // write (locks): `EdgeRepository::lock_symmetric_pairs_conn`, advisory locks
+    // on the symmetric pairs of the batch's edges before its claims' rows; it
+    // reads nothing.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "begin_batch",
+        &["EdgeRepository::lock_symmetric_pairs_conn"],
+    ),
     // stamped: `EdgeRepository::is_in_force` on an edge the walk just wrote or
     // found on its own stamped transaction (`edges` under its row security); a
     // yes or no that decides only whether to wire the edge's factor. The read of
@@ -1766,14 +1774,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
     // (the compound-target decomposition test, on the author-stamped transaction,
     // over the text the fn already read through the viewer); write (locks):
-    // `EdgeRepository::lock_link_endpoints_shared`, advisory locks on the rows'
-    // claims before the first row; it reads nothing. Its endpoint reads take the
-    // viewer.
+    // `EdgeRepository::lock_link_endpoints_shared` and
+    // `EdgeRepository::lock_symmetric_pairs_conn`, advisory locks on the rows'
+    // claims and symmetric pairs before the first row; they read nothing. Its
+    // endpoint reads take the viewer.
     (
         "batch_link_epistemic.rs",
         "batch_link_epistemic",
         &[
             "EdgeRepository::lock_link_endpoints_shared",
+            "EdgeRepository::lock_symmetric_pairs_conn",
             "claim_helper::begin_author_stamped_tx",
             "screen_compound_target",
         ],

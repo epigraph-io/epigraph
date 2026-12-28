@@ -56,6 +56,8 @@
 //! computed over every member, so no route serves them: `graph_view.rs`
 //! recomputes them per viewer.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -125,6 +127,80 @@ pub struct NewGraphCluster {
 /// Membership rows are written in batches of this many `(claim, cluster)`
 /// pairs, one multi-row `INSERT` each.
 const MEMBERSHIP_BATCH: usize = 1000;
+
+/// Those of `claims` that are sealed now, looked up under a lock that keeps a
+/// seal of any of them from starting until `conn`'s transaction ends.
+///
+/// A clustering run reads its claims long before it writes their membership
+/// rows. The seal deletes the rows that exist when it runs, so each writer
+/// calls this and keeps no row of a sealed claim: a seal that came before is
+/// seen here, and one that comes after waits for the rows and deletes them.
+///
+/// Two statements, not one: the lock waits for a seal in progress, and the
+/// second statement's snapshot then includes it. The insert is no
+/// substitute: `claim_cluster_membership` has no foreign key to `claims`, so
+/// writing a row locks no claim.
+/// `FOR KEY SHARE` conflicts with the seal's `FOR UPDATE`, taken in the same
+/// id order (`PrivatizationRepository::lock_claims_for_seal_conn`). It
+/// conflicts with every other `SELECT ... FOR UPDATE` of a claim as well, and
+/// several edits take one (`ClaimRepository::store_embedding`, for one). So a
+/// writer calls this as late as it can and ends its transaction right after.
+/// A plain `UPDATE` that changes no key does not wait for it.
+///
+/// # Errors
+/// The failing statement's error.
+pub(crate) async fn sealed_among_locked_conn(
+    conn: &mut sqlx::PgConnection,
+    claims: &[Uuid],
+) -> Result<HashSet<Uuid>, sqlx::Error> {
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+        .bind(claims)
+        .execute(&mut *conn)
+        .await?;
+    let sealed: Vec<Uuid> =
+        sqlx::query_scalar("SELECT claim_id FROM claim_encryption WHERE claim_id = ANY($1)")
+            .bind(claims)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(sealed.into_iter().collect())
+}
+
+/// Delete run `run_id`'s `claim_cluster_membership` rows of those of `claims`
+/// that are sealed ([`sealed_among_locked_conn`]). The last statement of a run's
+/// write, so the claims are locked for this step alone and not for the inserts.
+///
+/// # Errors
+/// The failing statement's error, or a sealed claim whose row was not deleted
+/// (row security hides a refused row from a `DELETE`). The caller must then
+/// not commit.
+async fn unplace_sealed_conn(
+    conn: &mut sqlx::PgConnection,
+    run_id: Uuid,
+    claims: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    let sealed: Vec<Uuid> = sealed_among_locked_conn(&mut *conn, claims)
+        .await?
+        .into_iter()
+        .collect();
+    if sealed.is_empty() {
+        return Ok(());
+    }
+    let deleted = sqlx::query(
+        "DELETE FROM claim_cluster_membership WHERE run_id = $1 AND claim_id = ANY($2)",
+    )
+    .bind(run_id)
+    .bind(&sealed)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if deleted < sealed.len() as u64 {
+        return Err(sqlx::Error::Protocol(format!(
+            "run {run_id}: {} of its claims are sealed and only {deleted} rows could be deleted",
+            sealed.len()
+        )));
+    }
+    Ok(())
+}
 
 pub struct ClusterRunRepository;
 
@@ -349,6 +425,13 @@ impl ClusterRunRepository {
     /// membership rows take their tenancy from the paragraph (migration 070),
     /// so row security admits them only for paragraphs the stamp may write.
     ///
+    /// A paragraph sealed since the caller read it keeps no row: the rows of
+    /// sealed paragraphs are deleted last ([`unplace_sealed_conn`]). Its
+    /// cluster keeps its `size`, as in [`Self::write_louvain_clusters`]. The
+    /// paragraphs stay locked until the caller commits, so nothing slow may
+    /// follow this call. The stamp sees every seal that matters: a claim is sealed only under its owner group, and a row is
+    /// admitted only when that group is writable to the stamp.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if any insert fails, including a `42501`
     /// refusal from row security.
@@ -406,7 +489,7 @@ impl ClusterRunRepository {
         }
 
         if !assignments.is_empty() {
-            let claim_ids: Vec<Uuid> = assignments.iter().map(|(id, _)| *id).collect();
+            let ids: Vec<Uuid> = assignments.iter().map(|(id, _)| *id).collect();
             let member_clusters: Vec<Uuid> = assignments
                 .iter()
                 .map(|(_, comm)| cluster_ids[comm])
@@ -416,11 +499,12 @@ impl ClusterRunRepository {
                  SELECT u.claim_id, u.cluster_id, $3
                  FROM UNNEST($1::uuid[], $2::uuid[]) AS u(claim_id, cluster_id)",
             )
-            .bind(&claim_ids)
+            .bind(&ids)
             .bind(&member_clusters)
             .bind(run_id)
             .execute(&mut *conn)
             .await?;
+            unplace_sealed_conn(&mut *conn, run_id, &ids).await?;
         }
 
         Ok(run_id)
@@ -550,6 +634,13 @@ impl ClusterRunRepository {
     /// distinct clusters, the count of edges in force of those relationships
     /// between their members.
     ///
+    /// A claim sealed since the caller read it keeps no row: the rows of
+    /// sealed claims are deleted last ([`unplace_sealed_conn`]), so the claims
+    /// are not locked while the rows above are written. The counts stay as
+    /// they were computed with that claim (its cluster's `size` and
+    /// `mean_betp`, and the `cluster_edges` weights), as they do when a seal
+    /// deletes a row.
+    ///
     /// The run row belongs to the transaction because both retention sweeps
     /// ([`Self::gc_louvain_runs`], [`Self::gc_bridge_runs`]) delete the
     /// clusters and memberships of a run that has no run row: committed
@@ -634,18 +725,19 @@ impl ClusterRunRepository {
             .await?;
         }
 
+        let ids: Vec<Uuid> = memberships.iter().map(|(claim, _)| *claim).collect();
+        unplace_sealed_conn(&mut tx, run_id, &ids).await?;
         tx.commit().await
     }
 
-    /// The Louvain job's retention sweep: keep the newest `retain` runs by
-    /// `completed_at`, then delete the `cluster_edges`,
+    /// The Louvain job's retention sweep: keep the newest `retain` Louvain
+    /// runs by `completed_at`, then delete the `cluster_edges`,
     /// `claim_cluster_membership` and `graph_clusters` rows of every run that
     /// no longer has a `graph_cluster_runs` row.
     ///
-    /// NOT scoped by `algo`, unlike [`Self::gc_bridge_runs`]: the count of
-    /// runs kept spans Louvain AND bridge runs, so this sweep can retire bridge
-    /// runs too. That is how the job behaved before its SQL moved here, and is
-    /// left as it was.
+    /// Scoped by `algo`, as [`Self::gc_bridge_runs`] is: bridge runs are
+    /// neither counted nor retired here, so each kind keeps its own newest
+    /// runs.
     ///
     /// ZERO ROWS IS FINE HERE (W10 sweep): it runs on the maintenance pool
     /// (migration 119 grants it these DELETEs), which bypasses row security,
@@ -660,6 +752,7 @@ impl ClusterRunRepository {
             r#"
             WITH old AS (
                 SELECT run_id FROM graph_cluster_runs
+                WHERE algo = 'louvain'
                 ORDER BY completed_at DESC
                 OFFSET $1
             )

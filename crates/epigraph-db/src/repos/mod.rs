@@ -90,6 +90,7 @@ pub mod instance_admin;
 pub mod job;
 pub mod learning_event;
 pub mod lineage;
+pub mod link_repeat;
 pub mod maintenance_lock;
 pub mod mass_function;
 pub mod match_blocker;

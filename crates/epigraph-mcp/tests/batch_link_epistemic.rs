@@ -1095,3 +1095,73 @@ async fn a_batch_waits_for_its_link_locks_before_it_holds_a_target(pool: PgPool)
     held.commit().await.expect("release");
     assert_eq!(statuses(&batch.await), ["created", "created"]);
 }
+
+/// A batch holds the pair lock of every symmetric row before it holds a
+/// target's row (`EdgeRepository::lock_symmetric_pairs_conn` states the order):
+/// while it waits for one, the other writer of that fact can lock any target.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_waits_for_its_symmetric_pairs_before_it_holds_a_target(pool: PgPool) {
+    let server = server(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let free = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+    let mut targets = [
+        seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await,
+        seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await,
+    ];
+    targets.sort();
+    let busy = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+    // A symmetric link stored both ways round, neither counted yet.
+    for (source, target) in [(busy, targets[1]), (targets[1], busy)] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'contradicts')",
+        )
+        .bind(source)
+        .bind(target)
+        .execute(&pool)
+        .await
+        .expect("store the link");
+    }
+    let mut held = pool.begin().await.expect("begin");
+    epigraph_db::EdgeRepository::lock_symmetric_pairs_conn(
+        &mut held,
+        &[(targets[1], busy, "contradicts")],
+    )
+    .await
+    .expect("hold the pair");
+
+    let rows = vec![
+        edge(free, targets[0], "supports"),
+        edge(busy, targets[1], "contradicts"),
+    ];
+    let batch = run(
+        &server,
+        &viewer,
+        batch(rows, BatchLinkMode::AllOrNothing, false),
+    );
+    tokio::pin!(batch);
+    let waiting = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the waits")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut batch => panic!("the batch did not wait for the pair"),
+        () = waiting => {}
+    }
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
+        .bind(targets)
+        .execute(&mut *held)
+        .await
+        .expect("the waiting batch holds no target's row");
+    held.commit().await.expect("release");
+    assert_eq!(statuses(&batch.await), ["created", "existing"]);
+    assert_eq!(edge_bbas_on(&pool, &[targets[1], busy]).await, 1);
+}

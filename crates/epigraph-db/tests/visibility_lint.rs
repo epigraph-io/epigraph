@@ -154,6 +154,12 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     ("external_identity.rs", "import_claim_conn"),
     ("external_identity.rs", "import_edge_conn"),
     ("external_identity.rs", "import_paper_conn"),
+    // A dedup probe inside a WRITE path, as `EdgeRepository::create_if_not_exists`'s:
+    // whether the link about to get a belief entry repeats one that holds it. A
+    // viewer-filtered answer would let one fact count twice. The one id it
+    // returns is of an edge no narrower than the caller's own, and the
+    // session's row security applies.
+    ("link_repeat.rs", "counted_repeat_locked_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -858,6 +864,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "READ of `claim_themes` ids only (no tenancy columns): which of the ids a theme-cap \
          split's manifest names exist. It returns a subset of the ids it was given, no label, \
          no count and nothing of any claim.",
+    ),
+    (
+        "claim_theme.rs",
+        "split_parts_without_newer_run",
+        "READ of `claim_themes`, `graph_cluster_runs` and `graph_neighborhoods` (no tenancy \
+         columns): the ids, parent ids and creation times of the themes a split made that no \
+         newer Louvain run has grouped. `claims` is only asked whether a theme holds any claim \
+         the run would place, on the nightly's maintenance connection. No label, no count and \
+         nothing of any claim.",
     ),
     (
         "job.rs",
@@ -4672,7 +4687,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE. One `louvain_bridge` run: a `graph_cluster_runs` row (untenanted), its \
          `graph_clusters` rows and one `claim_cluster_membership` row per paragraph the SAME \
          transaction read through `bridge_edges` / `bridge_paragraphs`, which spend the \
-         caller's viewer. Nothing is read here. A membership row inherits its paragraph's \
+         caller's viewer. The one read is `sealed_among_locked_conn`'s, of the ids passed in, after \
+         which the rows of sealed paragraphs are deleted again. A membership row inherits its paragraph's \
          tenancy (migration 070), so `claim_cluster_membership_tenancy`'s WITH CHECK refuses \
          (42501) a paragraph the stamp may not write, and the route answers 403.",
     ),
@@ -4683,6 +4699,40 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          untenanted `graph_cluster_runs`, then the `graph_clusters` / `claim_cluster_membership` \
          rows of runs that no longer exist. Returns nothing; the membership DELETE is \
          owner-scoped by row security (migration 115) and the rest goes by the FK cascade.",
+    ),
+    (
+        "cluster_run.rs",
+        "sealed_among_locked_conn",
+        "LOCK of the `claims` rows a clustering run is about to place, by id and projecting \
+         nothing, then a READ of `claim_encryption` that projects back ids the caller passed in. \
+         Private to the crate; called by the two membership writers of the nightly run on the \
+         maintenance pool, and by `insert_bridge_run` on the caller's stamped transaction. A \
+         viewer-filtered answer would let the run place a sealed claim it was not told about.",
+    ),
+    (
+        "cluster_run.rs",
+        "unplace_sealed_conn",
+        "WRITE. DELETE of the `claim_cluster_membership` rows a clustering run has just inserted \
+         for claims that `sealed_among_locked_conn` finds sealed, by run and claim id. Private; \
+         returns nothing. An unspent viewer would leave a sealed claim placed.",
+    ),
+    (
+        "link_repeat.rs",
+        "lock_symmetric_pairs_conn",
+        "LOCK. Takes the transaction-scoped pair locks of the symmetric links the caller names by \
+         their ends; reads no table and returns nothing.",
+    ),
+    (
+        "link_repeat.rs",
+        "lock_pairs",
+        "LOCK. The body of lock_symmetric_pairs_conn: the transaction-scoped advisory locks of \
+         the keys it is given, in their order. Private; reads no table and returns nothing.",
+    ),
+    (
+        "candidate_state.rs",
+        "lock_pairs_of",
+        "LOCK. Hands the links a commit has already read to lock_symmetric_pairs_conn. Private; \
+         reads no table and returns nothing.",
     ),
     // Atlas W2 (migration 210): the nightly's writes of a team or public map.
     (
@@ -7657,13 +7707,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "candidate_state.rs",
         "lock_claims_for_commit",
-        &["EdgeRepository::lock_link_endpoint_for_repoint"],
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "Self::lock_pairs_of",
+        ],
     ),
     // session: as `edge_wire_blocked` (above).
     (
         "candidate_state.rs",
         "lock_edges_for_commit",
-        &["EdgeRepository::lock_link_endpoints_shared"],
+        &[
+            "EdgeRepository::lock_link_endpoints_shared",
+            "Self::lock_pairs_of",
+        ],
     ),
     // write: the viewer's spliced probe found the row; `refuse_waiting_claim` asks one boolean
     // about that id, and refuses the write when it is a candidate waiting for review.
@@ -8083,6 +8139,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "external_identity.rs",
         "record_reassertion",
         &["EdgeRepository::create_signed_conn"],
+    ),
+    // exempt: the dedup probe of a belief entry's write, in EXPECTED_EXEMPTIONS; the target's
+    // lock spends the viewer.
+    (
+        "link_repeat.rs",
+        "counted_repeat_locked_conn",
+        &[
+            "lock_pairs",
+            "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_optional",
+        ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
     (
