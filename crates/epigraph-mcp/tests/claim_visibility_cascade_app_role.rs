@@ -5533,6 +5533,180 @@ async fn an_act_does_not_count_what_an_earlier_one_has_yet_to_follow(pool: PgPoo
     assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }
 
+/// How a claim with evidence filed for a team moves.
+#[derive(Debug, Clone, Copy)]
+enum FiledOn {
+    /// Another author's public claim, which an operator gives to another team.
+    Regrouped,
+    /// Another author's public claim, which narrows and is then published.
+    NarrowedAndBack,
+    /// A claim of the team itself, which is published.
+    TheTeams,
+}
+
+/// The feeders `agent`'s session is told of for `holder`, and the maintenance one.
+async fn feeders_of(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    holder: Uuid,
+) -> [Vec<(Uuid, Uuid)>; 2] {
+    use epigraph_db::repos::admin_cascade::unfollowed_feeders;
+    let v = viewer(pool, agent).await;
+    let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+    let own = unfollowed_feeders(&mut conn, &[holder], &[]).await;
+    let all = fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let all = unfollowed_feeders(&mut conn, &[holder], &[]).await;
+        (conn, all)
+    })
+    .await;
+    [own.expect("the holder's writer"), all.expect("maintenance")]
+}
+
+/// Evidence filed for a named team (migration 554) beside migration 555. `x`
+/// supports `y`, and gains evidence of mass [`STAYS`] that its writer files for
+/// the team, or for nobody, before `x` moves. Whoever owns that row, no feeder is
+/// reported before the act, `x` is until its replay, and `y`, published meanwhile,
+/// counts the evidence, which its new readers read: 1 - 0.4 * (1 - 0.56 * 0.96) / 2.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_filed_for_a_team_is_followed_like_any_other(pool: PgPool) {
+    use epigraph_core::{AgentId, ClaimId, Evidence, EvidenceType};
+    use epigraph_db::{EvidenceEdge, EvidenceRepository};
+    use FiledOn::*;
+    let s = app_role(&pool).await;
+    let ours = team(&pool, "team").await;
+    let theirs = team(&pool, "another team").await;
+    let (eve, eves) = fixture::seed_human_operator(&pool, "feeder-author").await;
+    let (dora, doras) = fixture::seed_human_operator(&pool, "fed-author").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    add_member(&pool, ours, eve, "admin").await;
+    add_member(&pool, ours, dora, "writer").await;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let public = |g: Uuid| ("public".to_string(), g);
+    let x_has = 1.0 - (1.0 - OWN) * (1.0 - STAYS);
+    let (binary, _) = frames(&pool).await;
+
+    for (on, named, before, after) in [
+        (Regrouped, true, public(ours), public(ours)),
+        (Regrouped, false, public(doras), public(doras)),
+        (NarrowedAndBack, true, public(ours), public(eves)),
+        (NarrowedAndBack, false, public(doras), public(eves)),
+        (TheTeams, true, group(ours), public(ours)),
+        (TheTeams, false, group(ours), public(ours)),
+    ] {
+        let label = format!("{on:?}, named: {named}");
+        let (visibility, owner) = match on {
+            TheTeams => ("team", Some(ours)),
+            _ => ("public", None),
+        };
+        let x = write(&pool, &s, eve, &format!("x {label}"), visibility, owner).await;
+        only_own(&pool, &s, eve, x).await;
+        let y = own_claim(&pool, &s, dora, &format!("y {label}")).await;
+        wire(&pool, x, eve, y, "supports").await;
+
+        let body = format!("seen by the team, {label}");
+        let row = Evidence::new(
+            AgentId::from_uuid(dora),
+            [0u8; 32],
+            epigraph_crypto::ContentHasher::hash(body.as_bytes()),
+            EvidenceType::Observation {
+                observed_at: chrono::Utc::now(),
+                method: "microscopy".to_string(),
+                location: None,
+            },
+            Some(body),
+            ClaimId::from_uuid(x),
+        );
+        let edge = EvidenceEdge::supports(None);
+        let mut tx = s
+            .scoped
+            .begin_as(&viewer(&pool, dora).await)
+            .await
+            .expect("stamped tx");
+        let filed = if named {
+            EvidenceRepository::create_for_owner(&mut *tx, &row, None, ours, edge).await
+        } else {
+            EvidenceRepository::create(&mut *tx, &row, edge).await
+        };
+        let evidence: Uuid = filed.expect("filed").id.into();
+        tx.commit().await.expect("commit");
+        bba_on(&pool, x, binary, dora, evidence, STAYS).await;
+        refold(&pool, &s, eve, x).await;
+        assert_eq!(
+            tenancy(&pool, "evidence", evidence).await,
+            before,
+            "{label}"
+        );
+        assert!(
+            near(betp(&pool, &s, dora, x).await, 1.0 - (1.0 - x_has) / 2.0),
+            "{label}"
+        );
+        let none = [vec![], vec![]];
+        assert_eq!(
+            feeders_of(&pool, &s, dora, y).await,
+            none,
+            "{label}: before"
+        );
+        let given = edge_masses(&pool, y).await;
+
+        match on {
+            Regrouped => {
+                sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+                    .bind(x)
+                    .bind(theirs)
+                    .execute(&pool)
+                    .await
+                    .expect("another team's");
+                move_first(&pool, &s, MovedFirst::OperatorMove, eve, x, None).await;
+            }
+            NarrowedAndBack | TheTeams => {
+                if matches!(on, NarrowedAndBack) {
+                    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+                        .bind(x)
+                        .execute(&pool)
+                        .await
+                        .expect("narrowed");
+                    let held = tenancy(&pool, "evidence", evidence).await;
+                    assert_eq!(held, group(eves), "{label}: narrowed");
+                }
+                publicize(&pool, &s, eve, &[x]).await.expect("public");
+            }
+        }
+        assert_eq!(tenancy(&pool, "evidence", evidence).await, after, "{label}");
+        assert_eq!(edge_masses(&pool, y).await, given, "PREMISE, {label}: left");
+        let holds = match on {
+            Regrouped => theirs,
+            NarrowedAndBack => eves,
+            TheTeams => ours,
+        };
+        assert_eq!(tenancy(&pool, "claims", x).await, public(holds), "{label}");
+        let told = [vec![(x, y)], vec![(x, y)]];
+        assert_eq!(feeders_of(&pool, &s, dora, y).await, told, "{label}: after");
+
+        publicize(&pool, &s, dora, &[y]).await.expect("public");
+        assert!(
+            reads_row(&pool, &s, carol, "evidence", evidence).await,
+            "{label}"
+        );
+        for when in ["at once", "after the replay"] {
+            if when != "at once" {
+                replay(&pool).await;
+            }
+            let shows = betp(&pool, &s, carol, y).await;
+            let counted = supported_by(&[x_has]);
+            assert!(
+                near(shows, counted),
+                "{label}, {when}: {shows}, not {counted}"
+            );
+        }
+        assert_eq!(
+            feeders_of(&pool, &s, dora, y).await,
+            none,
+            "{label}: followed"
+        );
+    }
+}
+
 /// Where the act cannot take back what the earlier one's claim gives a claim it
 /// moves, it fails, and the claim keeps its readers and its number.
 #[sqlx::test(migrations = "../../migrations")]
