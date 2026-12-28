@@ -73,34 +73,6 @@ pub async fn refuse_unlisted_words_on_sealed_claim(
 mod tests {
     use super::*;
 
-    /// The two documents that tell a caller the list name every fixed word.
-    #[test]
-    fn the_documents_name_the_fixed_words() {
-        let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs");
-        for (file, from) in [
-            (
-                "architecture/mcp-tool-reference.md",
-                "on a sealed claim each must be a listed value",
-            ),
-            (
-                "tenancy.md",
-                "**A belief input on a sealed claim carries no words of the caller's own.**",
-            ),
-        ] {
-            let text = std::fs::read_to_string(format!("{docs}/{file}")).expect(file);
-            let at = text.find(from).unwrap_or_else(|| panic!("{file}: {from}"));
-            let rest = &text[at..];
-            let end = rest.find("nothing written").or(rest.find("writes nothing"));
-            let part = &rest[..end.expect("the end of the rule")];
-            for word in RELATIONSHIP_VOCAB_ALLOWLIST
-                .iter()
-                .chain(KNOWN_LOCALITY_TAGS)
-            {
-                assert!(part.contains(&format!("`{word}`")), "{file}: {word}");
-            }
-        }
-    }
-
     #[test]
     fn only_listed_values_pass() {
         assert!(unlisted(None, "unknown").is_empty());

@@ -1637,7 +1637,7 @@ pub fn effective_source_strength_profiled(row: &MassFunctionRow, profile: &Belie
 /// Relationship-vocab strings the `auto_wire_ds_for_edge` write path may emit
 /// as a BBA's `evidence_type` before they are added to
 /// `calibration.evidence_type_aliases`. Part of the known vocabulary.
-pub(crate) const RELATIONSHIP_VOCAB_ALLOWLIST: &[&str] = &[
+pub const RELATIONSHIP_VOCAB_ALLOWLIST: &[&str] = &[
     "supports",
     "corroborates",
     "refutes",
