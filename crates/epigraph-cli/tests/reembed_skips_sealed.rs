@@ -187,6 +187,7 @@ async fn reembed(pool: &PgPool, target: ReembedTarget) {
             batch_size: 16,
             embedding_provider: Arc::new(MockProvider::new(EmbeddingConfig::openai(3072))),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await
@@ -323,6 +324,7 @@ async fn a_claim_sealed_mid_batch_is_skipped_not_fatal(pool: PgPool) {
             batch_size: 10,
             embedding_provider: provider.clone(),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await

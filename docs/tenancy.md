@@ -3050,8 +3050,11 @@ group; no more than one page is ever in that state.
   and before they send it (`PrivatizationRepository::seal_holds_text_conn`), and skip a
   claim that an applied seal plan may still seal for the first time as well. A claim
   left open that way has no vector until it is sealed and then unsealed for good, or a
-  backfill reaches it. `embed_backfill` and `epigraph-cli reembed` are operator runs
-  over every open claim: run them before or after a re-seal, not during one.
+  backfill reaches it. `embed_backfill`, `epigraph-cli reembed` and the MCP tool
+  `backfill_embeddings` hold the same claims (`due_to_be_sealed_sql`; for evidence,
+  `reembed` asks about the claim it belongs to). They read each text, or each batch,
+  just before they send it, report the claims they held and when each hold ends, and
+  send one only if the operator names it (`--send-held`, `send_held`).
 - **A claim that changed hands is not opened.** The refusal covers a page with a
   claim the plan's target group no longer owns, or whose ciphertext is under
   another group's key, and names those claims. The unseal-commit says whether it is

@@ -220,6 +220,22 @@ pub const NOT_EMBED_OPTED_OUT_PLAN_CLAIM: &str = "NOT EXISTS ( \
             AND ow.embed_opt_out \
      )";
 
+/// What a backfill does with one selected claim
+/// ([`ClaimRepository::claim_text_to_backfill`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillText {
+    /// Send this text.
+    Send(String),
+    /// The claim is due to be sealed and was not named: send nothing.
+    Held,
+    /// The claim is no longer owed a vector.
+    NotOwed,
+}
+
+/// A claim held for a planned seal, and when the hold ends by itself (`None` if
+/// only a seal, an unseal or a revert ends it).
+pub type HeldClaim = (Uuid, Option<DateTime<Utc>>);
+
 /// Whether a claim with these `labels` and `properties` is telemetry-shaped,
 /// and so outside the embedded population: it carries the exact label
 /// `telemetry`, or its `properties` is a JSON object with a non-null `event`
@@ -9441,6 +9457,11 @@ impl ClaimRepository {
     ///
     /// Excludes activity log claims (content starting with known activity prefixes).
     ///
+    /// Excludes a claim that is due to be sealed
+    /// ([`due_to_be_sealed_sql`](super::privatization::due_to_be_sealed_sql)), so
+    /// it does not use up `limit`; [`Self::claims_held_for_sealing`] lists those.
+    /// One named in `send_held` is selected all the same, before the others.
+    ///
     /// # The executor is generic, and that is the point
     ///
     /// This is a corpus-wide maintenance enumerator: it runs under a bypass
@@ -9461,6 +9482,7 @@ impl ClaimRepository {
     pub async fn find_claims_needing_embeddings<'e, E>(
         executor: E,
         viewer: &crate::visibility::Viewer,
+        send_held: &[Uuid],
         limit: i64,
     ) -> Result<Vec<(Uuid, String)>, DbError>
     where
@@ -9482,6 +9504,12 @@ impl ClaimRepository {
         // excluded. Also restrict to current claims: per the embedding
         // invariant, `is_current = false` rows should have `embedding = NULL`
         // by design, so they never "need" an embedding. (backlog a4aaa487)
+        let named_first = if send_held.is_empty() {
+            ""
+        } else {
+            "id = ANY($2) DESC,"
+        };
+        let held = super::privatization::due_to_be_sealed_sql("claims.id");
         let rows: Vec<(Uuid, String)> = sqlx::query_as(&format!(
             r#"
             -- VISIBILITY-EXEMPT: embedding backfill must see every unembedded
@@ -9507,14 +9535,50 @@ impl ClaimRepository {
             WHERE embedding IS NULL
               AND {EMBEDDABLE_POPULATION}
               AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}
-            ORDER BY created_at
+              AND (id = ANY($2) OR NOT {held})
+            ORDER BY {named_first} created_at
             LIMIT $1
             "#
         ))
         .bind(limit)
+        .bind(send_held)
         .fetch_all(executor)
         .await?;
 
+        Ok(rows)
+    }
+
+    /// The claims [`find_claims_needing_embeddings`](Self::find_claims_needing_embeddings)
+    /// leaves out only because they are due to be sealed, each with the time the
+    /// hold ends by itself: `None`, listed first, if only a seal, an unseal or a
+    /// revert ends it.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn claims_held_for_sealing<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+    ) -> Result<Vec<HeldClaim>, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "claims_held_for_sealing is a maintenance enumerator; a Scoped viewer here would \
+             leave out the claims its operator is to be told about"
+        );
+        let held = super::privatization::due_to_be_sealed_sql("claims.id");
+        let until = super::privatization::due_to_be_sealed_until_sql("claims.id");
+        let rows = sqlx::query_as(&format!(
+            "-- VISIBILITY-EXEMPT: the held part of the corpus-wide gap that\n\
+             -- `find_claims_needing_embeddings` enumerates; ids and times only.\n\
+             SELECT id, {until} AS until FROM claims \
+              WHERE embedding IS NULL \
+                AND {EMBEDDABLE_POPULATION} \
+                AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                AND {held} \
+              ORDER BY until NULLS FIRST, id"
+        ))
+        .fetch_all(executor)
+        .await?;
         Ok(rows)
     }
 
@@ -9637,6 +9701,9 @@ impl ClaimRepository {
     /// for one claim, as of now. A backfill reads each text here just before it
     /// sends it, because its selection can be hours old by then.
     ///
+    /// The text of a claim that is due to be sealed is not read, unless the
+    /// claim is named in `send_held`.
+    ///
     /// Maintenance only: under row security a hidden opted-out workflow would
     /// not exclude its plan.
     ///
@@ -9647,25 +9714,34 @@ impl ClaimRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
-    ) -> Result<Option<String>, DbError> {
+        send_held: &[Uuid],
+    ) -> Result<BackfillText, DbError> {
         debug_assert!(
             viewer.is_bypass(),
             "claim_text_to_backfill reads every workflow's opt-out; a Scoped viewer's row \
              security would hide an opted-out plan from it"
         );
+        let held = super::privatization::due_to_be_sealed_sql("claims.id");
         let sql = viewer.splice(
             &format!(
-                "SELECT content FROM claims WHERE id = $1 AND embedding IS NULL \
+                "SELECT CASE WHEN id = ANY($2) OR NOT {held} THEN content END \
+                   FROM claims WHERE id = $1 AND embedding IS NULL \
                  AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
                  /* {{VISIBILITY:claims}} */"
             ),
-            2,
+            3,
         );
-        let mut q = sqlx::query_scalar::<_, String>(&sql).bind(claim_id);
+        let mut q = sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(claim_id)
+            .bind(send_held);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_optional(executor).await?)
+        Ok(match q.fetch_optional(executor).await? {
+            Some(Some(content)) => BackfillText::Send(content),
+            Some(None) => BackfillText::Held,
+            None => BackfillText::NotOwed,
+        })
     }
 
     /// Read a claim's cached CDST classification label (`supported` |

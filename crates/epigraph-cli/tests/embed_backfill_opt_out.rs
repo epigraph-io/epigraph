@@ -256,6 +256,7 @@ async fn reembed_writes_nothing_of_an_opted_out_plan(pool: PgPool) {
             batch_size: 50,
             embedding_provider: Arc::new(MockProvider::new(EmbeddingConfig::openai(3072))),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await
@@ -344,6 +345,7 @@ async fn reembed_rechecks_the_opt_out_at_write_time(pool: PgPool) {
             batch_size: 50,
             embedding_provider: provider,
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await
@@ -417,7 +419,7 @@ async fn the_backfill_does_not_send_what_changed_after_the_selection(pool: PgPoo
         claims.push(viewer_fixture::seed_group_claim(&pool, agent, group, text).await);
     }
     let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
-    let rows = ClaimRepository::find_claims_needing_embeddings(&pool, &viewer, 100)
+    let rows = ClaimRepository::find_claims_needing_embeddings(&pool, &viewer, &[], 100)
         .await
         .expect("select claims");
     assert_eq!(rows.len(), 5, "CALIBRATION: all five are owed a vector");
@@ -450,7 +452,7 @@ async fn the_backfill_does_not_send_what_changed_after_the_selection(pool: PgPoo
         ]),
         sent: std::sync::Mutex::default(),
     };
-    let done = backfill_claims(&pool, &viewer, &provider, rows).await;
+    let done = backfill_claims(&pool, &viewer, &provider, rows, &[]).await;
     assert_eq!(*provider.sent.lock().expect("sent"), ["first"]);
     assert_eq!(done, (1, 0));
     for (i, claim) in claims.iter().enumerate() {

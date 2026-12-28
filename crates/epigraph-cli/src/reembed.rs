@@ -29,6 +29,10 @@
 //! between the fetch and the write keeps its NULL, so a later run embeds what
 //! it says now.
 //!
+//! A ROW WHOSE CLAIM IS DUE TO BE SEALED IS HELD: not selected, and reported at
+//! the end of the run ([`ReembedSummary::held`]), unless the claim is named in
+//! [`ReembedConfig::send_held`]. Each batch is selected just before it is sent.
+//!
 //! THE PLAN OF A WORKFLOW THAT OPTED OUT OF EMBEDDING IS NEVER SELECTED either
 //! (`workflows.embed_opt_out`, migration 382): see the same predicate.
 
@@ -38,6 +42,8 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use epigraph_db::repos::privatization::{due_to_be_sealed_sql, due_to_be_sealed_until_sql};
+use epigraph_db::HeldClaim;
 use epigraph_embeddings::{EmbeddingError, EmbeddingService};
 
 /// Config for a single reembed run.
@@ -46,6 +52,9 @@ pub struct ReembedConfig {
     pub batch_size: usize,
     pub embedding_provider: Arc<dyn EmbeddingService>,
     pub checkpoint_path: Option<PathBuf>,
+    /// Claims whose text is sent although they are due to be sealed. For
+    /// evidence, the claims it belongs to.
+    pub send_held: Vec<Uuid>,
 }
 
 /// Which table to reembed.
@@ -102,6 +111,24 @@ impl ReembedTarget {
         }
     }
 
+    /// The id of the claim a row of this table is, or belongs to.
+    fn claim_id(self) -> &'static str {
+        match self {
+            Self::Claims => "claims.id",
+            Self::Evidence => "evidence.claim_id",
+        }
+    }
+
+    /// The predicate of a row that is owed a vector, held or not.
+    fn owed_predicate(self) -> String {
+        format!(
+            "embedding_3072 IS NULL AND {} AND length({}) > 0 AND NOT {}",
+            self.eligible_predicate(),
+            self.content_column(),
+            self.sealed_predicate()
+        )
+    }
+
     /// The `EXISTS` sub-query identifying a SEALED row of this table.
     ///
     /// # Why this predicate is not optional
@@ -143,6 +170,10 @@ pub struct ReembedSummary {
     /// while they were.
     pub rows_skipped: usize,
     pub batches: usize,
+    /// The claims that still have a row owed a vector and are due to be
+    /// sealed, each with the time that hold ends by itself (`None`: it has no
+    /// end date).
+    pub held: Vec<HeldClaim>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -174,7 +205,7 @@ pub async fn run(pool: &PgPool, config: ReembedConfig) -> Result<ReembedSummary,
     let mut batches = 0_usize;
 
     loop {
-        let rows = fetch_batch(pool, config.target, last_id, config.batch_size).await?;
+        let rows = fetch_batch(pool, &config, last_id).await?;
         if rows.is_empty() {
             break;
         }
@@ -215,38 +246,52 @@ pub async fn run(pool: &PgPool, config: ReembedConfig) -> Result<ReembedSummary,
         rows_written,
         rows_skipped,
         batches,
+        held: held_claims(pool, config.target).await?,
     })
 }
 
-/// Fetch a batch of eligible, unsealed rows whose `embedding_3072` is NULL,
-/// ordered by id.
+/// The claims with a row of `target` that is owed a vector and held.
+async fn held_claims(pool: &PgPool, target: ReembedTarget) -> Result<Vec<HeldClaim>, ReembedError> {
+    let claim = target.claim_id();
+    let sql = format!(
+        "SELECT DISTINCT {claim}, {until} AS until FROM {table} \
+          WHERE {owed} AND {held} \
+          ORDER BY until NULLS FIRST, {claim}",
+        until = due_to_be_sealed_until_sql(claim),
+        table = target.table(),
+        owed = target.owed_predicate(),
+        held = due_to_be_sealed_sql(claim),
+    );
+    Ok(sqlx::query_as(&sql).fetch_all(pool).await?)
+}
+
+/// Fetch a batch of rows owed a vector, ordered by id, without those whose claim
+/// is due to be sealed unless it is named.
 async fn fetch_batch(
     pool: &PgPool,
-    target: ReembedTarget,
+    config: &ReembedConfig,
     last_id: Option<Uuid>,
-    batch_size: usize,
 ) -> Result<Vec<(Uuid, String)>, ReembedError> {
-    let table = target.table();
-    let content_col = target.content_column();
-    let sealed = target.sealed_predicate();
-    let eligible = target.eligible_predicate();
-
+    let target = config.target;
     let sql = format!(
         "SELECT id, {content_col} AS content \
          FROM {table} \
-         WHERE embedding_3072 IS NULL \
-           AND {eligible} \
+         WHERE {owed} \
            AND ($1::uuid IS NULL OR id > $1) \
-           AND {content_col} IS NOT NULL \
-           AND length({content_col}) > 0 \
-           AND NOT {sealed} \
+           AND ({claim} = ANY($3) OR NOT {held}) \
          ORDER BY id \
-         LIMIT $2"
+         LIMIT $2",
+        content_col = target.content_column(),
+        table = target.table(),
+        owed = target.owed_predicate(),
+        claim = target.claim_id(),
+        held = due_to_be_sealed_sql(target.claim_id()),
     );
 
     let rows: Vec<(Uuid, String)> = sqlx::query_as(&sql)
         .bind(last_id)
-        .bind(i64::try_from(batch_size).unwrap_or(i64::MAX))
+        .bind(i64::try_from(config.batch_size).unwrap_or(i64::MAX))
+        .bind(&config.send_held)
         .fetch_all(pool)
         .await?;
 

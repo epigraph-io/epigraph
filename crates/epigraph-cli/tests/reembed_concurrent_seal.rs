@@ -210,6 +210,7 @@ async fn a_claim_sealed_while_its_write_waits_is_skipped_and_the_batch_continues
             batch_size: 10,
             embedding_provider: provider.clone(),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await;

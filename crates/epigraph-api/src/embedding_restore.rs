@@ -519,13 +519,9 @@ async fn seal_holds_text(
     conn: &mut sqlx::PgConnection,
     claim_id: uuid::Uuid,
 ) -> Result<bool, epigraph_jobs::EmbeddingJobError> {
-    epigraph_db::repos::privatization::PrivatizationRepository::seal_holds_text_conn(
-        conn,
-        claim_id,
-        crate::routes::privatization::PLAN_TTL_HOURS,
-    )
-    .await
-    .map_err(|e| job_db_error("seal check failed", &e))
+    epigraph_db::repos::privatization::PrivatizationRepository::seal_holds_text_conn(conn, claim_id)
+        .await
+        .map_err(|e| job_db_error("seal check failed", &e))
 }
 
 #[cfg(feature = "db")]

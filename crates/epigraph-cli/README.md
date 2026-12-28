@@ -26,7 +26,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 |---|---|---|
 | `replay_deferred_cascades` | standing | Applies the administrative cascades request processes defer (every 90 s on the cascade-replay timer). |
 | `enqueue_job` | standing | Enqueues one job for the job-drain timer (e.g. the nightly graph clustering). |
-| `embed_backfill` | standing | Fills missing claim embeddings and workflow goal embeddings; the recovery path for the write paths. `--space` fills a local embedding space instead. |
+| `embed_backfill` | standing | Fills missing claim embeddings and workflow goal embeddings; the recovery path for the write paths. A claim that is due to be sealed is held and reported; `--send-held` names one to send all the same. `--space` fills a local embedding space instead. |
 | `embedding_audit` | standing | Reports missing, stale and sealed vectors for each embedding space; exit 3 if a sealed row carries one. Read only. |
 | `prune_recall_events` | standing | Daily retention prune of the recall audit log and telemetry events. |
 | `assign_unthemed_themes` | standing | Nightly: assigns every unthemed, embedded claim to its nearest theme. |
@@ -82,7 +82,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `bridge_sweep` | experiment | Bridges many disconnected components, with a combined spine-destination report. |
 | `calibrate_matcher` | experiment | SciFact-driven calibration harness for the cross-source matcher thresholds. |
 | `contamination_split` | experiment | Post-sweep contamination split of a cross-source run's pairs. |
-| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. |
+| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. Holds a claim that is due to be sealed, and its evidence, as `embed_backfill` does. |
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. Runs as the agent named by `--agent-id` (or `EPIGRAPH_AGENT_ID`) on `DATABASE_URL`, and reads and writes only what that agent may. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. Runs as the agent named by `--agent-id`, like `hypothesis`; `design --llm` and `search-methods` run `protocol_gen` and `method_search` as the same agent. |
 | `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. Runs as the agent named by `--agent-id`, like `hypothesis`. |

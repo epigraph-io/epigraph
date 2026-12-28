@@ -1187,6 +1187,84 @@ pub(crate) const SEAL_EVIDENCE_SENTINEL: &str = "[sealed]";
 /// this one still owes a seal.
 pub const RESEAL_OPEN_ACTION: &str = "item.reseal_open";
 
+/// How long after it was made a plan can be applied, and a seal plan can seal.
+/// DERIVED from `created_at`; migration 080 stores no `expires_at`.
+pub const PLAN_TTL_HOURS: i64 = 4;
+
+/// SQL: a re-seal opened the claim `claim` for the group that owns it and has
+/// not sealed it again ([`PrivatizationRepository::left_open_by_reseal_conn`]'s
+/// rule, for one claim).
+fn open_for_reseal_sql(claim: &str) -> String {
+    format!(
+        "COALESCE(( \
+             SELECT a.action = '{RESEAL_OPEN_ACTION}' AND s.state <> 'reverted' \
+               FROM public.privatization_audit a \
+               JOIN public.privatization_plans s ON s.id = a.plan_id \
+               JOIN public.claims c ON c.id = a.entity_id \
+              WHERE a.entity_id = {claim} \
+                AND s.target_group_id = c.owner_group_id \
+                AND a.action IN ('item.seal', 'item.unseal', '{RESEAL_OPEN_ACTION}') \
+              ORDER BY a.id DESC \
+              LIMIT 1), false)"
+    )
+}
+
+/// SQL: until when an applied plan of the group that owns the claim `claim` may
+/// still seal it, or NULL. The group has neither sealed nor opened the claim
+/// since that plan was made: a claim unsealed for good after it is not held.
+fn planned_seal_until_sql(claim: &str) -> String {
+    format!(
+        "(SELECT max(p.created_at) + make_interval(hours => {PLAN_TTL_HOURS}) \
+            FROM public.privatization_plans p \
+            JOIN public.privatization_plan_items i \
+              ON i.plan_id = p.id AND i.kind = 'claim' AND i.entity_id = {claim} \
+            JOIN public.claims c ON c.id = i.entity_id \
+           WHERE p.mode = 'seal' \
+             AND p.state IN ('applied', 'applied_with_drift') \
+             AND p.created_at > now() - make_interval(hours => {PLAN_TTL_HOURS}) \
+             AND p.target_group_id = c.owner_group_id \
+             AND NOT EXISTS ( \
+                 SELECT 1 \
+                   FROM public.privatization_audit a \
+                   JOIN public.privatization_plans s ON s.id = a.plan_id \
+                  WHERE a.entity_id = {claim} \
+                    AND s.target_group_id = p.target_group_id \
+                    AND a.action IN ('item.seal', 'item.unseal', '{RESEAL_OPEN_ACTION}') \
+                    AND a.created_at >= p.created_at))"
+    )
+}
+
+/// SQL: is the claim `claim` (an id expression of the statement that splices
+/// it) due to be sealed? Never NULL. A claim that IS sealed is
+/// `claim_encryption`'s to say, not this one's.
+///
+/// Due to be sealed, for the group that owns the claim, is either of: a re-seal
+/// opened it and has not sealed it again; or it is in an applied seal plan
+/// younger than [`PLAN_TTL_HOURS`], which may still seal it. While it is, its
+/// text goes to no embedding provider unless an operator names the claim.
+///
+/// Run on a connection that reads every privatization row (the maintenance
+/// login): under row security a hidden plan would not hold its claims.
+#[must_use]
+pub fn due_to_be_sealed_sql(claim: &str) -> String {
+    format!(
+        "({} OR {} IS NOT NULL)",
+        open_for_reseal_sql(claim),
+        planned_seal_until_sql(claim)
+    )
+}
+
+/// SQL: when a claim that is due to be sealed ([`due_to_be_sealed_sql`]) stops
+/// being so by itself, or NULL if only a seal, an unseal or a revert ends it.
+#[must_use]
+pub fn due_to_be_sealed_until_sql(claim: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN NULL ELSE {} END",
+        open_for_reseal_sql(claim),
+        planned_seal_until_sql(claim)
+    )
+}
+
 /// The `evidence.content_hash` a sealed row carries: SHA-256 of an id-derived
 /// token, computed per row by the seal UPDATE (backlog 12b68201).
 ///
@@ -6542,14 +6620,7 @@ impl PrivatizationRepository {
     /// Whether a seal keeps the text of `claim_id` from the embedding provider:
     /// the claim is sealed, or it is open and due to be sealed. The drain's
     /// embedding jobs ask it when they read a text and again before they send it.
-    ///
-    /// Due to be sealed, for the group that owns the claim, is either of:
-    ///
-    /// * a re-seal opened it and has not sealed it again
-    ///   ([`Self::left_open_by_reseal_conn`]'s rule, for one claim);
-    /// * it is in an applied seal plan younger than `plan_ttl_hours`, which may
-    ///   still seal it, and the group has neither sealed nor opened it since that
-    ///   plan was made. A claim unsealed for good after that is not held.
+    /// "Due to be sealed" is [`due_to_be_sealed_sql`].
     ///
     /// # Errors
     ///
@@ -6557,44 +6628,13 @@ impl PrivatizationRepository {
     pub async fn seal_holds_text_conn(
         conn: &mut PgConnection,
         claim_id: Uuid,
-        plan_ttl_hours: i64,
     ) -> Result<bool, DbError> {
-        sqlx::query_scalar::<_, bool>(
-            r"
-            SELECT EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = $1)
-                OR COALESCE((
-                    SELECT a.action = $2 AND s.state <> 'reverted'
-                      FROM public.privatization_audit a
-                      JOIN public.privatization_plans s ON s.id = a.plan_id
-                      JOIN public.claims c ON c.id = a.entity_id
-                     WHERE a.entity_id = $1
-                       AND s.target_group_id = c.owner_group_id
-                       AND a.action IN ('item.seal', 'item.unseal', $2)
-                     ORDER BY a.id DESC
-                     LIMIT 1), false)
-                OR EXISTS (
-                    SELECT 1
-                      FROM public.privatization_plans p
-                      JOIN public.privatization_plan_items i
-                        ON i.plan_id = p.id AND i.kind = 'claim' AND i.entity_id = $1
-                      JOIN public.claims c ON c.id = i.entity_id
-                     WHERE p.mode = 'seal'
-                       AND p.state IN ('applied', 'applied_with_drift')
-                       AND p.created_at > now() - make_interval(hours => $3::int)
-                       AND p.target_group_id = c.owner_group_id
-                       AND NOT EXISTS (
-                           SELECT 1
-                             FROM public.privatization_audit a
-                             JOIN public.privatization_plans s ON s.id = a.plan_id
-                            WHERE a.entity_id = $1
-                              AND s.target_group_id = p.target_group_id
-                              AND a.action IN ('item.seal', 'item.unseal', $2)
-                              AND a.created_at >= p.created_at))
-            ",
-        )
+        sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = $1) \
+                 OR {}",
+            due_to_be_sealed_sql("$1")
+        ))
         .bind(claim_id)
-        .bind(RESEAL_OPEN_ACTION)
-        .bind(plan_ttl_hours)
         .fetch_one(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })
