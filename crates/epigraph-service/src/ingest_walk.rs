@@ -3285,15 +3285,17 @@ async fn lock_waiting_link_ends(
 }
 
 /// Before a walk writes the links of `edges`: the link's own lock
-/// (`EdgeRepository::lock_link_facts`) on each one between two claims of
-/// `converged`, to the end of the walk. Another ingest or a link tool may be
-/// storing the same link; the one that comes second then finds it. Nobody else
-/// can link a claim this walk creates before it commits.
+/// (`EdgeRepository::lock_missing_link_facts`) on each one between two claims of
+/// `converged` that is not stored yet, to the end of the walk. Another ingest or
+/// a link tool may be storing the same link; the one that comes second then
+/// finds it. Nobody else can link a claim this walk creates before it commits.
 ///
 /// All at once and in one order, so that two documents that state the same links
 /// wait for each other here and not at the links' factors, which they write in
-/// their own order. `decomposes_to` is left out: two ingests of one document
-/// wait for each other at its paper's row, and a large one has very many.
+/// their own order. The document's own structure (`decomposes_to`,
+/// `continues_argument`, `section_follows`) is left out: it carries no belief,
+/// two ingests of one document wait for each other at its paper's row, and a
+/// large one has very many such links.
 async fn lock_links_between_stored(
     conn: &mut sqlx::PgConnection,
     edges: &[epigraph_ingest::common::plan::PlannedEdge],
@@ -3312,7 +3314,10 @@ async fn lock_links_between_stored(
         .filter(|e| {
             e.source_type == "claim"
                 && e.target_type == "claim"
-                && e.relationship != "decomposes_to"
+                && !matches!(
+                    e.relationship.as_str(),
+                    "decomposes_to" | "continues_argument" | "section_follows"
+                )
         })
         .filter_map(|e| {
             Some((
@@ -3322,7 +3327,7 @@ async fn lock_links_between_stored(
             ))
         })
         .collect();
-    EdgeRepository::lock_link_facts(conn, &links)
+    EdgeRepository::lock_missing_link_facts(conn, &links)
         .await
         .map_err(internal_error)
 }

@@ -1631,9 +1631,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "draw_bulk_slots_for_links",
+        "NO ROW READ. From the lock-table settings and this session's own entries in pg_locks, \
+         takes the bulk slots of a document ingest's link locks, or refuses. It reads no table \
+         of this schema.",
+    ),
+    (
+        "claim.rs",
         "try_bulk_slots",
-        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit, all \
-         or none. It reads no table of this schema.",
+        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit and \
+         draw_bulk_slots_for_links, all or none. It reads no table of this schema.",
     ),
     (
         "claim.rs",
@@ -3239,6 +3246,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE-PATH LOCK: `lock_link_fact` on each link a batch writer names, in one order for \
          every writer, on the writer's own transaction. Names no table, reads nothing back and \
          returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_missing_link_facts",
+        "WRITE-PATH LOCK: `lock_link_fact` on those links a document ingest names that no row \
+         states yet, by the probe of the create that follows, on the ingest's own transaction. \
+         The probe decides only which locks are taken; nothing is returned.",
     ),
     (
         "edge.rs",

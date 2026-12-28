@@ -793,7 +793,7 @@ fn twin(tag: &str, n: u32, supports: &[(String, String)]) -> DocumentExtraction 
 /// Two documents that state the same links between stored atoms, in opposite
 /// orders, ingested at the same time: each link is stored and counted once, and
 /// neither ingest fails. The second waits before it writes any of them. No lock
-/// is taken for a link of a new atom, nor for the document's own structure.
+/// is taken for a link of a new atom, nor for one that is stored already.
 #[sqlx::test(migrations = "../../migrations")]
 async fn two_documents_that_state_one_link_store_it_once(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
@@ -835,7 +835,7 @@ async fn two_documents_that_state_one_link_store_it_once(pool: PgPool) {
     let mut grown = pairs.to_vec();
     grown.push(('A', 'D'));
     let grown = document("unshared", &between_atoms(&grown));
-    for (docs, locks) in [(&[new][..], 0), (&[grown][..], 4), (&twins[..], 3)] {
+    for (docs, locks) in [(&[new][..], 0), (&[grown][..], 1), (&twins[..], 3)] {
         let mut gate = pool.begin().await.expect("begin");
         sqlx::query("SELECT pg_advisory_xact_lock(777)")
             .execute(&mut *gate)

@@ -2,6 +2,7 @@
 
 use crate::errors::DbError;
 use crate::repos::candidate_state::write_sees_sql;
+use crate::repos::claim::ClaimRepository;
 use crate::repos::edge_signature::{
     insert_attested_conn, new_attestation, EdgeSigningKey, SymmetricGuard,
 };
@@ -628,9 +629,10 @@ const LINK_FACT_LOCK: &str = "epigraph.link_fact";
 /// So a writer of several links takes the locks of 1 and 2 for all of them
 /// before its first link ([`EdgeRepository::lock_link_endpoints_shared`],
 /// [`EdgeRepository::lock_link_facts`]). The document ingest's walk takes those
-/// of 1 for the ends waiting for review only, and those of 2 for the links
-/// between claims that were stored before it; it writes its links and commits
-/// before it wires any.
+/// of 1 for the ends waiting for review only, and those of 2 for the links it
+/// is about to add between claims that were stored before it
+/// ([`EdgeRepository::lock_missing_link_facts`]); it writes its links and
+/// commits before it wires any.
 async fn lock_link_fact(conn: &mut sqlx::PgConnection, key: &str) -> Result<(), DbError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
         .bind(LINK_FACT_LOCK)
@@ -708,6 +710,69 @@ impl EdgeRepository {
             lock_link_fact(&mut *conn, key).await?;
         }
         Ok(())
+    }
+
+    /// [`Self::lock_link_facts`] for a document ingest, whose `links` have no
+    /// upper limit: on those that no row states yet, a retracted one included
+    /// (the probe of
+    /// [`Self::create_if_absent_including_retracted_signed_conn`]). A link that
+    /// is found takes no lock, so a document sent again takes none for the
+    /// links it stored before. Past a small number the locks come out of the
+    /// ingests' share of the lock table ("Bulk slots" on
+    /// [`ClaimRepository::lock_content_hash_agent`]).
+    ///
+    /// # Errors
+    /// [`crate::errors::bulk_claims_refusal`] when too little of that share is
+    /// free, or the lock table is full: the caller rolls back and may send the
+    /// document again. [`DbError::QueryFailed`] on other database errors.
+    pub async fn lock_missing_link_facts(
+        conn: &mut sqlx::PgConnection,
+        links: &[(Uuid, Uuid, &str)],
+    ) -> Result<(), DbError> {
+        // One row per link and stored spelling, both ways round where the
+        // create finds the link either way round.
+        let (mut of, mut sources, mut targets, mut spellings) = (vec![], vec![], vec![], vec![]);
+        for (i, &(source, target, relationship)) in (0_i64..).zip(links) {
+            let mut ends = vec![(source, target)];
+            if is_alternative_of(relationship) {
+                ends.push((target, source));
+            }
+            for (source, target) in ends {
+                for spelling in relationship_spellings(relationship) {
+                    of.push(i);
+                    sources.push(source);
+                    targets.push(target);
+                    spellings.push(spelling);
+                }
+            }
+        }
+        let counts = write_sees_sql("e");
+        let stored: std::collections::HashSet<i64> = sqlx::query_scalar(&format!(
+            "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (retracted rows\n\
+             -- included); it only decides which links the write locks.\n\
+             SELECT l.i FROM unnest($1::int8[], $2::uuid[], $3::uuid[], $4::text[]) \
+                          AS l(i, source_id, target_id, relationship) \
+              WHERE EXISTS (SELECT 1 FROM edges e \
+                             WHERE e.source_id = l.source_id AND e.target_id = l.target_id \
+                               AND e.relationship = l.relationship AND {counts})"
+        ))
+        .bind(&of)
+        .bind(&sources)
+        .bind(&targets)
+        .bind(&spellings)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        let missing: Vec<_> = (0_i64..)
+            .zip(links)
+            .filter(|(i, _)| !stored.contains(i))
+            .map(|(_, link)| *link)
+            .collect();
+        ClaimRepository::draw_bulk_slots_for_links(&mut *conn, missing.len()).await?;
+        Self::lock_link_facts(conn, &missing)
+            .await
+            .map_err(crate::errors::full_lock_table_refusal)
     }
 
     /// The shared half of the per-claim link lock (`lock_link_endpoints`) on

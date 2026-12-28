@@ -1592,7 +1592,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // so the viewer-threaded other-scope copy read can leave it out; it returns an id, no row.
     //
     // write (locks): `lock_links_between_stored`, advisory locks on the plan's links between
-    // claims this walk converged on; it reads nothing.
+    // claims this walk converged on that no row states yet; it returns nothing.
     (
         "epigraph-service/src/ingest_walk.rs",
         "walk_document",

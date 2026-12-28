@@ -306,3 +306,47 @@ async fn a_batch_locks_its_links_in_one_order(pool: PgPool) {
         second.await;
     }
 }
+
+/// How many links' own locks `conn` holds.
+async fn link_locks(conn: &mut PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks \
+          WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+            AND classid::int8 = (hashtext('epigraph.link_fact')::int8 & 4294967295)",
+    )
+    .fetch_one(conn)
+    .await
+    .expect("read the locks")
+}
+
+/// A document's walk locks the links it is about to add, and none that its
+/// create will find: in either spelling, retracted too, and an `alternative_of`
+/// from its other end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_walk_locks_only_the_links_that_no_row_states(pool: PgPool) {
+    let (a, b) = claims(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    get_or_create(&mut conn, (a, "supports", b)).await;
+    get_or_create(&mut conn, (a, "alternative_of", b)).await;
+    let (retracted, _) = get_or_create(&mut conn, (a, "refines", b)).await;
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(retracted)
+        .execute(&mut *conn)
+        .await
+        .expect("retract");
+    for (link, locks) in [
+        ((a, b, "supports"), 0),
+        ((a, b, "SUPPORTS"), 0),
+        ((a, b, "refines"), 0),
+        ((a, b, "alternative_of"), 0),
+        ((b, a, "alternative_of"), 0),
+        ((b, a, "supports"), 1),
+        ((a, b, "elaborates"), 1),
+    ] {
+        let mut tx = pool.begin().await.expect("begin");
+        EdgeRepository::lock_missing_link_facts(&mut tx, &[link])
+            .await
+            .expect("lock");
+        assert_eq!(link_locks(&mut tx).await, locks, "{link:?}");
+    }
+}
