@@ -94,6 +94,7 @@ async fn test_find_claims_needing_embeddings(pool: sqlx::PgPool) {
     let missing = ClaimRepository::find_claims_needing_embeddings(
         &pool,
         &crate::visibility::Viewer::test_bypass(crate::visibility::SystemReason::EmbeddingBackfill),
+        &[],
         1000,
     )
     .await

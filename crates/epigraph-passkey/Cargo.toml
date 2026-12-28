@@ -26,6 +26,8 @@ webauthn-rs-core = "=0.5.5"
 # reads the Android KeyDescription and certificate serial numbers, which the
 # library parses only partly and records in a row the request DSN writes.
 x509-parser = "0.16"
+# The tag a log line carries for an act (`log_tag`). Reaches no OpenSSL.
+epigraph-crypto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Already in the tree through webauthn-rs-core (the same version, no

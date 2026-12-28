@@ -49,7 +49,7 @@
     "name": "add_step"
   },
   {
-    "description": "Embed current, non-telemetry claims that have no claims.embedding, oldest first: generate and store the missing vector (is_current AND embedding IS NULL). MOVED: a request-serving MCP server holds no maintenance connection, so the call is refused with nothing written (JSON-RPC -32600, data.status=moved, not retryable) and names the operator CLI that runs it on the maintenance DSN: embed_backfill. Server-side counterpart to the embed_backfill CLI: the embed stage of the decompose→embed→cross-source-match pipeline. Selection is oldest-first so repeated runs drain the gap monotonically. Params: limit (default 200, clamped 1..=2000), dry_run (default false — count candidates without writing; safe with no OpenAI key). Returns {candidates, embedded, failed, dry_run}. Errors if the server has no OPENAI_API_KEY and dry_run is false. Covers every tenant's claims. A claim sealed or superseded between selection and store is not given a vector and is counted in failed. Requires scope claims:admin over HTTP (it reads and writes across every tenant). Details: docs/architecture/mcp-tool-reference.md#backfill_embeddings",
+    "description": "Embed current, non-telemetry claims that have no claims.embedding, oldest first: generate and store the missing vector (is_current AND embedding IS NULL). MOVED: a request-serving MCP server holds no maintenance connection, so the call is refused with nothing written (JSON-RPC -32600, data.status=moved, not retryable) and names the operator CLI that runs it on the maintenance DSN: embed_backfill. Server-side counterpart to the embed_backfill CLI: the embed stage of the decompose→embed→cross-source-match pipeline. Selection is oldest-first so repeated runs drain the gap monotonically. Params: limit (default 200, clamped 1..=2000), dry_run (default false — count candidates without writing; safe with no OpenAI key), send_held (claim UUIDs to send although they are due to be sealed). Returns {candidates, embedded, failed, held, held_claims, dry_run}. Errors if the server has no OPENAI_API_KEY and dry_run is false. Covers every tenant's claims. A claim that is due to be sealed is not sent unless send_held names it: held counts those, held_claims lists up to 20 with the time the hold ends (null: no end date). A claim sealed or superseded between selection and store is not given a vector and is counted in failed. Requires scope claims:admin over HTTP (it reads and writes across every tenant). Details: docs/architecture/mcp-tool-reference.md#backfill_embeddings",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -65,6 +65,16 @@
           "format": "int64",
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "send_held": {
+          "description": "Claim UUIDs whose text to send to the provider although they are due to\nbe sealed. They are taken first. A sealed claim is never sent.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }

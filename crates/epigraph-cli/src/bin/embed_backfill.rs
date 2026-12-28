@@ -14,6 +14,10 @@
 //! `--space <name>` fills a LOCAL embedding space instead
 //! (`claim_embeddings`, migration 420): claims only, embedded by a model served
 //! on this host's loopback address, with no external provider involved.
+//!
+//! A claim that is due to be sealed is held: its text is not sent, and the run
+//! reports it. `--send-held` names claims to send all the same. `--space` holds
+//! nothing back, since no text leaves the host.
 
 use std::sync::Arc;
 
@@ -21,7 +25,7 @@ use anyhow::{anyhow, Context};
 use clap::Parser;
 use epigraph_cli::embed_backfill::{
     backfill_claims, backfill_space, backfill_workflow_goal_embeddings, connect_local_space,
-    refuse_mock_outside_tests, refuse_unless_it_holds_claims, WorkflowBackfillSummary,
+    refuse_mock_outside_tests, refuse_unless_it_holds_claims, report_held, WorkflowBackfillSummary,
 };
 use epigraph_db::{
     ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository, WorkflowRepository,
@@ -65,6 +69,14 @@ struct Cli {
     /// OpenAI API key for 1536d text-embedding-3-small generation.
     #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
     openai_api_key: Option<String>,
+
+    /// Send the text of these claims to the provider although they are due to
+    /// be sealed (in an applied seal plan that has not expired, or opened for a
+    /// re-seal). They are taken first. Without it such a claim is held: it is
+    /// reported, not sent, and does not count towards --limit. A sealed claim
+    /// is never sent.
+    #[arg(long, value_name = "CLAIM_ID", num_args = 1.., conflicts_with = "space")]
+    send_held: Vec<uuid::Uuid>,
 
     /// Fill this registered local embedding space (`embedding_spaces.name`)
     /// instead of the OpenAI columns. Only the local model is used: if it
@@ -131,9 +143,10 @@ async fn run(
 
     // Select both legs before deciding anything: a dry run, or a run with
     // nothing to do, must report both legs and must not need a provider.
-    let claims = ClaimRepository::find_claims_needing_embeddings(pool, viewer, cli.limit)
-        .await
-        .context("find claims needing embeddings")?;
+    let claims =
+        ClaimRepository::find_claims_needing_embeddings(pool, viewer, &cli.send_held, cli.limit)
+            .await
+            .context("find claims needing embeddings")?;
     // The maintenance connection reads every `workflows` row (its row
     // security, migration 183, admits the maintenance role), so this leg
     // needs no viewer.
@@ -147,6 +160,9 @@ async fn run(
             "embed_backfill: {} workflows need goal embeddings",
             workflows.len()
         );
+        let mut held = held_claims(pool, viewer).await?;
+        held.retain(|(claim, _)| !cli.send_held.contains(claim));
+        report_held("embed_backfill", &held);
         return Ok(());
     }
 
@@ -164,11 +180,14 @@ async fn run(
             0
         }
         (Some(provider), false) => {
-            let (written, failed) = backfill_claims(pool, viewer, provider.as_ref(), claims).await;
+            let (written, failed) =
+                backfill_claims(pool, viewer, provider.as_ref(), claims, &cli.send_held).await;
             println!("embed_backfill: {written} claims embedded, {failed} failed");
             failed
         }
     };
+    // After the claims leg: a claim held since the selection is among them.
+    report_held("embed_backfill", &held_claims(pool, viewer).await?);
 
     let wf = match &provider {
         Some(provider) if !workflows.is_empty() => {
@@ -185,6 +204,16 @@ async fn run(
         std::process::exit(2);
     }
     Ok(())
+}
+
+/// The claims owed an embedding that are due to be sealed.
+async fn held_claims(
+    pool: &sqlx::PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+) -> anyhow::Result<Vec<epigraph_db::HeldClaim>> {
+    ClaimRepository::claims_held_for_sealing(pool, viewer)
+        .await
+        .context("list the claims held for a seal")
 }
 
 /// `--space`: fill one local space, claims only.

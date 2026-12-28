@@ -100,6 +100,7 @@ async fn reembed_stores_no_vector_of_a_text_the_claim_no_longer_says(pool: PgPoo
         batch_size: 10,
         embedding_provider: provider,
         checkpoint_path: None,
+        send_held: Vec::new(),
     };
 
     let provider = ChangingProvider::new(&pool, 3072, edit(edited));
@@ -126,7 +127,7 @@ async fn backfill_one(pool: &PgPool, change: impl Fn(Uuid) -> String) -> (Uuid, 
     let claim = fixture::seed_public_claim(pool, agent, "mid-call backfill").await;
     let provider = ChangingProvider::new(pool, 1536, change(claim));
     let rows = vec![(claim, String::new())];
-    let counts = backfill_claims(pool, &viewer, &provider, rows).await;
+    let counts = backfill_claims(pool, &viewer, &provider, rows, &[]).await;
     drop(scoped);
     (claim, counts)
 }

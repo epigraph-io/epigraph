@@ -105,7 +105,8 @@ use std::path::{Path, PathBuf};
 ///
 /// Three categories, all reviewed:
 ///
-/// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`,
+/// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`
+///   and what it holds back (`claims_held_for_sealing`),
 ///   its per-space form `find_claims_missing`, `list_claim_ids`, `claim_theme`'s `assign_unthemed_batch`. A `Scoped`
 ///   viewer here is not safer, it is WRONG: the enumerator would silently skip
 ///   every other tenant's rows, leaving them unembedded or their beliefs stale
@@ -125,6 +126,7 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // author record, which `IngestAuthorRepository::publicly_recorded_conn`
     // splices; only the link the definer wrote is returned.
     ("agent.rs", "link_conn"),
+    ("claim.rs", "claims_held_for_sealing"),
     ("claim.rs", "find_claims_needing_embeddings"),
     // Its per-space form (backlog a05fa2ba): same population, same reason.
     ("claim_embedding.rs", "find_claims_missing"),
@@ -5892,10 +5894,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          leaking. SCOPE: \
          conversion shard 6 widened the executor only. The SQL, its single bind and the \
          projected row shape are unchanged and were not re-derived here. REACH IS WIDER THAN \
-         MOTIVATION: other production call sites -- the `method_search`, `experiment` and \
-         `protocol_gen` binaries in `epigraph-cli`, and \
-         `epigraph-api/src/routes/experiment_loop.rs` -- still pass `&PgPool`, which satisfies \
-         `E: PgExecutor<'e>`, and none was edited.",
+         MOTIVATION: the `method_search`, `experiment` and `protocol_gen` binaries in \
+         `epigraph-cli` read on a connection stamped with the agent they run as, and \
+         `epigraph-api/src/routes/experiment_loop.rs` reads through it too.",
     ),
     (
         "method.rs",
@@ -7687,6 +7688,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "claim.rs",
         "find_claims_needing_embeddings",
+        &["sqlx::query_as(dynamic).fetch_all"],
+    ),
+    // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
+    (
+        "claim.rs",
+        "claims_held_for_sealing",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
     // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
