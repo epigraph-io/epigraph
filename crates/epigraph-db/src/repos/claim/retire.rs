@@ -753,16 +753,15 @@ impl ClaimRepository {
                 })
             }
         }
-        // The head's link lock BEFORE the chain's row locks: a link writer
-        // holds the lock in share mode when it writes the head's belief, so a
-        // cascade holding the row and waiting for the lock would deadlock it.
-        // The chain is read again under the row locks; a head that changed in
-        // between gets its lock in `migrate_superseded_edges`.
+        // The link locks BEFORE the chain's row locks: a link writer holds
+        // them in share mode when it writes the head's belief, so a cascade
+        // holding the row and waiting for a lock would deadlock it. The chain is
+        // read again under the row locks; a head that changed in between gets
+        // its lock in `migrate_superseded_edges`.
         if let Ok(chain) = canonical_chain(&mut tx, viewer, new_id, ChainLock::None).await? {
             if let Some(&head) = chain.last() {
                 lock_repoint_destination(&mut tx, head).await?;
-                crate::repos::edge::EdgeRepository::lock_link_endpoint_for_repoint(&mut tx, head)
-                    .await?;
+                lock_links_moved_onto(&mut tx, viewer, old_id, head).await?;
             }
         }
         let chain = match canonical_chain(&mut tx, viewer, new_id, ChainLock::ForShare).await? {
@@ -1153,6 +1152,51 @@ const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility,
                                       WHERE mf.claim_id IN (edges.source_id, edges.target_id) \
                                         AND mf.slot_kind = 'edge' AND mf.slot_id = edges.id \
                                         AND mf.retracted_at IS NULL) AS keys_bba";
+
+/// The link locks of a supersession cascade that moves `old`'s edges onto
+/// `head`: the head's, exclusive, and, SHARED, that of every claim waiting for
+/// review at the other end of one of those edges, all in id order.
+///
+/// The commit of a waiting claim holds its lock exclusively and gives each of
+/// its links its factor; the cascade gives one to each edge it moved
+/// (`ClaimRepository::regenerate_superseded_edge_factors_conn`), except to one
+/// whose end still waits. So of the two the second must see what the first did:
+/// a commit that waited finds the moved edge, and a cascade that waited finds
+/// the claim committed.
+async fn lock_links_moved_onto(
+    conn: &mut sqlx::PgConnection,
+    viewer: &crate::visibility::Viewer,
+    old: Uuid,
+    head: Uuid,
+) -> Result<(), DbError> {
+    use crate::repos::edge::EdgeRepository;
+    let sql = viewer.splice(
+        "SELECT DISTINCT c.id FROM edges e \
+           JOIN claims c ON c.id = CASE WHEN e.source_id = $1 THEN e.target_id \
+                                        ELSE e.source_id END \
+          WHERE (e.source_id = $1 OR e.target_id = $1) \
+            AND e.source_type = 'claim' AND e.target_type = 'claim' \
+            AND e.valid_to IS NULL AND c.candidate_state = 'candidate' \
+            /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */",
+        2,
+    );
+    let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(old);
+    if let Some(g) = viewer.group_bind() {
+        q = q.bind(g);
+    }
+    let mut claims = q.fetch_all(&mut *conn).await?;
+    claims.push(head);
+    claims.sort_unstable();
+    claims.dedup();
+    for claim in claims {
+        if claim == head {
+            EdgeRepository::lock_link_endpoint_for_repoint(&mut *conn, claim).await?;
+        } else {
+            EdgeRepository::lock_link_endpoints_shared(&mut *conn, &[claim]).await?;
+        }
+    }
+    Ok(())
+}
 
 /// The two edge-migration statements of a supersession, unchecked: the
 /// callers ([`ClaimRepository::supersede_conn`],

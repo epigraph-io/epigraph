@@ -9,6 +9,9 @@
 //! carries one edge-slot BBA and one factor, as the same two steps one after
 //! the other leave it.
 //!
+//! The same holds when the link is one a supersession's cascade moves onto the
+//! replacement while the claim at its other end is committed.
+//!
 //! Two more cases pin the order in which a commit takes its locks, by what it
 //! does not hold while it waits.
 //!
@@ -21,8 +24,13 @@ mod fixture;
 use std::future::Future;
 use std::time::Duration;
 
+use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{CandidateStateRepository, EdgeRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{
+    CandidateStateRepository, ClaimRepository, EdgeRepository, ScopedPool, SessionGucMode,
+    SupersedeActor, SupersedeTool,
+};
+use epigraph_engine::admin_cascade::{apply_after_supersede, CascadeCause, CascadeTrigger};
 use epigraph_engine::candidate_review::{commit_claims, commit_edges, ReviewError};
 use epigraph_engine::edge_factor::auto_wire_edge_if_epistemic;
 use sqlx::{PgConnection, PgPool};
@@ -200,6 +208,19 @@ async fn while_waiting<'a, T, F: Future<Output = epigraph_db::ScopedTx<'a>>>(
     second: impl Future<Output = T>,
     then: impl FnOnce(epigraph_db::ScopedTx<'a>) -> F,
 ) -> T {
+    blocked_until(w, case, second, async {
+        then(first).await.commit().await.expect("commit the first");
+    })
+    .await
+}
+
+/// `second` must wait for another session until `release` has run.
+async fn blocked_until<T>(
+    w: &World,
+    case: &str,
+    second: impl Future<Output = T>,
+    release: impl Future<Output = ()>,
+) -> T {
     tokio::pin!(second);
     let blocked = async {
         loop {
@@ -221,9 +242,105 @@ async fn while_waiting<'a, T, F: Future<Output = epigraph_db::ScopedTx<'a>>>(
         _ = &mut second => panic!("{case}: the second did not wait for the first"),
         () = blocked => {}
     }
-    let first = then(first).await;
-    first.commit().await.expect("commit the first");
+    release.await;
     second.await
+}
+
+/// The replacement of a retired claim, whose links the cascade has not moved.
+async fn superseded(w: &World, old: Uuid) -> Uuid {
+    let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+    let (new, _) = ClaimRepository::supersede_act_conn(
+        &mut tx,
+        None,
+        ClaimId::from_uuid(old),
+        &format!("a restatement of {old}"),
+        TruthValue::clamped(0.6),
+        "restated",
+        SupersedeActor::new(w.author, SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("the supersede act");
+    tx.commit().await.expect("commit the act");
+    new
+}
+
+/// A claim that waits for review is committed while the cascade moves its link
+/// from a superseded claim onto the replacement: whichever comes first, the
+/// moved link has its factor once, and its mass function when the commit found
+/// it at the replacement.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_the_cascade_moves_from_a_claim_being_committed_is_wired_once(pool: PgPool) {
+    let w = world(pool).await;
+    let maintenance = fixture::downgraded_pool(&w.pool, "epigraph_maintenance").await;
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    for (into_old, commit_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("into the old claim: {into_old}, commit first: {commit_first}");
+        let waiting = w.claim("candidate").await;
+        let old = w.claim("committed").await;
+        let (source, target) = if into_old {
+            (waiting, old)
+        } else {
+            (old, waiting)
+        };
+        let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+        let edge = w.link(&mut tx, Writer::CreateOrGet, source, target).await;
+        tx.commit().await.expect("commit the link");
+        let new = superseded(&w, old).await;
+        let target = if into_old { new } else { target };
+
+        let mut conn = maintenance.acquire().await.expect("acquire maintenance");
+        if commit_first {
+            let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+            w.commit_claim(&mut first, waiting).await;
+            let trigger = CascadeTrigger::new(
+                CascadeCause::Supersede,
+                Some(w.author),
+                None,
+                old,
+                Some(new),
+            );
+            let cascade = apply_after_supersede(&mut conn, &bypass, &w.viewer, &trigger, old, new);
+            let (_, report) = waits_for(&w, &case, first, cascade).await;
+            assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
+        } else {
+            // The cascade's first transaction: the move, and the factors of
+            // what it moved.
+            let mut cascade = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            let (moved, _) = ClaimRepository::migrate_superseded_edges_to_head_conn(
+                &mut cascade,
+                &bypass,
+                old,
+                new,
+            )
+            .await
+            .expect("move the links");
+            let moved: Vec<Uuid> = moved
+                .retargeted
+                .iter()
+                .chain(&moved.resourced)
+                .copied()
+                .collect();
+            assert_eq!(moved, [edge], "PREMISE: {case}");
+            ClaimRepository::regenerate_superseded_edge_factors_conn(&mut cascade, new, &moved)
+                .await
+                .expect("the moved links' factors");
+            let commit = async {
+                let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+                w.commit_claim(&mut tx, waiting).await;
+                tx.commit().await.expect("commit the claim");
+            };
+            blocked_until(&w, &case, commit, async {
+                cascade.commit().await.expect("commit the cascade");
+            })
+            .await;
+        }
+        let (bbas, factors) = w.wired(edge, target).await;
+        assert_eq!(factors, 1, "{case}");
+        // A commit that came first wrote no mass: a retired claim takes none.
+        if into_old && !commit_first {
+            assert_eq!(bbas, 1, "{case}");
+        }
+    }
 }
 
 /// Lock one row, or fail at once if another session holds it.

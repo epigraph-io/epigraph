@@ -2869,6 +2869,7 @@ async fn walk_document(
     //
     // A converged claim that is waiting for review (migration 417) stays a
     // candidate and is never given belief here; it is reported.
+    lock_waiting_link_ends(&mut tx, viewer, &plan.edges, &id_map, &converged_ids).await?;
     let mut waiting_candidates =
         waiting_candidates_of(&mut tx, viewer, &converged_ids, &[]).await?;
     converged_atoms.retain(|a| {
@@ -3216,6 +3217,57 @@ async fn walk_document(
         waiting_candidates,
         refused_source_links,
     })
+}
+
+/// Before a walk writes the links of `edges`: the shared half of the per-claim
+/// link lock on each of their ends that is waiting for review, of the claims in
+/// `converged`, to the end of the walk.
+///
+/// The commit of a waiting claim holds that lock exclusively and gives the
+/// claim's links their factors (`CandidateStateRepository::lock_claims_for_commit`).
+/// So a commit that comes second finds the walk's links; after one that came
+/// first the walk, which reads the states again, finds the claim committed and
+/// wires its links itself. `decomposes_to` carries no belief, so a claim that
+/// only that edge reaches is not locked.
+async fn lock_waiting_link_ends(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    edges: &[epigraph_ingest::common::plan::PlannedEdge],
+    id_map: &HashMap<Uuid, Uuid>,
+    converged: &[Uuid],
+) -> Result<(), ServiceError> {
+    let ends: HashSet<Uuid> = edges
+        .iter()
+        .filter(|e| {
+            e.source_type == "claim"
+                && e.target_type == "claim"
+                && e.relationship != "decomposes_to"
+        })
+        .flat_map(|e| [e.source_id, e.target_id])
+        .filter_map(|planned| id_map.get(&planned).copied())
+        .collect();
+    let converged: Vec<Uuid> = converged
+        .iter()
+        .copied()
+        .filter(|id| ends.contains(id))
+        .collect();
+    if converged.is_empty() {
+        return Ok(());
+    }
+    let waiting: Vec<Uuid> = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut *conn,
+        viewer,
+        &converged,
+        &[],
+    )
+    .await
+    .map_err(internal_error)?
+    .waiting()
+    .map(|(_, id)| id)
+    .collect();
+    EdgeRepository::lock_link_endpoints_shared(conn, &waiting)
+        .await
+        .map_err(internal_error)
 }
 
 /// The candidates waiting for review among the rows a walk converged on, as

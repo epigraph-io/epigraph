@@ -1636,6 +1636,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "PaperRepository::get_or_create_stored",
         ],
     ),
+    // `EdgeRepository::lock_link_endpoints_shared`, advisory locks keyed by the
+    // waiting claims the walk converged on and read under the viewer: they
+    // answer nothing.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "lock_waiting_link_ends",
+        &["EdgeRepository::lock_link_endpoints_shared"],
+    ),
     // stamped: `EdgeRepository::is_in_force` on an edge the walk just wrote or
     // found on its own stamped transaction (`edges` under its row security); a
     // yes or no that decides only whether to wire the edge's factor. The read of

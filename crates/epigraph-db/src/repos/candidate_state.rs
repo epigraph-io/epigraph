@@ -269,8 +269,10 @@ impl CandidateStateRepository {
     ///    [`Self::lock_edges_for_commit`] and [`Self::edge_wire_blocked`]. So of
     ///    a claim's commit and a link's the second starts after the first has
     ///    ended: exactly one of them finds the link with both its rows committed
-    ///    and wires it. (The document ingest's walks take no link lock before
-    ///    their INSERT, so this does not hold for a link they write.)
+    ///    and wires it. A document ingest's walk holds it shared on the claims
+    ///    it found waiting, before its first link, and so does the cascade that
+    ///    moves a superseded claim's links, on the waiting claims at their other
+    ///    ends.
     /// 2. The claims' rows and the targets their links wire, in one id order,
     ///    before any edge row (`MassFunctionRepository::lock_claim_for_refold`
     ///    states the order). The commits of a link's two ends, whose factor

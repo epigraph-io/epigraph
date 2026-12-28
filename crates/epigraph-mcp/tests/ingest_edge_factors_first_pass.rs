@@ -779,6 +779,140 @@ async fn a_re_ingest_counts_the_factors_its_own_writes_outdate(pool: PgPool) {
     }
 }
 
+/// The edge from the atom `source` to `target`: its edge-slot BBAs and its
+/// factors.
+async fn wired_once(pool: &PgPool, source: Uuid, target: Uuid) -> (i64, i64) {
+    let edge = edge_between(pool, source, target).await;
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM mass_functions \
+                  WHERE slot_kind = 'edge' AND slot_id = $1 AND claim_id = $2), \
+                (SELECT count(*) FROM factors WHERE properties->>'source_edge_id' = $1::text)",
+    )
+    .bind(edge)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .expect("read the wiring")
+}
+
+/// Wait until a session of this database waits for a lock, or fail when
+/// `other` ends first.
+async fn until_blocked<T>(pool: &PgPool, other: &tokio::task::JoinHandle<T>, case: &str) {
+    for _ in 0..600 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the waits");
+        if waiting {
+            return;
+        }
+        assert!(!other.is_finished(), "{case}: it did not wait");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{case}: nothing waits");
+}
+
+/// A document repeats a claim that waits for review, and the claim is committed
+/// while the document's walk is open: whichever comes first, the document's
+/// link has its factor and its mass function once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_of_a_claim_committed_during_the_ingest_is_wired_once(pool: PgPool) {
+    const GATE: i64 = 243_243;
+    let server = make_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION test_hold_walk() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock({GATE}); RETURN NEW; END $$; \
+         CREATE TRIGGER test_hold_walk AFTER INSERT ON edges \
+         FOR EACH ROW WHEN (NEW.relationship = 'supports') EXECUTE FUNCTION test_hold_walk()"
+    ))
+    .execute(&pool)
+    .await
+    .expect("test gate");
+
+    for (waits, walk_first) in [('A', true), ('A', false), ('B', true), ('B', false)] {
+        let case = format!("atom {waits} waits, walk first: {walk_first}");
+        let tag = format!("commit{waits}{walk_first}");
+        ingest(&server, &public, &document(&tag, &[])).await;
+        let [a, b, _, _] = ids_of(&pool, &tag).await;
+        let waiting = if waits == 'A' { a } else { b };
+        // The state machine only goes the other way (417).
+        sqlx::raw_sql(&format!(
+            "BEGIN; SET LOCAL session_replication_role = replica; \
+             UPDATE claims SET candidate_state = 'candidate' WHERE id = '{waiting}'; COMMIT"
+        ))
+        .execute(&pool)
+        .await
+        .expect("stage the claim");
+        let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+            .bind(waiting)
+            .fetch_one(&pool)
+            .await
+            .expect("the author");
+        let reviewer = epigraph_db::visibility::Viewer::resolve(&pool, author)
+            .await
+            .expect("reviewer");
+        let doc = document(&tag, &between_atoms(&[('A', 'B')]));
+        let walk = {
+            let (server, pool) = (server.clone(), pool.clone());
+            async move {
+                let viewer = fixture::public_viewer(&pool).await;
+                ingest(&server, &viewer, &doc).await
+            }
+        };
+        let scoped = fixture::scoped_pool(&pool).await;
+        let mut review = scoped.begin_as(&reviewer).await.expect("begin");
+
+        if walk_first {
+            let mut gate = pool.begin().await.expect("gate tx");
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(GATE)
+                .execute(&mut *gate)
+                .await
+                .expect("close the gate");
+            let walk = tokio::spawn(walk);
+            until_blocked(&pool, &walk, &case).await;
+            {
+                let commit = epigraph_engine::candidate_review::commit_claims(
+                    &mut review,
+                    &reviewer,
+                    std::slice::from_ref(&waiting),
+                    None,
+                );
+                tokio::pin!(commit);
+                tokio::select! {
+                    _ = &mut commit => panic!("{case}: the commit did not wait for the walk"),
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                gate.rollback().await.expect("open the gate");
+                assert_eq!(commit.await.expect("commit").decided, [waiting], "{case}");
+            }
+            review.commit().await.expect("commit the review");
+            walk.await.expect("the walk");
+        } else {
+            let done = epigraph_engine::candidate_review::commit_claims(
+                &mut review,
+                &reviewer,
+                &[waiting],
+                None,
+            )
+            .await
+            .expect("commit");
+            assert_eq!(done.decided, [waiting], "{case}");
+            let walk = tokio::spawn(walk);
+            until_blocked(&pool, &walk, &case).await;
+            review.commit().await.expect("commit the review");
+            let response = walk.await.expect("the walk");
+            assert!(response.get("waiting_candidates").is_none(), "{response}");
+            assert_eq!(response["edges_missing_factor"], 0, "{response}");
+        }
+        assert_eq!(wired_once(&pool, a, b).await, (1, 1), "{case}");
+    }
+}
+
 /// Ingest `doc` with the first `INSERT` into `table` that `condition` admits
 /// held by a gate, and return which atoms of `tag` another session finds locked
 /// meanwhile. The ingest then finishes, with no edge left without a factor.

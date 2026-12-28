@@ -7673,14 +7673,23 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "graph_expand_seeds_since_conn",
         &["EdgeRepository::db_now"],
     ),
+    // session: as `edge_wire_blocked` (above): on the head its caller's spliced read admitted
+    // and on the waiting claims its own spliced read returned.
+    (
+        "claim.rs",
+        "lock_links_moved_onto",
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "EdgeRepository::lock_link_endpoints_shared",
+        ],
+    ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
-    // the two locks are advisory or `FOR KEY SHARE`, on that head, and read nothing back.
+    // the lock is `FOR KEY SHARE`, on that head, and reads nothing back.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
         &[
-            "EdgeRepository::lock_link_endpoint_for_repoint",
             "lock_repoint_destination",
             "migrate_superseded_edges",
             "require_privileged_session",
