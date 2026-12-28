@@ -307,7 +307,10 @@ fn variant_of(commit_type: &str) -> String {
 fn the_walkthrough_quotes_only_values_and_limits_the_code_has() {
     let page = read("docs/intro/03-walkthroughs.md");
     let ingest_git = read("crates/epigraph-cli/src/bin/ingest_git.rs");
-    let server = read("crates/epigraph-api/src/boot/start.rs");
+    // The start and the gates it runs; the gates' own tests name variables too.
+    let gates = read("crates/epigraph-api/src/boot.rs");
+    let gates = gates.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+    let server = read("crates/epigraph-api/src/boot/start.rs") + gates;
     let mut wrong = Vec::new();
 
     // Captured packets: methodology, initial truth, confidence.
