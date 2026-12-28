@@ -1307,6 +1307,7 @@ async fn a_paper_is_found_whatever_letter_case_its_doi_is_stored_in(pool: PgPool
         ("10.5555/ghi", "HTTPS://DOI.ORG/10.5555/GHI"),
         ("10.6/AbC", "10.6/abc"),
         ("10.6/dEf", "https://doi.org/10.6/def"),
+        ("https://doi.org/10.6/GhI", "10.6/ghi"),
     ] {
         let paper_id = plain_paper(&pool, stored, "group", to.group).await;
         let before = to.footprint().await;
