@@ -1743,12 +1743,15 @@ async fn a_public_and_a_group_node_of_one_name_both_stay(pool: PgPool) {
 // 5. At the same time
 // ===========================================================================
 
-/// Returns once a session is waiting for a row another transaction holds.
+/// Returns once a session is waiting for a row another transaction holds, or sleeps
+/// between two looks at one (an act, migration 545).
 async fn waiting(pool: &PgPool) {
     loop {
         let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
-              WHERE NOT l.granted AND a.datname = current_database()",
+            "SELECT count(*) FROM pg_stat_activity a \
+              WHERE a.datname = current_database() \
+                AND (a.wait_event = 'PgSleep' \
+                     OR EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted))",
         )
         .fetch_one(pool)
         .await
@@ -1776,6 +1779,21 @@ async fn queued(pool: &PgPool, n: i64) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until a narrowing sleeps between two looks at a claim's row (migration 545).
+async fn asleep(pool: &PgPool) {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event = 'PgSleep' \
+                           AND query LIKE '%epigraph_narrow_claims%')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("pg_stat_activity")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
 
@@ -2410,16 +2428,8 @@ async fn a_narrowing_waits_for_the_share_of_the_author(pool: PgPool) {
     let mut back = tokio::spawn(async move { narrowing(&p, a, &[work], || async {}).await });
     let went_on = tokio::select! {
         r = &mut back => { r.expect("narrow"); true }
-        () = queued(&pool, 2) => false,
+        () = asleep(&pool) => false,
     };
-    let on_claim: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s ON s.pid = l.pid \
-                         WHERE s.datname = current_database() AND l.locktype = 'tuple' \
-                           AND l.relation = 'public.claims'::regclass)",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("pg_locks");
     gate.commit().await.expect("go on");
     let report = share.await.expect("share");
     assert_eq!(outcome(&report, d.node).0, "widened");
@@ -2429,7 +2439,7 @@ async fn a_narrowing_waits_for_the_share_of_the_author(pool: PgPool) {
     assert_eq!(reads(&pool, &[team], "claims", &[work]).await, 0);
     assert_eq!(reads(&pool, &[team], "edges", &[by]).await, 0);
     assert_eq!(reads(&pool, &[team, ga], "edges", &[by]).await, 1);
-    assert!(on_claim, "the narrowing waits for the claim's row");
+    assert!(!went_on, "the narrowing waits for the claim's row");
 }
 
 /// A publicize waits for a narrowing document as well. The author is published;

@@ -248,8 +248,9 @@ struct Raced {
     waited: bool,
 }
 
-/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or is
-/// done; true if it was seen blocked.
+/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or sleeps
+/// between two looks at a claim (an act, migration 545), or is done; true if it was
+/// seen waiting.
 async fn blocked<T>(
     pool: &PgPool,
     task: &tokio::task::JoinHandle<T>,
@@ -258,12 +259,16 @@ async fn blocked<T>(
 ) -> bool {
     let mut waited = false;
     while !task.is_finished() && !waited {
-        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
-            .bind(holder)
-            .bind(waiter)
-            .fetch_one(pool)
-            .await
-            .expect("blocking pids");
+        waited = sqlx::query_scalar(
+            "SELECT $1 = ANY (pg_blocking_pids($2)) \
+                 OR EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE pid = $2 AND wait_event = 'PgSleep')",
+        )
+        .bind(holder)
+        .bind(waiter)
+        .fetch_one(pool)
+        .await
+        .expect("blocking pids");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     waited
@@ -684,8 +689,7 @@ async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPo
         let mut a = session(&pool, q.agent).await;
         let mut b = session(&pool, owner.agent).await;
         let mut c = session(&pool, p.agent).await;
-        let (pid_a, pid_b) = (backend(&mut a).await, backend(&mut b).await);
-        let pid_c = backend(&mut c).await;
+        let (pid_a, pid_c) = (backend(&mut a).await, backend(&mut c).await);
         a.execute("BEGIN").await.expect("begin");
         run(&mut a, &Act::Evidence(joined))
             .await
@@ -708,7 +712,14 @@ async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPo
         let said = run(&mut b, &Act::Narrow(vec![late], "group")).await;
         assert_eq!(said.expect("narrow the late claim"), ["narrowed"]);
         a.execute("COMMIT").await.expect("commit");
-        let waited = blocked(&pool, &task, pid_c, pid_b).await;
+        let answered = async {
+            while !task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(3), answered)
+            .await
+            .is_err();
         b.execute("COMMIT").await.expect("commit");
         let said = task.await.expect("the share");
         let (is, meet) = edge_and_meet(&pool, e).await;

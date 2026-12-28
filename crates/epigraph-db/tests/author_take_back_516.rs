@@ -1422,7 +1422,10 @@ async fn somebody_waits(pool: &PgPool, on_edges: bool) {
                              WHERE s.datname = current_database() AND NOT l.granted \
                                AND CASE WHEN $1 THEN l.locktype = 'relation' \
                                              AND l.relation = 'public.edges'::regclass \
-                                        ELSE l.locktype = 'transactionid' END)",
+                                        ELSE l.locktype = 'transactionid' END) \
+                 OR (NOT $1 AND EXISTS (SELECT 1 FROM pg_stat_activity \
+                                         WHERE datname = current_database() \
+                                           AND wait_event = 'PgSleep'))",
         )
         .bind(on_edges)
         .fetch_one(pool)

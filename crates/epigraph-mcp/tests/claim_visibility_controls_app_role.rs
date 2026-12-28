@@ -1042,11 +1042,14 @@ async fn a_temp_table_planted_by_the_caller_cannot_steer_publicize_or_share(pool
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Waits until some backend is blocked by `holder` (the test's own open
-/// transaction, so nothing else can match), or panics.
+/// transaction, so nothing else can match), or sleeps between two looks at a claim
+/// (an act, migration 545), or panics.
 async fn wait_until_blocked_by(pool: &PgPool, holder: i32) {
     for _ in 0..400 {
         let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 OR (datname = current_database() AND wait_event = 'PgSleep')",
         )
         .bind(holder)
         .fetch_one(pool)

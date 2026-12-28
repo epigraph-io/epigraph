@@ -30,7 +30,8 @@ pub async fn as_victim<T>(pool: &PgPool, claims: [Uuid; 2], act: impl Future<Out
 }
 
 /// [`as_victim`]'s two transactions, for an act that gives way instead (545): the
-/// other one gets both claims without either being aborted.
+/// other one gets both claims without either being aborted. Such an act looks at the
+/// claims again and again, so it waits in `pg_sleep`, for nobody by name.
 pub async fn in_a_circle<T>(pool: &PgPool, claims: [Uuid; 2], act: impl Future<Output = T>) -> T {
     const LOCK: &str = "SELECT id FROM claims WHERE id = $1 FOR UPDATE";
     let (low, high) = (claims[0].min(claims[1]), claims[0].max(claims[1]));
@@ -53,7 +54,8 @@ pub async fn in_a_circle<T>(pool: &PgPool, claims: [Uuid; 2], act: impl Future<O
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
                                  WHERE a.datname = current_database() \
-                                   AND $1 = ANY(pg_blocking_pids(a.pid)))",
+                                   AND ($1 = ANY(pg_blocking_pids(a.pid)) \
+                                        OR a.wait_event = 'PgSleep'))",
             )
             .bind(me)
             .fetch_one(pool)

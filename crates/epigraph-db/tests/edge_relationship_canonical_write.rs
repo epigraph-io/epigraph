@@ -474,15 +474,19 @@ async fn casefold_runbook_folds_legacy_rows_and_its_undo_restores_them(pool: PgP
         .unwrap();
     // A row whose target no longer exists: planted with the reference check
     // off, the state `edges_validate_refs` aborted any UPDATE on before 530.
-    sqlx::query("ALTER TABLE edges DISABLE TRIGGER edges_validate_refs")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "ALTER TABLE edges DISABLE TRIGGER edges_validate_refs, DISABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let dangling = legacy_edge(&pool, c[0], Uuid::new_v4(), "SUPPORTS", none.clone()).await;
-    sqlx::query("ALTER TABLE edges ENABLE TRIGGER edges_validate_refs")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "ALTER TABLE edges ENABLE TRIGGER edges_validate_refs, ENABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let all = [
         supports, matcher, mixed, refutes, already, refines, signed, dangling,

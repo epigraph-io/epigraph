@@ -4056,14 +4056,16 @@ async fn an_act_waits_for_the_replay_without_a_time_limit_and_is_counted(pool: P
     assert_eq!(summary.oldest_unwalked_age_s, None);
 }
 
-/// Wait until `n` backends of this database wait on a lock; panic when `task`
+/// Wait until `n` backends of this database wait on a lock, or sleep between two
+/// looks at a row (what an act does, migration 545); panic when `task`
 /// finishes first or the deadline passes.
 async fn until_waiting<T>(pool: &PgPool, n: i64, task: &tokio::task::JoinHandle<T>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+              WHERE datname = current_database() \
+                AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep') \
                 AND pid <> pg_backend_pid()",
         )
         .fetch_one(pool)

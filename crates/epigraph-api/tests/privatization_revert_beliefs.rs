@@ -141,12 +141,14 @@ async fn wire_stored_link(
     derive(conn, pool, agent, edge, source, target).await;
 }
 
-/// Until a session of this database waits for a lock.
+/// Until a session of this database waits for a lock, or sleeps between two looks at a
+/// row (an act, migration 545).
 async fn someone_waits(pool: &PgPool) {
     for _ in 0..1500 {
         let waits: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+              WHERE datname = current_database() \
+                AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep'))",
         )
         .fetch_one(pool)
         .await
@@ -1036,7 +1038,8 @@ async fn a_revert_locks_what_it_will_refold_before_its_own_claims(pool: PgPool) 
     for _ in 0..200 {
         waits = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+              WHERE datname = current_database() \
+                AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep'))",
         )
         .fetch_one(&pool)
         .await
@@ -1107,13 +1110,14 @@ where
     (revert.await, other.await.expect("the other act"))
 }
 
-/// Wait until `n` sessions of this database wait for a lock.
+/// Wait until `n` sessions of this database wait for a lock or sleep between two looks.
 async fn lock_waiters(pool: &PgPool, n: i64) {
     let mut found = 0;
     for _ in 0..200 {
         found = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+              WHERE datname = current_database() \
+                AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep')",
         )
         .fetch_one(pool)
         .await

@@ -1926,13 +1926,13 @@ async fn verify_skips_the_registry_edge_check_before_migration_258(pool: PgPool)
     );
 }
 
-/// Turn `edges_validate_refs` off or on inside `tx` (harness superuser): the
+/// Turn `edges_validate_refs` and `edges_ends_exist` (544) off or on inside `tx` (harness superuser): the
 /// only way to write or re-stamp an edge whose endpoint no longer exists, the
 /// shape a deleted endpoint leaves behind.
 async fn set_ref_check(tx: &mut sqlx::PgConnection, on: bool) {
     let verb = if on { "ENABLE" } else { "DISABLE" };
     sqlx::query(&format!(
-        "ALTER TABLE edges {verb} TRIGGER edges_validate_refs"
+        "ALTER TABLE edges {verb} TRIGGER edges_validate_refs, {verb} TRIGGER edges_ends_exist"
     ))
     .execute(tx)
     .await

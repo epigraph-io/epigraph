@@ -1381,11 +1381,13 @@ async fn a_share_waits_for_the_row_before_it_holds_a_claim(pool: PgPool) {
     }
 }
 
-/// The backends of this database waiting for a lock another one holds.
+/// The backends of this database waiting for a lock another one holds, or asleep
+/// between two looks at a row (migration 545).
 async fn waiting(pool: &PgPool) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM pg_stat_activity \
-          WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+          WHERE datname = current_database() \
+            AND (cardinality(pg_blocking_pids(pid)) > 0 OR wait_event = 'PgSleep')",
     )
     .fetch_one(pool)
     .await
