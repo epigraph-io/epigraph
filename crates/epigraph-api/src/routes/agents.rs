@@ -316,6 +316,32 @@ pub async fn create_agent(
         }
     };
 
+    // A key computed from the name or ORCID this agent is registered under
+    // proves nothing: anyone can compute it. Refused before any lookup, so the
+    // answer is the same whether or not an agent holds the key.
+    if !seed_derived
+        && [
+            request.display_name.clone(),
+            request.display_name.as_ref().map(|n| format!("org:{n}")),
+        ]
+        .iter()
+        .any(|name| {
+            epigraph_db::repos::agent_lookup::derived_key_evidence(
+                &public_key,
+                name.as_deref(),
+                request.orcid.as_deref(),
+            ) != (false, false)
+        })
+    {
+        return Err(ApiError::ValidationError {
+            field: "public_key".to_string(),
+            reason: "this public key is derived from the agent's own name or ORCID, so anyone can \
+                     compute it; register the agent under a key of its own, or declare key_kind \
+                     `seed-derived`"
+                .to_string(),
+        });
+    }
+
     if seed_derived {
         check_key_kind_proof(
             &public_key,
