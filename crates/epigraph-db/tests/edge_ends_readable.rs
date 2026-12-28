@@ -1,0 +1,438 @@
+//! An edge is read only by a viewer who can read the edge AND both of its
+//! ends, whatever tenancy the edge row itself carries.
+//!
+//! # The instrument
+//!
+//! `#[sqlx::test]` hands out a SUPERUSER pool, which bypasses row security, so
+//! the predicate `Viewer::splice` renders is the only control here. Every edge
+//! is public and written with triggers off, so nothing but the end checks can
+//! hide it. One test repeats the reads on the application role, and
+//! `epigraph-api/tests/edge_ends_readable_http.rs` covers the handlers.
+//!
+//! # One type at a time
+//!
+//! Each entity type is read from its own table, so each gets its own row the
+//! viewer cannot read, one private to the viewer's own group and one public,
+//! at either end of the edge.
+
+mod viewer_fixture;
+
+use std::collections::BTreeSet;
+
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{EdgeEnd, EdgeRepository, EdgeRow, IncidentEdges, ScopedPool, SessionGucMode};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+use viewer_fixture::{
+    bypass, database_url_for, seed_agent_with_group, seed_public_claim, world_group,
+};
+
+/// `(type, insert)`: `$1` the row's id, `$2` a claim, `$3` an agent, `$4` and
+/// `$5` the row's visibility and owner group.
+const NODES: &[(&str, &str)] = &[
+    (
+        "claim",
+        "INSERT INTO claims (id, content, content_hash, agent_id, visibility, owner_group_id) \
+         SELECT $1, $1::text, sha256($1::text::bytea), $3, $4, $5 WHERE $2::uuid IS NOT NULL",
+    ),
+    (
+        "evidence",
+        "INSERT INTO evidence (id, claim_id, evidence_type, content_hash, visibility, owner_group_id) \
+         SELECT $1, $2, 'document', sha256($1::text::bytea), $4, $5 WHERE $3::uuid IS NOT NULL",
+    ),
+    (
+        "trace",
+        "INSERT INTO reasoning_traces (id, claim_id, reasoning_type, confidence, explanation, visibility, owner_group_id) \
+         SELECT $1, $2, 'deductive', 0.5, 'x', $4, $5 WHERE $3::uuid IS NOT NULL",
+    ),
+    (
+        "paper",
+        "INSERT INTO papers (id, doi, visibility, owner_group_id) \
+         SELECT $1, $1::text, $4, $5 WHERE num_nulls($2::uuid, $3::uuid) = 0",
+    ),
+    (
+        "workflow",
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id) \
+         SELECT $1, $1::text, 'g', $4, $5 WHERE num_nulls($2::uuid, $3::uuid) = 0",
+    ),
+    (
+        "frame",
+        "INSERT INTO frames (id, name, hypotheses, visibility, owner_group_id) \
+         SELECT $1, $1::text, ARRAY['a','b'], $4, $5 WHERE num_nulls($2::uuid, $3::uuid) = 0",
+    ),
+    (
+        "context",
+        "INSERT INTO contexts (id, name, context_type, visibility, owner_group_id) \
+         SELECT $1, $1::text, 'domain', $4, $5 WHERE num_nulls($2::uuid, $3::uuid) = 0",
+    ),
+    (
+        "perspective",
+        "INSERT INTO perspectives (id, name, visibility, owner_group_id) \
+         SELECT $1, $1::text, $4, $5 WHERE num_nulls($2::uuid, $3::uuid) = 0",
+    ),
+    (
+        "community",
+        "INSERT INTO communities (id, name, visibility, owner_group_id) \
+         SELECT $1, $1::text, $4, $5 WHERE num_nulls($2::uuid, $3::uuid) = 0",
+    ),
+    (
+        "experiment",
+        "INSERT INTO experiments (id, hypothesis_id, created_by, visibility, owner_group_id) VALUES ($1, $2, $3, $4, $5)",
+    ),
+    (
+        "experiment_result",
+        "INSERT INTO experiment_results (id, experiment_id, data_source, visibility, owner_group_id) \
+         SELECT $1, $2, 'manual', $4, $5 WHERE $3::uuid IS NOT NULL",
+    ),
+    (
+        "analysis",
+        "INSERT INTO analyses (id, analysis_type, method_description, agent_id, visibility, owner_group_id) \
+         SELECT $1, 't', 'm', $3, $4, $5 WHERE $2::uuid IS NOT NULL",
+    ),
+    (
+        "agent",
+        "INSERT INTO agents (id, public_key, key_kind) \
+         SELECT $1, sha256($1::text::bytea), 'seed-derived' WHERE num_nulls($2::uuid, $3::uuid, $4::text, $5::uuid) = 0",
+    ),
+];
+
+struct Cast {
+    viewer: Viewer,
+    agent: Uuid,
+    mine: Uuid,
+    theirs: Uuid,
+    world: Uuid,
+    hub: Uuid,
+}
+
+async fn cast(pool: &PgPool) -> Cast {
+    let (agent, mine) = seed_agent_with_group(pool, "eer-mine").await;
+    let (_, theirs) = seed_agent_with_group(pool, "eer-theirs").await;
+    Cast {
+        viewer: Viewer::resolve(pool, agent).await.expect("resolve"),
+        agent,
+        mine,
+        theirs,
+        world: world_group(pool).await,
+        hub: seed_public_claim(pool, agent, "eer hub").await,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Who {
+    Public,
+    Mine,
+    Theirs,
+}
+
+impl Cast {
+    /// A `kind` row readable by `who`, written with triggers off so that no
+    /// inheritance rule restamps it, and read back.
+    async fn node(&self, pool: &PgPool, kind: &str, who: Who) -> Uuid {
+        let (_, insert) = NODES
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .unwrap_or_else(|| panic!("no fixture row for entity type {kind}"));
+        let id = Uuid::new_v4();
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .expect("triggers off");
+        let (visibility, group) = match who {
+            Who::Public => ("public", self.world),
+            Who::Mine => ("group", self.mine),
+            Who::Theirs => ("group", self.theirs),
+        };
+        let made = sqlx::query(insert)
+            .bind(id)
+            .bind(self.hub)
+            .bind(self.agent)
+            .bind(visibility)
+            .bind(group)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("seed {kind}: {e}"));
+        assert_eq!(made.rows_affected(), 1, "seed {kind}");
+        // An agent has no visibility of its own: a scope, or none.
+        if kind == "agent" && who != Who::Public {
+            sqlx::query(
+                "UPDATE agents SET scope_group_id = $2, \
+                        scoped_name_key = sha256($1::text::bytea) WHERE id = $1",
+            )
+            .bind(id)
+            .bind(group)
+            .execute(&mut *tx)
+            .await
+            .expect("scope the agent");
+        }
+        tx.commit().await.expect("commit");
+        id
+    }
+
+    /// A public edge, written with triggers off; `retired` closes its window.
+    async fn edge(
+        &self,
+        pool: &PgPool,
+        source: (Uuid, &str),
+        target: (Uuid, &str),
+        retired: bool,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .expect("triggers off");
+        sqlx::query(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                                visibility, owner_group_id, valid_to) \
+             VALUES ($1, $2, $3, $4, $5, 'relates_to', 'public', $6, \
+                     CASE WHEN $7 THEN now() - interval '1 hour' END)",
+        )
+        .bind(id)
+        .bind(source.0)
+        .bind(source.1)
+        .bind(target.0)
+        .bind(target.1)
+        .bind(self.world)
+        .bind(retired)
+        .execute(&mut *tx)
+        .await
+        .expect("seed edge");
+        tx.commit().await.expect("commit");
+        id
+    }
+}
+
+fn ids(rows: Vec<EdgeRow>) -> BTreeSet<Uuid> {
+    rows.into_iter().map(|r| r.id).collect()
+}
+
+/// Which of the edge reads show `edge` between `(source, target)`, by name.
+/// Each is asked in the way that can only miss the edge if it hides it.
+async fn shown_by(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    edge: Uuid,
+    source: (Uuid, &str),
+    target: (Uuid, &str),
+) -> Vec<&'static str> {
+    let mut by = Vec::new();
+    let listed = EdgeRepository::list_filtered(
+        &mut *conn,
+        viewer,
+        Some(source.0),
+        Some(target.0),
+        None,
+        None,
+        None,
+        10,
+    )
+    .await
+    .expect("list_filtered");
+    if ids(listed).contains(&edge) {
+        by.push("list_filtered");
+    }
+    if ids(EdgeRepository::list_all(&mut *conn, viewer, 10_000)
+        .await
+        .expect("list_all"))
+    .contains(&edge)
+    {
+        by.push("list_all");
+    }
+    if EdgeRepository::get_visible(&mut *conn, viewer, edge)
+        .await
+        .expect("get_visible")
+        .is_some()
+    {
+        by.push("get_visible");
+    }
+    if EdgeRepository::visible_to(&mut *conn, viewer, edge)
+        .await
+        .expect("visible_to")
+    {
+        by.push("visible_to");
+    }
+    if EdgeRepository::refusal_for(&mut *conn, viewer, edge)
+        .await
+        .expect("refusal_for")
+        .is_some()
+    {
+        by.push("refusal_for");
+    }
+    for (name, node, end) in [
+        ("incident_page(source)", source, EdgeEnd::Source),
+        ("incident_page(target)", target, EdgeEnd::Target),
+    ] {
+        let of = IncidentEdges {
+            node_id: node.0,
+            node_type: node.1,
+            end,
+            relationship: None,
+        };
+        let page = EdgeRepository::incident_page(&mut *conn, viewer, &of, None, 1000)
+            .await
+            .expect("incident_page");
+        if ids(page).contains(&edge) {
+            by.push(name);
+        }
+    }
+    by
+}
+
+const EVERY_READ: [&str; 7] = [
+    "list_filtered",
+    "list_all",
+    "get_visible",
+    "visible_to",
+    "refusal_for",
+    "incident_page(source)",
+    "incident_page(target)",
+];
+
+/// For every entity type with a tenancy of its own, at either end: a public
+/// edge onto a row of another group is read by nobody outside it, and one onto
+/// a public row or a row of the viewer's group is read as before. `conn` reads.
+async fn check_every_type(pool: &PgPool, c: &Cast, conn: &mut PgConnection) {
+    let hub = (c.hub, "claim");
+    let mut wrong = Vec::new();
+    for (kind, _) in NODES {
+        for who in [Who::Theirs, Who::Mine, Who::Public] {
+            let node = (c.node(pool, kind, who).await, *kind);
+            for (source, target) in [(node, hub), (hub, node)] {
+                let edge = c.edge(pool, source, target, false).await;
+                let by = shown_by(&mut *conn, &c.viewer, edge, source, target).await;
+                let want: &[&str] = if who == Who::Theirs { &[] } else { &EVERY_READ };
+                if by != want {
+                    wrong.push(format!(
+                        "{} -> {} ({who:?} {kind}): shown by {by:?}",
+                        source.1, target.1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// On the harness's superuser, where only the reads' own checks can hide.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_is_shown_only_when_both_ends_are_readable(pool: PgPool) {
+    let c = cast(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    check_every_type(&pool, &c, &mut conn).await;
+}
+
+/// On the application role, whose grants and row policies the end checks read
+/// through: no type's readable row is lost to them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_application_role_is_shown_the_same_edges(pool: PgPool) {
+    let c = cast(&pool).await;
+    let url = database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let mut read = scoped.read_as(&c.viewer).await.expect("read_as");
+    check_every_type(&pool, &c, &mut read).await;
+}
+
+/// The types above are the ones the database gives a tenancy: every type
+/// `epigraph_node_tenancy` reads, and `trace`, whose table carries the columns.
+/// A type added there needs an arm in the edge reads and a row in `NODES`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_type_with_a_tenancy_has_a_row_here(pool: PgPool) {
+    let body: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc WHERE oid = 'public.epigraph_node_tenancy(uuid,text)'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the function");
+    let mut want: BTreeSet<String> = body
+        .split("p_type = '")
+        .skip(1)
+        .filter_map(|s| s.split('\'').next().map(str::to_string))
+        .collect();
+    assert!(want.contains("claim"), "CALIBRATION: parsed {want:?}");
+    want.insert("trace".to_string());
+    let have: BTreeSet<String> = NODES.iter().map(|(k, _)| (*k).to_string()).collect();
+    assert_eq!(have, want);
+}
+
+/// A type with no tenancy of its own hides nothing, and an edge onto a row
+/// that is gone is not shown: nobody can read that end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_untenanted_end_is_readable_and_a_missing_one_is_not(pool: PgPool) {
+    let c = cast(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let hub = (c.hub, "claim");
+    let span = (Uuid::new_v4(), "span");
+    let e = c.edge(&pool, hub, span, false).await;
+    assert_eq!(
+        shown_by(&mut conn, &c.viewer, e, hub, span).await,
+        EVERY_READ,
+        "an end of an untenanted type"
+    );
+    let gone = (Uuid::new_v4(), "claim");
+    let e = c.edge(&pool, hub, gone, false).await;
+    assert_eq!(
+        shown_by(&mut conn, &c.viewer, e, hub, gone).await,
+        Vec::<&str>::new(),
+        "an end with no row"
+    );
+}
+
+/// The two answers `get_neighborhood` gives beside its page follow the same
+/// rule: the count of retired edges, and the node's types.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_retired_count_and_the_node_types_follow_the_ends(pool: PgPool) {
+    let c = cast(&pool).await;
+    let hub = (c.hub, "claim");
+    let theirs = (c.node(&pool, "paper", Who::Theirs).await, "paper");
+    let mine = (c.node(&pool, "paper", Who::Mine).await, "paper");
+    let now = EdgeRepository::db_now(&pool).await.expect("db_now");
+    for (end, edges) in [
+        (EdgeEnd::Source, [(hub, theirs), (hub, mine)]),
+        (EdgeEnd::Target, [(theirs, hub), (mine, hub)]),
+    ] {
+        for (source, target) in edges {
+            c.edge(&pool, source, target, true).await;
+        }
+        let of = IncidentEdges {
+            node_id: c.hub,
+            node_type: "claim",
+            end,
+            relationship: None,
+        };
+        assert_eq!(
+            EdgeRepository::count_retired_incident(&pool, &c.viewer, &of, now)
+                .await
+                .expect("count_retired_incident"),
+            1,
+            "{end:?}: only the edge whose other end is readable"
+        );
+    }
+    let types = |id| EdgeRepository::endpoint_types(&pool, &c.viewer, id);
+    assert_eq!(types(mine.0).await.expect("types"), ["paper"]);
+    assert!(types(theirs.0).await.expect("types").is_empty());
+}
+
+/// A maintenance read is not narrowed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unrestricted_viewer_reads_every_edge(pool: PgPool) {
+    let c = cast(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let (_scoped, unrestricted) = bypass(&pool).await;
+    let hub = (c.hub, "claim");
+    for far in [
+        (c.node(&pool, "claim", Who::Theirs).await, "claim"),
+        (Uuid::new_v4(), "claim"),
+    ] {
+        let e = c.edge(&pool, hub, far, false).await;
+        assert_eq!(
+            shown_by(&mut conn, &unrestricted, e, hub, far).await,
+            EVERY_READ
+        );
+    }
+}

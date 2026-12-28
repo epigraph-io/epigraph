@@ -2225,10 +2225,8 @@ pub async fn list_edges(
     // agent (on this stamped connection; spec 7 rows E2 / E3, review 2).
     epigraph_db::AgentDisclosureRepository::redact_authored_edges(&mut read, &mut rows).await?;
 
-    // No endpoint re-check. `list_filtered` is spliced with `&viewer`, and
-    // PR-13 made an edge's own tenancy the MEET of its two endpoints, so an
-    // edge touching a claim this viewer cannot read is already absent from
-    // `rows` — enforced by the database rather than re-derived per row here.
+    // No endpoint re-check here: `list_filtered` returns an edge only when the
+    // viewer can read the edge and both of its ends.
     let edge_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
         &mut read,
@@ -2400,9 +2398,9 @@ pub async fn claim_neighborhood(
     // As in `list_edges`: no `authored` edge keeps a spelling of a name.
     epigraph_db::AgentDisclosureRepository::redact_authored_edges(&mut read, &mut unique).await?;
 
-    // Every `incident_page` above was spliced with `&viewer`, so an edge onto
-    // an unreadable claim never entered `unique`
-    // and there is no second population to subtract.
+    // `incident_page` returns an edge only when the viewer can read the edge
+    // and both of its ends, so an edge onto an unreadable node never entered
+    // `unique` and there is no second population to subtract.
     let edge_ids: Vec<Uuid> = unique.iter().map(|row| row.id).collect();
     let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
         &mut read,
