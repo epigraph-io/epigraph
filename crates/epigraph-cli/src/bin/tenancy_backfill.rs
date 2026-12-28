@@ -3586,6 +3586,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `groups`; under a non-member owner it returns NULL and the gauge shows
     // -1, not measured (no request is affected).
     ("epigraph_groups_reseal_overdue", 504),
+    // 544: makes a change of a row's owner or visibility wait for the links
+    // being written to that row. Under a non-member owner the row can be hidden
+    // from it by row security: it locks nothing and raises nothing (fails OPEN,
+    // silently: such a link can keep the audience its end had before).
+    ("epigraph_audience_change_waits_for_links", 544),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -6689,6 +6694,15 @@ mod definer_register_tests {
         "epigraph_workflow_plan_claims",
         // 517: the same for a paper merge, read by 406's revert definer.
         "epigraph_paper_merge_reasons",
+        // 544: the lock on a link's ends, taken inside `epigraph_edges_tenancy`
+        // (registered above), and the trigger that asks whether the session that
+        // makes a private link public is a privileged one, which is its purpose.
+        "epigraph_lock_edge_ends",
+        "epigraph_edges_no_widening",
+        // 545: the locks of the acts that change who reads a claim. Called by
+        // those definers and by a maintenance session; no other role holds EXECUTE.
+        "epigraph_lock_claims_for_audience_change",
+        "epigraph_lock_claims_for_narrowing",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
@@ -7880,6 +7894,8 @@ mod definer_register_tests {
         "epigraph_sealed_claim_owner_guard",
         // 488: the community-membership trigger that clears stale folds.
         "epigraph_community_member_clear_folds",
+        // 544: the lock of a change of a row's audience against its links.
+        "epigraph_audience_change_waits_for_links",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

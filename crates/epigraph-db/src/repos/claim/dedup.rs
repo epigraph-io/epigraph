@@ -1496,6 +1496,12 @@ async fn mark_duplicate_act(
         // canonical (`repair_marked_duplicate`).
         return Err(DbError::waiting_candidate("claim", dup_uuid));
     }
+    // Before the first of the duplicate's links is touched.
+    crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(
+        &mut *conn,
+        &[dup_uuid, canon_uuid],
+    )
+    .await?;
     // Null both embedding columns in the same statement as is_current=false
     // so the CHECK constraint chk_deprecated_no_embedding (migration 052)
     // is not violated mid-transaction. Dropping it from semantic search is
@@ -2573,6 +2579,11 @@ async fn reverse_marked_duplicate(
     let recorded_tenancy = |id: Uuid| record.edge_tenancy.iter().find(|t| t.id == id);
     // Asked before the edges move back, while the canonical is still an
     // endpoint and explains the group the mark's re-point gave them.
+    crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(
+        &mut *conn,
+        &[chain.as_slice(), &[dup_uuid]].concat(),
+    )
+    .await?;
     let on_canonical: Vec<Uuid> = sqlx::query_scalar(
         r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
          SELECT id FROM edges

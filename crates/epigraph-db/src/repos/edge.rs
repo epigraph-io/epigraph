@@ -643,6 +643,43 @@ impl EdgeRepository {
         Ok(())
     }
 
+    /// The claims that `claims`' links in force name at either end (an evidence
+    /// end's claim with them), and `claims` themselves, locked `FOR KEY SHARE` in
+    /// id order. For a writer that is about to re-point those links: the tenancy
+    /// trigger locks the ends of each link after the link's own row (544), and an
+    /// act that changes who reads one of the claims holds the claim before it
+    /// writes its links. Taken here first, the two wait for each other instead of
+    /// deadlocking.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_claims_of_links_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"-- VISIBILITY-EXEMPT: WRITE path (locks); it returns nothing about a row.
+            WITH far AS (
+                SELECT e.target_id AS id, e.target_type::text AS kind FROM edges e
+                 WHERE e.source_id = ANY($1) AND e.source_type = 'claim' AND e.valid_to IS NULL
+                UNION
+                SELECT e.source_id, e.source_type::text FROM edges e
+                 WHERE e.target_id = ANY($1) AND e.target_type = 'claim' AND e.valid_to IS NULL
+            )
+            SELECT 1 FROM claims c
+             WHERE c.id = ANY($1 || ARRAY(
+                       SELECT f.id FROM far f WHERE f.kind = 'claim'
+                       UNION
+                       SELECT v.claim_id FROM far f JOIN evidence v ON v.id = f.id
+                        WHERE f.kind = 'evidence'))
+             ORDER BY c.id FOR KEY SHARE"#,
+        )
+        .bind(claims)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// The subset of `ids` that name an edge `viewer` cannot read: the edge
     /// twin of [`crate::ClaimRepository::hidden_claim_ids`], over migration
     /// 450's `epigraph_edge_tenancy_by_ids` and the viewer's own edge predicate

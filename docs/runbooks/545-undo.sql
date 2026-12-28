@@ -1,0 +1,103 @@
+-- Undo migration 545 (acts_wait_for_link_writers): put back the statements it replaced
+-- in `epigraph_lock_claims_for_share` (479), `epigraph_publicize_claims` (482) and
+-- `epigraph_narrow_claims` (516), and drop its two lock functions.
+--
+-- ORDER: roll the binaries back first (a privatization batch calls the lock function),
+-- then this, BEFORE 544-undo.sql, 516-undo.sql, 482-undo.sql and 479-undo.sql.
+--
+-- WHAT IT LEAVES: every row, and 545's `_sqlx_migrations` row (re-introducing the rule
+-- is a NEW migration). While 544 stands, an act and a link writer can then end in a
+-- deadlock, which one of them reports as a conflict to retry.
+--
+-- Run on the migration (superuser) DSN. One transaction, idempotent; owners and ACLs
+-- stay. PRECONDITION: each live body is 545's or already the restored one, else it
+-- refuses (55000) and changes nothing.
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+
+DO $do$
+DECLARE
+    r record;
+    v_md5 text;
+    v_def text;
+BEGIN
+    FOR r IN SELECT * FROM (VALUES
+        ('public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])',
+         'd5d5749499fa79806f91f8aad58592f7', '0e8f3946cfb741cdf1932833f794e9f7'),
+        ('public.epigraph_publicize_claims(uuid[], text)',
+         'e56658690b41d6a880ead9917acd280d', 'e47dfb11e4beefc1ba40992450049900'),
+        ('public.epigraph_narrow_claims(uuid[], text, text)',
+         '2394cc5571ce455f900d876ab4d6cf2b', 'c8f39f660cd2c3c723464f3294e7722e')) x(fn, was, becomes)
+    LOOP
+        SELECT md5(p.prosrc) INTO v_md5 FROM pg_catalog.pg_proc p
+         WHERE p.oid = to_regprocedure(r.fn);
+        IF v_md5 IS DISTINCT FROM r.was AND v_md5 IS DISTINCT FROM r.becomes THEN
+            RAISE EXCEPTION '545-undo: % (prosrc md5 %) is neither 545''s body nor the one 545 edited: a later '
+                            'migration re-stated it. Undo that one first; nothing was changed', r.fn, COALESCE(v_md5, '(absent)')
+                USING ERRCODE = '55000';
+        END IF;
+    END LOOP;
+
+    -- epigraph_lock_claims_for_share
+    v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])'));
+    v_def := replace(v_def, $old$            -- 545: what moves, against the links being written to it.
+            PERFORM public.epigraph_lock_claims_for_audience_change(v_need, ARRAY(
+                SELECT c.id FROM public.claims c
+                 WHERE c.id = ANY(v_need)
+                   AND c.visibility::text = 'group' AND c.owner_group_id = v_home));
+$old$, $new$            PERFORM 1 FROM public.claims c
+              WHERE c.id = ANY(v_need) ORDER BY c.id FOR NO KEY UPDATE;
+$new$);
+    v_def := replace(v_def, $old$            SELECT (SELECT count(*) FROM (
+                       SELECT 1 FROM public.claims c
+                        WHERE c.id = ANY(v_need)
+                          AND c.visibility::text = 'group' AND c.owner_group_id = v_home
+                        ORDER BY c.id FOR UPDATE SKIP LOCKED) m)
+                 + (SELECT count(*) FROM (
+                       SELECT 1 FROM public.claims c
+                        WHERE c.id = ANY(v_need)
+                          AND NOT (c.visibility::text = 'group' AND c.owner_group_id = v_home)
+                        ORDER BY c.id FOR NO KEY UPDATE SKIP LOCKED) o)
+              INTO v_locked;
+$old$, $new$            SELECT count(*) INTO v_locked FROM (
+                SELECT 1 FROM public.claims c
+                 WHERE c.id = ANY(v_need) ORDER BY c.id FOR NO KEY UPDATE SKIP LOCKED) l;
+$new$);
+    EXECUTE v_def;
+    -- epigraph_publicize_claims
+    v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_publicize_claims(uuid[], text)'));
+    v_def := replace(v_def, $old$    -- 545: against the links being written to them too.
+    v_todo := ARRAY(SELECT c.id FROM public.claims c
+                     WHERE c.id = ANY(v_ids) AND c.visibility::text = 'group'
+                       AND c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[])));
+    PERFORM public.epigraph_lock_claims_for_audience_change(v_todo, v_todo);
+$old$, $new$    PERFORM 1 FROM public.claims c
+      WHERE c.id = ANY(v_ids) AND c.visibility::text = 'group'
+        AND c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[]))
+      ORDER BY c.id FOR NO KEY UPDATE;
+$new$);
+    EXECUTE v_def;
+    -- epigraph_narrow_claims
+    v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)'));
+    v_def := replace(v_def, $old$    -- 545: against the links being written to them too.
+    PERFORM public.epigraph_lock_claims_for_narrowing(v_ids, p_to, v_readable, v_home, v_person);
+$old$, $new$    PERFORM 1 FROM public.claims c
+      WHERE c.id = ANY(v_ids)
+        AND (c.visibility::text = 'public' OR c.owner_group_id = ANY(v_readable))
+      ORDER BY c.id FOR NO KEY UPDATE;
+$new$);
+    EXECUTE v_def;
+
+    IF (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])')) IS DISTINCT FROM '0e8f3946cfb741cdf1932833f794e9f7'
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_publicize_claims(uuid[], text)')) IS DISTINCT FROM 'e47dfb11e4beefc1ba40992450049900'
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)')) IS DISTINCT FROM 'c8f39f660cd2c3c723464f3294e7722e' THEN
+        RAISE EXCEPTION '545-undo: an edited body is not the expected one; nothing was changed'
+            USING ERRCODE = '55000';
+    END IF;
+END $do$;
+
+DROP FUNCTION IF EXISTS public.epigraph_lock_claims_for_narrowing(
+    uuid[], text, uuid[], uuid, boolean);
+DROP FUNCTION IF EXISTS public.epigraph_lock_claims_for_audience_change(
+    uuid[], uuid[], uuid[]);
+COMMIT;

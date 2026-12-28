@@ -1,0 +1,1274 @@
+//! Migrations 544 and 545: a link is as visible as its two ends allow, also when
+//! one of them changes its audience at the same moment, and it is not made more
+//! visible later.
+//!
+//! What these pin, with real sessions on the application role:
+//! * a link inserted while an end is published, shared or taken back ends on the
+//!   meet of its two ends, whichever of the two starts first;
+//! * an act and a writer of links never end each other as a deadlock, and an act
+//!   that cannot have its claims says so and changes nothing;
+//! * a private link is not made public by an UPDATE of the application role, and
+//!   one stated private that names no group is refused;
+//! * both migrations refuse over a body they do not know, and are undone.
+
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_core::lock_conflict::AUDIENCE_CHANGE_BUSY_RETRY;
+use epigraph_core::ClaimId;
+use epigraph_db::{ClaimRepository, DedupRevert};
+use migration_lock::release_migration_lock;
+use sqlx::{Executor, PgConnection, PgPool};
+use std::time::Duration;
+use uuid::Uuid;
+
+fn csv(ids: &[Uuid]) -> String {
+    ids.iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn exec(pool: &PgPool, sql: &str, binds: &[Uuid]) {
+    let mut q = sqlx::query(sql);
+    for b in binds {
+        q = q.bind(b);
+    }
+    q.execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+async fn member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+async fn epoch(pool: &PgPool, group: Uuid) {
+    exec(
+        pool,
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+        &[group],
+    )
+    .await;
+}
+
+/// A keyed team with `agent` as an admin.
+async fn team(pool: &PgPool, agent: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    let key: Vec<u8> = id.as_bytes().repeat(2);
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, 'team', 'did:epigraph:test-team:' || $1::text, $2, 'team')",
+    )
+    .bind(id)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    member(pool, id, agent, "admin").await;
+    epoch(pool, id).await;
+    id
+}
+
+struct Person {
+    agent: Uuid,
+    home: Uuid,
+    team: Uuid,
+}
+
+/// A registered person, their home group and a team they administer.
+async fn person(pool: &PgPool, label: &str) -> Person {
+    let (agent, home) = fixture::seed_human_operator(pool, label).await;
+    epoch(pool, home).await;
+    let team = team(pool, agent).await;
+    Person { agent, home, team }
+}
+
+/// A plain edge, its tenancy stamped by the insert trigger.
+async fn edge(pool: &PgPool, src: (Uuid, &str), tgt: (Uuid, &str), relationship: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(src.0)
+    .bind(src.1)
+    .bind(tgt.0)
+    .bind(tgt.1)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("edge")
+}
+
+/// One application-role session of `agent`, off the pool, stamped exactly as
+/// `ScopedPool::begin_as` would. Closed with the value.
+async fn session(pool: &PgPool, agent: Uuid) -> PgConnection {
+    let v = epigraph_db::visibility::Viewer::resolve(pool, agent)
+        .await
+        .expect("resolve viewer");
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    conn.execute("SET SESSION AUTHORIZATION epigraph_app")
+        .await
+        .expect("the application role");
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', $1, false), \
+                set_config('epigraph.writable_group_ids', $2, false), \
+                set_config('epigraph.principal_id', $3, false)",
+    )
+    .bind(csv(v.group_bind().expect("scoped viewer")))
+    .bind(csv(v.writable_groups()))
+    .bind(agent.to_string())
+    .execute(&mut conn)
+    .await
+    .expect("stamp session gucs");
+    conn
+}
+
+/// One act of one session.
+#[derive(Clone, Debug)]
+enum Act {
+    Narrow(Vec<Uuid>, &'static str),
+    Publicize(Vec<Uuid>),
+    Share(Vec<Uuid>, Uuid, bool),
+    /// A link: source and its type, target and its type.
+    Link((Uuid, &'static str), (Uuid, &'static str)),
+    /// Any statement.
+    Sql(&'static str),
+}
+
+/// Runs `act`; the outcome words of a verb, the id of a link.
+async fn run(conn: &mut PgConnection, act: &Act) -> Result<Vec<String>, sqlx::Error> {
+    match act {
+        Act::Narrow(ids, to) => {
+            sqlx::query_scalar("SELECT outcome FROM public.epigraph_narrow_claims($1, $2, 'test')")
+                .bind(ids)
+                .bind(*to)
+                .fetch_all(conn)
+                .await
+        }
+        Act::Publicize(ids) => {
+            sqlx::query_scalar("SELECT outcome FROM public.epigraph_publicize_claims($1, 'test')")
+                .bind(ids)
+                .fetch_all(conn)
+                .await
+        }
+        Act::Share(ids, team, hull) => {
+            sqlx::query_scalar(
+                "SELECT outcome FROM public.epigraph_share_claims_with_team($1, $2, 'test', $3)",
+            )
+            .bind(ids)
+            .bind(*team)
+            .bind(*hull)
+            .fetch_all(conn)
+            .await
+        }
+        Act::Link(src, tgt) => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                    relationship) VALUES ($1, $2, $3, $4, $5, 'supports')",
+            )
+            .bind(id)
+            .bind(src.0)
+            .bind(src.1)
+            .bind(tgt.0)
+            .bind(tgt.1)
+            .execute(conn)
+            .await
+            .map(|_| vec![id.to_string()])
+        }
+        Act::Sql(sql) => sqlx::query(sql).execute(conn).await.map(|_| Vec::new()),
+    }
+}
+
+async fn backend(conn: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .expect("pid")
+}
+
+struct Raced {
+    first: Vec<String>,
+    second: Result<Vec<String>, sqlx::Error>,
+    /// The second session was seen waiting for the first.
+    waited: bool,
+}
+
+/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or is
+/// done; true if it was seen blocked.
+async fn blocked<T>(
+    pool: &PgPool,
+    task: &tokio::task::JoinHandle<T>,
+    waiter: i32,
+    holder: i32,
+) -> bool {
+    let mut waited = false;
+    while !task.is_finished() && !waited {
+        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
+            .bind(holder)
+            .bind(waiter)
+            .fetch_one(pool)
+            .await
+            .expect("blocking pids");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    waited
+}
+
+/// `first` runs in an open transaction; `second` starts in another session and
+/// is given until it is blocked by the first, or done; then the first commits.
+async fn race(pool: &PgPool, first: (Uuid, Act), second: (Uuid, Act)) -> Raced {
+    let mut a = session(pool, first.0).await;
+    let mut b = session(pool, second.0).await;
+    let (pid_a, pid_b) = (backend(&mut a).await, backend(&mut b).await);
+    a.execute("BEGIN").await.expect("begin the first");
+    let done_first = run(&mut a, &first.1).await.expect("the first act");
+    let act = second.1.clone();
+    let task = tokio::spawn(async move {
+        b.execute("BEGIN").await.expect("begin the second");
+        let out = run(&mut b, &act).await;
+        b.execute(if out.is_ok() { "COMMIT" } else { "ROLLBACK" })
+            .await
+            .expect("end the second");
+        out
+    });
+    let waited = blocked(pool, &task, pid_b, pid_a).await;
+    a.execute("COMMIT").await.expect("commit the first");
+    Raced {
+        first: done_first,
+        second: task.await.expect("the second session"),
+        waited,
+    }
+}
+
+async fn alone(pool: &PgPool, agent: Uuid, act: Act) -> Vec<String> {
+    let mut conn = session(pool, agent).await;
+    run(&mut conn, &act)
+        .await
+        .unwrap_or_else(|e| panic!("{act:?}: {e}"))
+}
+
+/// An edge's tenancy, and the meet of its two ends as they are now.
+async fn edge_and_meet(pool: &PgPool, edge: Uuid) -> (String, String) {
+    sqlx::query_as(
+        "SELECT concat_ws('/', e.visibility, e.owner_group_id, e.co_owner_group_id), \
+                CASE WHEN s.v = 'public' AND t.v = 'public' THEN 'public' \
+                     WHEN s.v = 'public' THEN concat_ws('/', 'group', t.g) \
+                     WHEN t.v = 'public' OR s.g = t.g THEN concat_ws('/', 'group', s.g) \
+                     ELSE concat_ws('/', 'group', s.g, t.g) END \
+           FROM edges e, epigraph_node_tenancy(e.source_id, e.source_type) s, \
+                epigraph_node_tenancy(e.target_id, e.target_type) t \
+          WHERE e.id = $1",
+    )
+    .bind(edge)
+    .fetch_one(pool)
+    .await
+    .expect("edge and meet")
+}
+
+fn code(e: &sqlx::Error) -> String {
+    let db = e.as_database_error();
+    let state = db.and_then(|d| d.code()).unwrap_or_default().into_owned();
+    let word = db
+        .map_or("", |d| d.message())
+        .split(':')
+        .next()
+        .unwrap_or("");
+    format!("{state} {word}")
+}
+
+// ===========================================================================
+// 1. A link and an act on one of its ends
+// ===========================================================================
+
+/// The acts on an end, by name; `at` says where the claim starts.
+const ACTS: [(&str, &str); 4] = [
+    ("publicize", "team"),
+    ("share", "home"),
+    ("take back a publication", "public"),
+    ("take back a share", "shared"),
+];
+
+async fn an_end(pool: &PgPool, p: &Person, at: &str) -> Uuid {
+    let group = if matches!(at, "home" | "shared") {
+        p.home
+    } else {
+        p.team
+    };
+    let claim = fixture::seed_group_claim(pool, p.agent, group, &format!("544 {at}")).await;
+    let said = match at {
+        "public" => alone(pool, p.agent, Act::Publicize(vec![claim])).await,
+        "shared" => alone(pool, p.agent, Act::Share(vec![claim], p.team, false)).await,
+        _ => return claim,
+    };
+    assert!(
+        ["publicized", "shared"].contains(&said[0].as_str()),
+        "PREMISE: {said:?}"
+    );
+    claim
+}
+
+fn act_on(name: &str, claim: Uuid, team: Uuid) -> Act {
+    match name {
+        "publicize" => Act::Publicize(vec![claim]),
+        "share" => Act::Share(vec![claim], team, false),
+        "take back a publication" => Act::Narrow(vec![claim], "group"),
+        _ => Act::Narrow(vec![claim], "private"),
+    }
+}
+
+/// Every act, on the source, on the target and on the claim of an evidence end,
+/// against a link to a public claim, in both orders.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_and_an_act_on_its_end_in_either_order(pool: PgPool) {
+    let p = person(&pool, "544-acts").await;
+    let mut wrong = Vec::new();
+    for (name, at) in ACTS {
+        for end in ["source", "target", "evidence"] {
+            for act_first in [true, false] {
+                let what = format!("{name} of the {end}, act first {act_first}");
+                let moved = an_end(&pool, &p, at).await;
+                let other = an_end(&pool, &p, "public").await;
+                let link = match end {
+                    "source" => Act::Link((moved, "claim"), (other, "claim")),
+                    "target" => Act::Link((other, "claim"), (moved, "claim")),
+                    _ => {
+                        let ev = fixture::seed_evidence(&pool, moved, "document").await;
+                        Act::Link((ev, "evidence"), (other, "claim"))
+                    }
+                };
+                let act = (p.agent, act_on(name, moved, p.team));
+                let link = (p.agent, link);
+                let r = if act_first {
+                    race(&pool, act, link).await
+                } else {
+                    race(&pool, link, act).await
+                };
+                let second = r.second.unwrap_or_else(|e| panic!("{what}: {e}"));
+                let (said, id) = if act_first {
+                    (r.first, second)
+                } else {
+                    (second, r.first)
+                };
+                let done = said == ["publicized"] || said == ["shared"] || said == ["narrowed"];
+                let id: Uuid = id[0].parse().expect("the link");
+                let (is, meet) = edge_and_meet(&pool, id).await;
+                // Both ends public: the owner is the rule's, not the meet's.
+                let held = is == meet || (meet == "public" && is.starts_with("public"));
+                println!(
+                    "544 {what}: waited {}, {said:?}, link on its meet {held}",
+                    r.waited
+                );
+                if !held || !r.waited || !done {
+                    wrong.push(what);
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+// ===========================================================================
+// 2. A private link stays private
+// ===========================================================================
+
+/// A link of a private claim, which the claim's group later loses the record
+/// for, and one between two public claims: no UPDATE of the application role
+/// makes the first public, alone or together with its ends.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_application_role_makes_no_private_link_public(pool: PgPool) {
+    let p = person(&pool, "544-widen").await;
+    let (a, b, c) = (
+        an_end(&pool, &p, "team").await,
+        an_end(&pool, &p, "public").await,
+        an_end(&pool, &p, "public").await,
+    );
+    let private = edge(&pool, (a, "claim"), (b, "claim"), "supports").await;
+    let mut conn = session(&pool, p.agent).await;
+    let mut wrong = Vec::new();
+    for sql in [
+        format!("UPDATE edges SET visibility = 'public' WHERE id = '{private}'"),
+        format!(
+            "UPDATE edges SET visibility = 'public', source_id = source_id WHERE id = '{private}'"
+        ),
+        format!("UPDATE edges SET visibility = 'public', source_id = '{c}' WHERE id = '{private}'"),
+    ] {
+        let sql: &'static str = sql.leak();
+        conn.execute("BEGIN").await.expect("begin");
+        let out = run(&mut conn, &Act::Sql(sql)).await;
+        let now: Option<String> = if out.is_ok() {
+            sqlx::query_scalar("SELECT visibility::text FROM edges WHERE id = $1")
+                .bind(private)
+                .fetch_optional(&mut conn)
+                .await
+                .expect("the link")
+        } else {
+            None
+        };
+        conn.execute("ROLLBACK").await.expect("rollback");
+        println!("544 {sql}: {:?}, now {now:?}", out.as_ref().map_err(code));
+        if now.as_deref() == Some("public") {
+            wrong.push(sql);
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// A link stated private that names no group: refused between public ends,
+/// whether the group is left out, NULL or the world.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_link_that_names_no_group_is_not_stored_public(pool: PgPool) {
+    let p = person(&pool, "544-ownerless").await;
+    let (a, b) = (
+        an_end(&pool, &p, "public").await,
+        an_end(&pool, &p, "public").await,
+    );
+    let mut conn = session(&pool, p.agent).await;
+    let mut wrong = Vec::new();
+    for (column, value) in [
+        ("", ""),
+        (", owner_group_id", ", NULL"),
+        (
+            ", owner_group_id",
+            ", '00000000-0000-0000-0000-000000000000'",
+        ),
+    ] {
+        let id = Uuid::new_v4();
+        let sql = format!(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, visibility{column}) \
+             VALUES ('{id}', '{a}', 'claim', '{b}', 'claim', 'supports', 'group'{value})"
+        );
+        let out = run(&mut conn, &Act::Sql(sql.leak())).await;
+        let said = out.as_ref().map_err(code);
+        println!("544 private without a group{value}: {said:?}");
+        if said != Err("23514 TEN12".to_string()) {
+            wrong.push(format!("group {value:?}: {said:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// What the two refusals leave alone: a privileged session's UPDATE, and an INSERT
+/// that says nothing, that names a group, or whose end is private.
+#[sqlx::test(migrations = "../../migrations")]
+async fn what_was_allowed_stays_allowed(pool: PgPool) {
+    let p = person(&pool, "544-allowed").await;
+    let (a, b, c) = (
+        an_end(&pool, &p, "team").await,
+        an_end(&pool, &p, "public").await,
+        an_end(&pool, &p, "public").await,
+    );
+    let mut conn = session(&pool, p.agent).await;
+    let insert = "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship";
+    for (columns, source, values, stored) in [
+        ("", b, String::new(), "public"),
+        (
+            ", visibility, owner_group_id",
+            b,
+            format!(", 'group', '{}'", p.team),
+            "group",
+        ),
+        (", visibility", a, ", 'group'".to_string(), "group"),
+    ] {
+        let is: String = sqlx::query_scalar(&format!(
+            "{insert}{columns}) VALUES ('{source}', 'claim', '{c}', 'claim', 'supports'{values}) \
+             RETURNING visibility::text"
+        ))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("{columns}{values}: {e}"));
+        assert_eq!(is, stored, "{columns}{values}");
+    }
+    let private = edge(&pool, (a, "claim"), (b, "claim"), "supports").await;
+    exec(
+        &pool,
+        "UPDATE edges SET visibility = 'public' WHERE id = $1",
+        &[private],
+    )
+    .await;
+    let (is, _) = edge_and_meet(&pool, private).await;
+    assert!(is.starts_with("public"), "a privileged session: {is}");
+}
+
+// ===========================================================================
+// 3. Neither ends the other
+// ===========================================================================
+
+/// The words of a failed act.
+fn words(r: Result<Vec<String>, sqlx::Error>) -> Result<Vec<String>, String> {
+    r.map_err(|e| match e.as_database_error() {
+        Some(d) => format!("{} {}", d.code().unwrap_or_default(), d.message()),
+        None => e.to_string(),
+    })
+}
+
+fn touch(claim: Uuid) -> Act {
+    Act::Sql(format!("UPDATE claims SET updated_at = now() WHERE id = '{claim}'").leak())
+}
+
+/// A writer that has linked a claim and then writes the claim is not ended by an
+/// act that wants the claim meanwhile, and the act runs once the writer is done.
+/// Mutation: lock `FOR NO KEY UPDATE` in the acts, or wait without turns.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_that_links_then_writes_the_claim_goes_first(pool: PgPool) {
+    let p = person(&pool, "545-writer").await;
+    for (name, at) in ACTS {
+        let moved = an_end(&pool, &p, at).await;
+        let other = an_end(&pool, &p, "public").await;
+        let mut writer = session(&pool, p.agent).await;
+        let mut actor = session(&pool, p.agent).await;
+        let (pid_w, pid_a) = (backend(&mut writer).await, backend(&mut actor).await);
+        writer.execute("BEGIN").await.expect("begin");
+        let link = run(&mut writer, &Act::Link((moved, "claim"), (other, "claim")))
+            .await
+            .expect("the link");
+        let act = act_on(name, moved, p.team);
+        let task = tokio::spawn(async move { words(run(&mut actor, &act).await) });
+        assert!(blocked(&pool, &task, pid_a, pid_w).await, "{name} waits");
+        // Longer than `deadlock_timeout`, so that a wait in a circle is ended.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        writer
+            .execute("SET LOCAL lock_timeout = '3s'")
+            .await
+            .expect("lock_timeout");
+        run(&mut writer, &touch(moved))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: the writer goes on: {e}"));
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        writer.execute("COMMIT").await.expect("commit");
+        let said = task.await.expect("join").expect("the act runs after it");
+        assert!(["publicized", "shared", "narrowed"].contains(&said[0].as_str()));
+        let (is, meet) = edge_and_meet(&pool, link[0].parse().expect("id")).await;
+        assert!(
+            is == meet || (meet == "public" && is.starts_with("public")),
+            "{name}: {is} but {meet}"
+        );
+    }
+}
+
+/// Two writers link one claim and then both write it: the second waits for the
+/// first and both commit. Mutation: lock the ends `FOR SHARE`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_writers_of_links_to_one_claim_do_not_deadlock(pool: PgPool) {
+    let p = person(&pool, "544-two").await;
+    let hub = an_end(&pool, &p, "public").await;
+    let (a, b) = (
+        an_end(&pool, &p, "public").await,
+        an_end(&pool, &p, "public").await,
+    );
+    let mut one = session(&pool, p.agent).await;
+    let mut two = session(&pool, p.agent).await;
+    for (conn, source) in [(&mut one, a), (&mut two, b)] {
+        conn.execute("BEGIN").await.expect("begin");
+        run(conn, &Act::Link((source, "claim"), (hub, "claim")))
+            .await
+            .expect("neither link waits for the other");
+    }
+    let (pid_1, pid_2) = (backend(&mut one).await, backend(&mut two).await);
+    let act = touch(hub);
+    let task = tokio::spawn(async move {
+        let out = words(run(&mut two, &act).await);
+        two.execute("COMMIT").await.expect("commit the second");
+        out
+    });
+    // Either order of the two is a deadlock with a stronger lock.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if !task.is_finished() {
+        let _ = blocked(&pool, &task, pid_2, pid_1).await;
+    }
+    run(&mut one, &touch(hub))
+        .await
+        .expect("the first writes it");
+    one.execute("COMMIT").await.expect("commit the first");
+    task.await.expect("join").expect("the second writes it");
+}
+
+/// An act that does not get its claim in time says so in the sentence clients know,
+/// changes nothing, and leaves the session's `lock_timeout` as it was; it keeps to
+/// that setting when it is the shorter.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_that_cannot_have_its_claim_asks_for_a_retry(pool: PgPool) {
+    let p = person(&pool, "545-busy").await;
+    for (name, at) in ACTS {
+        let moved = an_end(&pool, &p, at).await;
+        let other = an_end(&pool, &p, "public").await;
+        let tenancy = "SELECT concat_ws('/', visibility, owner_group_id) FROM claims WHERE id = $1";
+        let before: String = sqlx::query_scalar(tenancy)
+            .bind(moved)
+            .fetch_one(&pool)
+            .await
+            .expect("tenancy");
+        let mut writer = session(&pool, p.agent).await;
+        writer.execute("BEGIN").await.expect("begin");
+        run(&mut writer, &Act::Link((other, "claim"), (moved, "claim")))
+            .await
+            .expect("the link");
+        let mut actor = session(&pool, p.agent).await;
+        for (setting, least, most) in [("0", 4.5, 9.0), ("700ms", 0.6, 3.0)] {
+            let sql: &'static str = format!("SET lock_timeout = '{setting}'").leak();
+            actor.execute(sql).await.expect("lock_timeout");
+            let from = std::time::Instant::now();
+            let e = words(run(&mut actor, &act_on(name, moved, p.team)).await)
+                .expect_err("the writer is still open");
+            let took = from.elapsed().as_secs_f64();
+            assert_eq!(e, format!("40001 {AUDIENCE_CHANGE_BUSY_RETRY}"), "{name}");
+            assert!((least..most).contains(&took), "{name} {setting}: {took} s");
+            let is: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+                .fetch_one(&mut actor)
+                .await
+                .expect("setting");
+            assert_eq!(is, setting);
+        }
+        let after: String = sqlx::query_scalar(tenancy)
+            .bind(moved)
+            .fetch_one(&pool)
+            .await
+            .expect("tenancy");
+        assert_eq!(after, before, "{name}");
+        writer.execute("COMMIT").await.expect("commit");
+        let said = run(&mut actor, &act_on(name, moved, p.team))
+            .await
+            .expect("the retry");
+        assert!(["publicized", "shared", "narrowed"].contains(&said[0].as_str()));
+        // On success too.
+        let is: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&mut actor)
+            .await
+            .expect("setting");
+        assert_eq!(is, "700ms");
+    }
+}
+
+/// A privatization batch takes the same locks: it waits for an open link and the
+/// link follows its end. The batch runs on the privileged connection.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_privatization_batch_waits_for_an_open_link(pool: PgPool) {
+    let p = person(&pool, "545-batch").await;
+    let (moved, other) = (
+        an_end(&pool, &p, "public").await,
+        an_end(&pool, &p, "public").await,
+    );
+    let mut writer = session(&pool, p.agent).await;
+    let mut batch = pool.acquire().await.expect("acquire").detach();
+    let (pid_w, pid_b) = (backend(&mut writer).await, backend(&mut batch).await);
+    writer.execute("BEGIN").await.expect("begin");
+    let link = run(&mut writer, &Act::Link((moved, "claim"), (other, "claim")))
+        .await
+        .expect("the link");
+    let team = p.team;
+    let task = tokio::spawn(async move {
+        epigraph_db::repos::privatization::PrivatizationRepository::restrict_claims_conn(
+            &mut batch,
+            &[moved],
+            team,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    });
+    assert!(blocked(&pool, &task, pid_b, pid_w).await, "the batch waits");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    run(&mut writer, &touch(moved))
+        .await
+        .expect("the writer goes on");
+    writer.execute("COMMIT").await.expect("commit");
+    assert_eq!(task.await.expect("join").expect("the batch"), [moved]);
+    let (is, meet) = edge_and_meet(&pool, link[0].parse().expect("id")).await;
+    assert_eq!(is, meet);
+    assert!(is.starts_with("group"), "{is}");
+}
+
+/// A re-point locks its new end as an insert does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_point_and_an_act_on_the_new_end(pool: PgPool) {
+    let p = person(&pool, "544-repoint").await;
+    let (a, b, moved) = (
+        an_end(&pool, &p, "public").await,
+        an_end(&pool, &p, "public").await,
+        an_end(&pool, &p, "public").await,
+    );
+    let link = edge(&pool, (a, "claim"), (b, "claim"), "supports").await;
+    let point = format!("UPDATE edges SET target_id = '{moved}' WHERE id = '{link}'");
+    let r = race(
+        &pool,
+        (p.agent, Act::Sql(point.leak())),
+        (p.agent, Act::Narrow(vec![moved], "group")),
+    )
+    .await;
+    assert!(r.waited, "the act waits for the re-point");
+    assert_eq!(r.second.expect("the act"), ["narrowed"]);
+    let (is, meet) = edge_and_meet(&pool, link).await;
+    assert_eq!(is, meet);
+    assert!(is.starts_with("group"), "{is}");
+}
+
+/// What moves a claim's links onto another claim waits for the claims at their other
+/// ends before it holds a link: an act that has such a claim writes its links next.
+/// Mutation: leave `lock_claims_of_links_conn` out of any of the three.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_of_links_waits_for_their_ends_before_it_holds_one(pool: PgPool) {
+    let p = person(&pool, "544-move").await;
+    let mut wrong = Vec::new();
+    for what in ["mark", "unmark", "supersession"] {
+        let (from, onto, end) = (
+            an_end(&pool, &p, "public").await,
+            an_end(&pool, &p, "public").await,
+            an_end(&pool, &p, "public").await,
+        );
+        let link = edge(&pool, (from, "claim"), (end, "claim"), "supports").await;
+        let mut record = DedupRevert::default();
+        if what == "unmark" {
+            record = move_links(&pool, "mark", from, onto, &record)
+                .await
+                .expect("the mark");
+        } else if what == "supersession" {
+            sqlx::query(
+                "WITH o AS (UPDATE claims SET is_current = false, embedding = NULL WHERE id = $1) \
+                 UPDATE claims SET supersedes = $1 WHERE id = $2",
+            )
+            .bind(from)
+            .bind(onto)
+            .execute(&pool)
+            .await
+            .expect("the supersession");
+        }
+        let mut act = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+            .bind(end)
+            .execute(&mut *act)
+            .await
+            .expect("what an act holds");
+        let pid = backend(&mut act).await;
+        let task = {
+            let pool = pool.clone();
+            tokio::spawn(async move { move_links(&pool, what, from, onto, &record).await })
+        };
+        while !task.is_finished() && !someone_waits_for(&pool, pid).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if task.is_finished() {
+            wrong.push(format!("{what}: did not wait"));
+        }
+        if let Err(e) = sqlx::query("SELECT 1 FROM edges WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(link)
+            .execute(&mut *act)
+            .await
+        {
+            wrong.push(format!("{what}: {e}"));
+        }
+        act.rollback().await.expect("rollback");
+        task.await.expect("join").expect("the move goes through");
+        let source: Uuid = sqlx::query_scalar("SELECT source_id FROM edges WHERE id = $1")
+            .bind(link)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        assert_eq!(source, if what == "unmark" { from } else { onto }, "{what}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+async fn someone_waits_for(pool: &PgPool, pid: i32) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                         WHERE a.datname = current_database() AND $1 = ANY (pg_blocking_pids(a.pid)))",
+    )
+    .bind(pid)
+    .fetch_one(pool)
+    .await
+    .expect("who waits")
+}
+
+async fn move_links(
+    pool: &PgPool,
+    what: &str,
+    from: Uuid,
+    onto: Uuid,
+    record: &DedupRevert,
+) -> Result<DedupRevert, epigraph_db::DbError> {
+    let (dup, canonical) = (ClaimId::from_uuid(from), ClaimId::from_uuid(onto));
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let mut conn = pool.acquire().await?;
+    match what {
+        "mark" => ClaimRepository::mark_duplicate_with_repair(pool, dup, canonical)
+            .await
+            .map(|r| r.revert),
+        "unmark" => {
+            ClaimRepository::unmark_duplicate_with_reversal_conn(&mut conn, &bypass, dup, record)
+                .await
+                .map(|_| DedupRevert::default())
+        }
+        _ => ClaimRepository::migrate_superseded_edges_conn(&mut conn, from, onto)
+            .await
+            .map(|_| DedupRevert::default()),
+    }
+}
+
+/// Writers of several links, each of which then writes the claims it linked, beside
+/// people who publish and take back the same claims: a retry may be asked for, no
+/// session is ended by a deadlock, and every link ends on the meet of its ends.
+#[sqlx::test(migrations = "../../migrations")]
+async fn many_writers_and_acts_at_once(pool: PgPool) {
+    let p = person(&pool, "545-many").await;
+    let mut claims = Vec::new();
+    for i in 0..6 {
+        let at = if i % 2 == 0 { "public" } else { "team" };
+        claims.push(an_end(&pool, &p, at).await);
+    }
+    let mut tasks = Vec::new();
+    for w in 0..8_usize {
+        let mut conn = session(&pool, p.agent).await;
+        let claims = claims.clone();
+        tasks.push(tokio::spawn(async move {
+            let (mut done, mut retried, mut bad) = (0, 0, Vec::new());
+            for round in 0..25_usize {
+                conn.execute("BEGIN").await.expect("begin");
+                let (a, b) = (claims[(w + round) % 6], claims[(w + round * 5 + 1) % 6]);
+                let acts = if w % 2 == 1 {
+                    vec![if round % 2 == 0 {
+                        Act::Narrow(vec![a], "group")
+                    } else {
+                        Act::Publicize(vec![a])
+                    }]
+                } else if a == b {
+                    vec![touch(a)]
+                } else {
+                    // The claim rows in id order, as every writer of several takes them.
+                    vec![
+                        Act::Link((a, "claim"), (b, "claim")),
+                        Act::Link((b, "claim"), (a, "claim")),
+                        touch(a.min(b)),
+                        touch(a.max(b)),
+                    ]
+                };
+                let mut out = Ok(Vec::new());
+                for act in &acts {
+                    out = words(run(&mut conn, act).await);
+                    if out.is_err() {
+                        break;
+                    }
+                }
+                conn.execute(if out.is_ok() { "COMMIT" } else { "ROLLBACK" })
+                    .await
+                    .expect("end");
+                match out {
+                    Ok(_) => done += 1,
+                    Err(e) if e.starts_with("40001 ") => retried += 1,
+                    Err(e) => bad.push(e),
+                }
+            }
+            (w % 2 == 1, done, retried, bad)
+        }));
+    }
+    for t in tasks {
+        let (acts, done, retried, bad) = t.await.expect("join");
+        println!("545 many: acts {acts}, done {done}, retried {retried}, {bad:?}");
+        assert_eq!(bad, Vec::<String>::new());
+        assert!(acts || retried == 0, "a writer of links is never sent back");
+    }
+    let off: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges e, epigraph_node_tenancy(e.source_id, e.source_type) s, \
+                epigraph_node_tenancy(e.target_id, e.target_type) t \
+          WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+            AND e.visibility = 'public' AND (s.v <> 'public' OR t.v <> 'public')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("links wider than their ends");
+    assert_eq!(off, 0);
+}
+
+// ===========================================================================
+// 4. Every type of end
+// ===========================================================================
+
+/// Types and tables: `epigraph_node_tenancy`'s, which decides a link's tenancy.
+const ENDS: [(&str, &str); 12] = [
+    ("agent", "agents"),
+    ("analysis", "analyses"),
+    ("claim", "claims"),
+    ("community", "communities"),
+    ("context", "contexts"),
+    ("evidence", "evidence"),
+    ("experiment", "experiments"),
+    ("experiment_result", "experiment_results"),
+    ("frame", "frames"),
+    ("paper", "papers"),
+    ("perspective", "perspectives"),
+    ("workflow", "workflows"),
+];
+
+/// The lock function names the types the tenancy function reads, no more and no
+/// fewer, and each of their tables has the trigger, run after its other ones.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_lock_covers_every_end_a_link_can_have(pool: PgPool) {
+    let named = |body: String, before: &str| -> std::collections::BTreeSet<String> {
+        body.split(before)
+            .skip(1)
+            .filter_map(|s| s.split('\'').next().map(str::to_string))
+            .collect()
+    };
+    let src = |f: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT prosrc FROM pg_proc WHERE proname = $1")
+                .bind(f)
+                .fetch_one(&pool)
+                .await
+                .expect("body")
+        }
+    };
+    let read = named(src("epigraph_node_tenancy").await, "p_type = '");
+    let mut locked = named(src("epigraph_lock_edge_ends").await, "WHEN '");
+    locked.insert("claim".into());
+    assert_eq!(read, locked);
+    assert_eq!(read, ENDS.iter().map(|(t, _)| (*t).to_string()).collect());
+    let last: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT ON (c.relname) c.relname::text || ' ' || t.tgname \
+           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+          WHERE c.relnamespace = 'public'::regnamespace AND NOT t.tgisinternal \
+            AND t.tgtype & 19 = 19 AND c.relname = ANY ($1) \
+          ORDER BY c.relname, t.tgname::text COLLATE \"C\" DESC",
+    )
+    .bind(
+        ENDS.iter()
+            .map(|(_, t)| (*t).to_string())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("triggers");
+    let want: Vec<String> = ENDS
+        .iter()
+        .map(|(_, t)| format!("{t} zz_waits_for_links"))
+        .collect();
+    let mut last = last;
+    last.sort();
+    let mut want = want;
+    want.sort();
+    assert_eq!(last, want);
+}
+
+/// One row of every type, owned by the team or following a claim of it.
+async fn one_of_each(pool: &PgPool, p: &Person) -> Vec<(&'static str, &'static str, Uuid)> {
+    let claim = fixture::seed_group_claim(pool, p.agent, p.team, "544 ends").await;
+    let experiment = Uuid::new_v4();
+    let mut out = Vec::new();
+    for (ty, table) in ENDS {
+        let id = match ty {
+            "claim" => claim,
+            "evidence" => fixture::seed_evidence(pool, claim, "document").await,
+            "experiment" => experiment,
+            _ => Uuid::new_v4(),
+        };
+        let owned = |columns: &str, values: &str| {
+            format!(
+                "INSERT INTO {table} (id, owner_group_id, visibility, {columns}) \
+                 VALUES ('{id}', '{}', 'group', {values})",
+                p.team
+            )
+        };
+        let sql = match ty {
+            "claim" | "evidence" => None,
+            "agent" => Some(format!(
+                "INSERT INTO agents (id, public_key, display_name, key_kind, scope_group_id, \
+                                     scoped_name_key) \
+                 VALUES ('{id}', sha256('{id}'::bytea), 'an author', 'seed-derived', '{}', \
+                         sha256('{id}'::bytea))",
+                p.team
+            )),
+            "analysis" => Some(format!(
+                "INSERT INTO analyses (id, analysis_type, method_description, agent_id, \
+                                       concluded_claim_ids) \
+                 VALUES ('{id}', 't', 'test', '{}', ARRAY['{claim}'::uuid])",
+                p.agent
+            )),
+            "experiment" => Some(format!(
+                "INSERT INTO experiments (id, hypothesis_id, created_by) \
+                 VALUES ('{id}', '{claim}', '{}')",
+                p.agent
+            )),
+            "experiment_result" => Some(format!(
+                "INSERT INTO experiment_results (id, experiment_id, data_source, \
+                                                 raw_measurements, measurement_count) \
+                 VALUES ('{id}', '{experiment}', 'instrument', '[]'::jsonb, 0)"
+            )),
+            "context" => Some(owned("name, context_type", &format!("'{id}', 'domain'"))),
+            "frame" => Some(owned(
+                "name, hypotheses",
+                &format!("'{id}', ARRAY['a', 'b']"),
+            )),
+            "paper" => Some(owned("doi, title", &format!("'{id}', 'a paper'"))),
+            "workflow" => Some(owned(
+                "canonical_name, goal, generation, metadata",
+                &format!("'{id}', 'a plan', 0, '{{}}'::jsonb"),
+            )),
+            _ => Some(owned("name", &format!("'{id}'"))),
+        };
+        if let Some(sql) = sql {
+            exec(pool, sql.leak(), &[]).await;
+        }
+        out.push((ty, table, id));
+    }
+    out
+}
+
+/// For every type: while a link's lock on the end is held, a change of the end's
+/// audience waits, and an update of anything else does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_of_audience_of_any_end_waits_for_a_link(pool: PgPool) {
+    let p = person(&pool, "544-each").await;
+    let q = person(&pool, "544-each-q").await;
+    for (ty, table, id) in one_of_each(&pool, &p).await {
+        let mut link = pool.acquire().await.expect("acquire").detach();
+        let mut change = pool.acquire().await.expect("acquire").detach();
+        let (pid_l, pid_c) = (backend(&mut link).await, backend(&mut change).await);
+        link.execute("BEGIN").await.expect("begin");
+        link.execute("SET LOCAL ROLE epigraph_maintenance")
+            .await
+            .expect("the owner of the link trigger");
+        sqlx::query("SELECT public.epigraph_lock_edge_ends($1, $2, $1, 'task')")
+            .bind(id)
+            .bind(ty)
+            .execute(&mut link)
+            .await
+            .expect("the link's lock");
+        let quiet = format!("UPDATE {table} SET created_at = created_at WHERE id = '{id}'");
+        change
+            .execute("SET lock_timeout = '2s'")
+            .await
+            .expect("lock_timeout");
+        change
+            .execute(quiet.as_str())
+            .await
+            .unwrap_or_else(|e| panic!("{ty}: another update does not wait: {e}"));
+        change
+            .execute("SET lock_timeout = 0")
+            .await
+            .expect("lock_timeout");
+        let column = if ty == "agent" {
+            "scope_group_id"
+        } else {
+            "owner_group_id"
+        };
+        let sql = format!(
+            "UPDATE {table} SET {column} = '{}' WHERE id = '{id}'",
+            q.team
+        );
+        let task = tokio::spawn(async move {
+            change.execute("BEGIN").await.expect("begin");
+            let out = change
+                .execute(sql.as_str())
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            change.execute("ROLLBACK").await.expect("rollback");
+            out
+        });
+        let waited = blocked(&pool, &task, pid_c, pid_l).await;
+        link.execute("COMMIT").await.expect("commit");
+        let out = task.await.expect("join");
+        println!("544 {ty}: waited {waited}, {out:?}");
+        assert!(waited, "{ty}: {out:?}");
+    }
+}
+
+/// A session with no `lock_timeout` does not wait for a long writer of links without
+/// end, and one that set its own keeps it. Mutation: leave the limit out of 544's wait.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_of_audience_gives_up_on_a_long_writer_of_links(pool: PgPool) {
+    let p = person(&pool, "544-long").await;
+    let to = person(&pool, "544-long-to").await.team;
+    let ends = one_of_each(&pool, &p).await;
+    let author = ends.iter().find(|e| e.0 == "agent").expect("an author").2;
+    let mut link = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM agents WHERE id = $1 FOR KEY SHARE")
+        .bind(author)
+        .execute(&mut *link)
+        .await
+        .expect("what a link holds");
+    for (own, limits) in [("0", 4..15), ("1s", 0..4)] {
+        let mut change = pool.begin().await.expect("begin");
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(own)
+            .execute(&mut *change)
+            .await
+            .expect("lock_timeout");
+        let from = std::time::Instant::now();
+        let e = tokio::time::timeout(
+            Duration::from_secs(60),
+            sqlx::query("UPDATE agents SET scope_group_id = $2 WHERE id = $1")
+                .bind(author)
+                .bind(to)
+                .execute(&mut *change),
+        )
+        .await
+        .expect("it gives up")
+        .expect_err("the link's lock is held");
+        let code = e
+            .as_database_error()
+            .and_then(|e| e.code())
+            .map(String::from);
+        assert_eq!(code.as_deref(), Some("55P03"), "{own}: {e}");
+        assert!(
+            limits.contains(&from.elapsed().as_secs()),
+            "{own}: {:?}",
+            from.elapsed()
+        );
+    }
+    link.rollback().await.expect("rollback");
+    let mut change = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE agents SET scope_group_id = $2 WHERE id = $1")
+        .bind(author)
+        .bind(to)
+        .execute(&mut *change)
+        .await
+        .expect("nobody holds it");
+    let after: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+        .fetch_one(&mut *change)
+        .await
+        .expect("lock_timeout");
+    assert_eq!(after, "0", "the session's setting is back");
+}
+
+// ===========================================================================
+// 5. The migrations and their undo
+// ===========================================================================
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+async fn migrate(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::MigrateError> {
+    let some = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= max)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    let done = some.run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
+    conn.execute("RESET ALL").await.expect("RESET ALL");
+    done
+}
+
+/// Every function of `public` and every trigger: definition, owner, ACL.
+async fn schema(pool: &PgPool) -> std::collections::BTreeMap<String, String> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT p.oid::regprocedure::text, concat_ws(' ', md5(pg_get_functiondef(p.oid)), \
+                p.proowner::regrole, p.proacl) \
+           FROM pg_proc p \
+          WHERE p.pronamespace = 'public'::regnamespace AND p.prokind IN ('f', 'p') \
+         UNION ALL \
+         SELECT 'trigger ' || t.tgname || ' on ' || t.tgrelid::regclass, \
+                pg_get_triggerdef(t.oid) \
+           FROM pg_trigger t WHERE NOT t.tgisinternal",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("schema")
+    .into_iter()
+    .collect()
+}
+
+fn script(name: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/runbooks")
+            .join(name),
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+async fn undo(pool: &PgPool, name: &str) -> Result<(), String> {
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    sqlx::raw_sql(&script(name))
+        .execute(&mut conn)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Each undo, run twice, gives back the schema below its migration; 544's refuses
+/// while 545 stands.
+#[sqlx::test(migrations = false)]
+async fn both_migrations_are_undone(pool: PgPool) {
+    migrate(&pool, 543).await.expect("migrate below 544");
+    let below_544 = schema(&pool).await;
+    migrate(&pool, 544).await.expect("544");
+    let below_545 = schema(&pool).await;
+    migrate(&pool, 545).await.expect("545");
+    let e = undo(&pool, "544-undo.sql").await.expect_err("545 stands");
+    assert!(e.contains("run 545-undo.sql first"), "{e}");
+    for (name, want) in [("545-undo.sql", &below_545), ("544-undo.sql", &below_544)] {
+        for pass in 1..=2 {
+            undo(&pool, name)
+                .await
+                .unwrap_or_else(|e| panic!("{name} pass {pass}: {e}"));
+            assert_eq!(&schema(&pool).await, want, "{name} pass {pass}");
+        }
+    }
+}
+
+/// Over a body neither knows, both migrations and both undo scripts change nothing.
+#[sqlx::test(migrations = false)]
+async fn both_migrations_refuse_over_another_body(pool: PgPool) {
+    migrate(&pool, 543).await.expect("migrate below 544");
+    for (version, name, signature) in [
+        (544, "544-undo.sql", "public.epigraph_edges_tenancy()"),
+        (
+            545,
+            "545-undo.sql",
+            "public.epigraph_publicize_claims(uuid[], text)",
+        ),
+        (
+            545,
+            "545-undo.sql",
+            "public.epigraph_narrow_claims(uuid[], text, text)",
+        ),
+        (
+            545,
+            "545-undo.sql",
+            "public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])",
+        ),
+    ] {
+        migrate(&pool, version - 1).await.expect("migrate below it");
+        let original: String =
+            sqlx::query_scalar("SELECT pg_get_functiondef(to_regprocedure($1)::oid)")
+                .bind(signature)
+                .fetch_one(&pool)
+                .await
+                .expect("definition");
+        let other = original.replace("AS $function$", "AS $function$-- another body\n");
+        assert_ne!(other, original, "PREMISE");
+        pool.execute(other.as_str()).await.expect("another body");
+        let before = schema(&pool).await;
+        let e = migrate(&pool, version).await.expect_err("it refuses");
+        assert!(format!("{e:?}").contains("Nothing was changed"), "{e:?}");
+        let e = undo(&pool, name).await.expect_err("the undo refuses");
+        assert!(e.contains("nothing was changed"), "{e}");
+        assert_eq!(schema(&pool).await, before, "{signature}");
+        pool.execute(original.as_str()).await.expect("put it back");
+    }
+    migrate(&pool, 545).await.expect("and then it applies");
+}

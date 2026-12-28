@@ -1702,7 +1702,7 @@ mod tests {
     /// the caller's input, through either mapper.
     #[test]
     fn a_check_violation_with_a_listed_code_reaches_the_caller() {
-        for code in ["TEN07", "TEN09", "TEN10"] {
+        for code in ["TEN07", "TEN09", "TEN10", "TEN12"] {
             let text = format!("{code}: epigraph tenancy: the edge names a third group");
             for map in [
                 db_caller_error as fn(epigraph_db::DbError) -> McpError,

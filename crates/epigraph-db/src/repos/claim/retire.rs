@@ -1330,6 +1330,8 @@ async fn migrate_superseded_edges(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(&mut *conn, &[old_uuid, onto])
+        .await?;
     let retarget_sql = format!(
         "WITH movers AS MATERIALIZED (\
          SELECT {MOVER_COLUMNS} FROM edges \

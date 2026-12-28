@@ -1904,7 +1904,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "privatization.rs",
         "lock_claims_in_id_order_conn",
-        "LOCKING READ of `claims` (`SELECT 1 ... ORDER BY c.id FOR NO KEY UPDATE`), returning \
+        "LOCKING READ of `claims` (545's `epigraph_lock_claims_for_audience_change`), returning \
          nothing: the id-order pre-lock `seal_claims_conn`, `unseal_claims_conn`, \
          `restrict_claims_conn` and `restore_claims_conn` take before their own writes (backlog \
          d1818fd0). It takes no `Viewer` for those writes' reason: it must lock exactly the rows \
@@ -3203,6 +3203,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE-PATH LOCK (backlog bf2e9aa6), private to the edge writers: before an `executes` \
          edge onto a claim is inserted, `WorkflowRepository::lock_step_lineage_shared` on the \
          writer's own transaction. Reads nothing back and returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the mark, its un-mark and the \
+         supersession cascade: `FOR KEY SHARE` on the claims at the ends of the links about to \
+         move, before the first link row. It returns nothing.",
     ),
     (
         "edge.rs",

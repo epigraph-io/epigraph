@@ -3186,17 +3186,21 @@ impl PrivatizationRepository {
     /// Lock `claim_ids`' rows in ascending id order, before a multi-claim
     /// write takes them in its planner's order (backlog d1818fd0).
     ///
-    /// Migration 206's `epigraph_publicize_claims` and
-    /// `epigraph_share_claims_with_team` lock their claims `ORDER BY c.id FOR
-    /// NO KEY UPDATE`. An `UPDATE … WHERE c.id = ANY(…)` or `UPDATE … FROM
+    /// `epigraph_publicize_claims` and `epigraph_share_claims_with_team` lock
+    /// their claims in id order. An `UPDATE … WHERE c.id = ANY(…)` or `UPDATE … FROM
     /// unnest(…)` locks in whatever order its plan visits the rows (heap order
     /// under a sequential or bitmap scan, the array's order under a nested
     /// loop), so the same two claims taken in opposite orders by such a write
     /// and a publicize deadlock and Postgres aborts one with `40P01`. Taking
     /// every lock here first, in the publicize's order, makes the two wait for
-    /// each other instead. `FOR NO KEY UPDATE` is the mode the write's own
-    /// UPDATE takes, so this adds no new kind of lock and blocks nothing the
-    /// write would not; it only moves the waits to the start, in id order.
+    /// each other instead.
+    ///
+    /// Through migration 545's lock function, as those acts do: `FOR UPDATE`,
+    /// because the batch waits for the open links to these claims anyway (544),
+    /// and in short turns, so that a writer of such links which needs one of the
+    /// claims is never ended as a deadlock's victim. Without all of them after
+    /// the session's `lock_timeout`, or 5 s when that is longer or unset, it fails
+    /// (`VIS04`, 40001) and nothing was changed.
     ///
     /// The caller's row security applies (a locking read is filtered by the
     /// UPDATE policies), so a row this cannot lock is one the write cannot
@@ -3205,15 +3209,12 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "SELECT 1 FROM public.claims c WHERE c.id = ANY($1) \
-              ORDER BY c.id FOR NO KEY UPDATE OF c",
-        )
-        .bind(claim_ids)
-        .execute(&mut *conn)
-        .await
-        .map(|_| ())
-        .map_err(|source| DbError::QueryFailed { source })
+        sqlx::query("SELECT public.epigraph_lock_claims_for_audience_change($1, $1)")
+            .bind(claim_ids)
+            .execute(&mut *conn)
+            .await
+            .map(|_| ())
+            .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// Lock the PUBLIC `workflows` rows that execute any of `claim_ids`, in id

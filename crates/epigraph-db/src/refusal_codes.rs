@@ -728,6 +728,11 @@ pub const CALLER_REFUSAL_CODES: &[&str] = &[
     // The same function: an UPDATE naming a group that is neither declared for
     // the edge nor an endpoint's (23514). The message names no id.
     "TEN10",
+    // Migration 544. epigraph_edges_no_widening: an application session's
+    // UPDATE that would make a private edge public (42501).
+    // epigraph_edges_tenancy: an INSERT of an edge stated private, between
+    // public ends, that names no owning group (23514). Neither names an id.
+    "TEN11", "TEN12",
 ];
 
 /// The supersede architecture's caller-reachable refusal codes (SPEC section
