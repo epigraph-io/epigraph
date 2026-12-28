@@ -830,3 +830,130 @@ async fn a_widening_act_during_a_removal_folds_the_members_that_remain(
         .expect("the remaining member's row");
     assert!((left - 0.75).abs() < 1e-9, "{left}");
 }
+
+/// A claim with a stored community fold, fed by a claim whose move the replay is
+/// to follow up. Returns the moved one and the fed one.
+async fn fed_by_a_moved_claim(w: &World, tag: &str) -> (Uuid, Uuid) {
+    use epigraph_engine::edge_factor::{
+        auto_wire_ds_for_edge, ensure_binary_frame, recompute_claim_cached_belief,
+        EdgeFactorOutcome,
+    };
+    let claim = claim_with_the_leavers_bba(w, tag).await;
+    MassFunctionRepository::store_with_perspective(
+        &w.pool,
+        claim,
+        w.frame,
+        Some(w.stays),
+        Some(w.stays_view),
+        &serde_json::json!({"0": 0.5, "0,1": 0.5}),
+        None,
+        Some("discount"),
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the submitter's BBA");
+    let source = fixture::seed_public_claim(&w.pool, w.stays, tag).await;
+    sqlx::query(
+        "UPDATE claims SET belief = 0.8, plausibility = 0.95, pignistic_prob = 0.875 WHERE id = $1",
+    )
+    .bind(source)
+    .execute(&w.pool)
+    .await
+    .expect("the source's cache");
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let mut conn = w.pool.acquire().await.expect("acquire");
+    ensure_binary_frame(&mut conn, &bypass)
+        .await
+        .expect("binary_truth");
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(source)
+    .bind(claim)
+    .fetch_one(&w.pool)
+    .await
+    .expect("supports");
+    let wired = auto_wire_ds_for_edge(&mut conn, &bypass, edge, w.stays, source, claim, "supports")
+        .await
+        .expect("wire");
+    assert_eq!(wired, EdgeFactorOutcome::Wired, "PREMISE");
+    recompute_claim_cached_belief(&mut conn, &bypass, claim)
+        .await
+        .expect("refold");
+    hold_the_community_write(w, claim)
+        .await
+        .commit()
+        .await
+        .expect("the community fold");
+    (source, claim)
+}
+
+/// The replay has written the community fold of one claim and waits for that of
+/// another when a member leaves. The removal waits for the replay's transaction
+/// and drops both folds, which count the member; a later pass of the replay may
+/// have stored one without them, 1 - 0.5 / 2 = 0.75 from the submitter's 0.5.
+/// Without the replay's lock on the membership each waits for the other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_during_a_replay_waits_for_it(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let (s1, c1) = fed_by_a_moved_claim(&w, "race a").await;
+    let (s2, c2) = fed_by_a_moved_claim(&w, "race b").await;
+    epigraph_db::repos::admin_cascade::record_operator_move(
+        &mut w.pool.acquire().await.expect("acquire"),
+        "test",
+        &[s1, s2],
+        &[],
+    )
+    .await
+    .expect("record");
+    // The replay writes the folds in claim order: it waits at the second.
+    let mut gate = w.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM ds_combined_beliefs WHERE claim_id = $1 FOR UPDATE")
+        .bind(c1.max(c2))
+        .execute(&mut *gate)
+        .await
+        .expect("hold the second fold");
+    let pool = w.pool.clone();
+    let replay = tokio::spawn(async move {
+        let (_scoped, bypass) = fixture::bypass(&pool).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_engine::admin_cascade::replay_deferred(&mut conn, &bypass, "test", 1_000, 5)
+            .await
+            .expect("replay")
+    });
+    assert!(
+        blocked_or_done(&w.pool, 1, &replay).await,
+        "PREMISE: the replay waits at the gate"
+    );
+    let (scoped, pool) = (app_role_scoped(&w.pool).await, w.pool.clone());
+    let (agent, community, view) = (w.leaves, w.community, w.leaves_view);
+    let removal = tokio::spawn(async move {
+        leave_on(&scoped, &pool, agent, community, view)
+            .await
+            .commit()
+            .await
+            .expect("commit the removal");
+    });
+    assert!(
+        blocked_or_done(&w.pool, 2, &removal).await,
+        "the removal waits for the replay"
+    );
+    gate.rollback().await.expect("open the gate");
+    let report = finish(replay, "replay").await;
+    finish(removal, "removal").await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    for c in [c1, c2] {
+        let left = community_betp(&w.pool, &w, c).await;
+        assert!(
+            !left.is_some_and(|l| (l - 0.75).abs() > 1e-9),
+            "it counts the one who left: {left:?}"
+        );
+    }
+}
