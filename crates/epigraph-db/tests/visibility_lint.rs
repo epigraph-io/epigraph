@@ -1754,10 +1754,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "same_tenancy_duplicate",
         "READ inside an evidence write's own transaction (migration 171, backlog 12b68201): the \
          owner and visibility of the row the caller just wrote, an advisory lock, then whether \
-         another row with the same digest, claim, owner AND visibility exists. Private, and the \
-         match is restricted to the tenancy of the row the caller was allowed to write, so it \
-         can only find a row the caller could read; a viewer predicate would add nothing and \
-         must not widen the match. Returns one boolean.",
+         another row with the same digest, claim, owner AND visibility exists, or, for a public \
+         row, a public one the same person filed under another owner. Private, and the match \
+         is restricted to the tenancy of the row the caller was allowed to write and to public \
+         rows, so it can only find a row the caller could read; a viewer predicate would add \
+         nothing and must not widen the match. Returns one boolean.",
     ),
     (
         "group_key_epoch.rs",
