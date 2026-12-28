@@ -595,6 +595,9 @@ const PROTECTED: &[&str] = &[
     "tasks",
     // Migration 537 (backlog 75d6dd3c): 442's posture.
     "source_artifacts",
+    // Migration 538: a row is read with the records it names.
+    "events",
+    "learning_events",
     // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
     // tenancy.
     "evidence_embeddings",
@@ -1700,6 +1703,47 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
     // the same "the exemption is broader than the thing exempted" mistake the
     // policies themselves made. An entry here excuses exactly one arm.
     const ROW_ONLY_BY_DESIGN: &[(&str, &str, &str)] = &[
+        (
+            "events_insert",
+            "true",
+            "538: every session files an event (stamped, unstamped, elevated, maintenance) and \
+             reads nothing back. INSERT only; 250's trigger and the grant refuse the rest.",
+        ),
+        (
+            "events_session_kind",
+            "<> 'tool.invoked'",
+            "538: a RESTRICTIVE policy grants nothing. This arm leaves a row that is not a tool \
+             call to `events_read`; a tool call needs the sibling arm keyed on \
+             `epigraph_principal_id()`.",
+        ),
+        (
+            "events_session_kind",
+            "epigraph_event_edge_exists",
+            "538: the same restrictive policy: an `edge.*` row needs its edge to exist, for \
+             every application session. Who may read that edge is `events_read`'s question.",
+        ),
+        (
+            "learning_events_insert",
+            "true",
+            "538: a lesson is written beside the challenge the same transaction resolves, whose \
+             own policies decide; `learning_events_elevated_no_insert` refuses an elevated one.",
+        ),
+        (
+            "learning_events_read",
+            "challenges ch",
+            "538: the subquery runs as the session, so the policies of `challenges` and `claims` \
+             key it; the split cannot see through the join.",
+        ),
+        (
+            "learning_events_read",
+            "FROM claims a",
+            "538: as the arm above, for the first conflict claim. `claims` policies key it.",
+        ),
+        (
+            "learning_events_read",
+            "FROM claims b",
+            "538: as the arm above, for the second conflict claim. `claims` policies key it.",
+        ),
         (
             "mass_functions_operator_team_insert",
             "truth_value_seed",
@@ -3334,9 +3378,8 @@ async fn hidden_claim_ids_still_classifies_on_the_app_role_under_force(pool: PgP
 /// have different authority. Before PR-25 both read `claims` directly, so on a
 /// role `claims_tenancy` applies to they were filtered identically, the
 /// conjunction became unsatisfiable, and **nothing was suppressed at all** —
-/// fail-OPEN, and `events` carries no RLS of its own (it is absent from 077 and
-/// from 079's `protected` array, verified in the catalog), so this predicate is
-/// the only tenancy control on that read path. That was
+/// fail-OPEN, and `events` then carried no RLS of its own, so this predicate was
+/// the only tenancy control on that read path (538 adds the row policy). That was
 /// `F-PR24-event-list-existence-arm-collapses-under-force`.
 ///
 /// Nothing in the pre-existing suite could see it, and no `epigraph-db` test
@@ -3382,15 +3425,13 @@ async fn hidden_claim_ids_still_classifies_on_the_app_role_under_force(pool: PgP
 ///    lost `SELECT` grant on `claims`) satisfies every *positive* assertion
 ///    here, and property 1 is the only negative one.
 ///
-/// # The GUCs are deliberately left UNSET for the main arms
+/// # Stamped and unstamped arms
 ///
-/// That is the production shape: all three callers
-/// (`routes/events.rs::list_events`, `routes/events.rs::graph_snapshot`, MCP
-/// `tools/events.rs::list_events`) pass a raw `&PgPool` sourced from
-/// `state.db_pool` / `server.pool`, and nothing on the request path stamps it
-/// (`D-PR17-request-path-never-stamps-session-gucs`). The final arm stamps them
-/// coherently and asserts the answers are *unchanged*, which is the
-/// GUC-independence property the definer frame buys.
+/// Since migration 538 the row policy on `events` judges the SESSION's groups
+/// and the query's predicate judges the VIEWER; a row is returned only when both
+/// admit it. So the test reads unstamped (the member's own private event is
+/// withheld: fail closed) and stamped with the owning group (the member gets it,
+/// a stranger's viewer still does not).
 ///
 /// Assertions are by id membership, never by position or length: all four
 /// events are inserted with `created_at = NOW()`, so `ORDER BY created_at DESC`
@@ -3542,7 +3583,7 @@ async fn event_list_still_suppresses_on_the_app_role_under_force(pool: PgPool) {
          SUPPRESSED on the app role. Returning it is the collapse this repair \
          exists to close: both inner arms filtered identically, the conjunction \
          unsatisfiable, the outer EXISTS always false — fail-OPEN, and `events` \
-         has no RLS behind it. Got: {seen:?}"
+         has no RLS behind it before 538. Got: {seen:?}"
     );
     assert!(
         seen.contains(&ev_public),
@@ -3561,17 +3602,32 @@ async fn event_list_still_suppresses_on_the_app_role_under_force(pool: PgPool) {
          on visibility"
     );
 
-    // ---- (2): the member. This is the property an existence-arm-only repair
-    // fails, and it fails it SILENTLY and in the over-suppressing direction.
+    // ---- (2a): the member, UNSTAMPED. The row policy of 538 judges the
+    // session, which belongs to no group, so the read fails closed: a caller
+    // that forgets the stamp loses rows and never gains one.
+    let unstamped_member = visible_ids(&app_pool, &member, member_agent).await;
+    assert_eq!(
+        unstamped_member, seen,
+        "an unstamped session reads what a member of no group reads"
+    );
+
+    // ---- (2b): the member, on a session stamped with its groups, as every
+    // reader runs. This is the property an existence-arm-only repair fails, and
+    // it fails it SILENTLY and in the over-suppressing direction.
+    sqlx::query("SELECT set_config('epigraph.group_ids', $1, false)")
+        .bind(group.to_string())
+        .execute(&app_pool)
+        .await
+        .expect("stamp epigraph.group_ids");
+    assert_stamp_landed(&app_pool, group).await;
     let for_member = visible_ids(&app_pool, &member, member_agent).await;
     assert!(
         for_member.contains(&ev_private),
         "a member of the owning group must still RECEIVE the event naming its \
-         own group-private claim, on an UNSTAMPED app-role connection — which \
-         is the shape all three callers have. Without this, a predicate that \
-         suppresses every event naming any existing claim passes every \
-         assertion above, and production would silently drop a member's own \
-         group-visible events. Got: {for_member:?}"
+         own group-private claim. Without this, a predicate that suppresses \
+         every event naming any existing claim passes every assertion above, \
+         and production would silently drop a member's own group-visible \
+         events. Got: {for_member:?}"
     );
     assert!(
         for_member.contains(&ev_public)
@@ -3580,29 +3636,14 @@ async fn event_list_still_suppresses_on_the_app_role_under_force(pool: PgPool) {
         "the member sees the other three too. Got: {for_member:?}"
     );
 
-    // ---- GUC-INDEPENDENCE. Stamp the session coherently and assert both
-    // answers are unchanged. The repair puts both arms inside the definer frame,
-    // so the viewer — not `epigraph_session_groups()` — is the only authority
-    // either arm consults.
-    sqlx::query("SELECT set_config('epigraph.group_ids', $1, false)")
-        .bind(group.to_string())
-        .execute(&app_pool)
-        .await
-        .expect("stamp epigraph.group_ids");
-    assert_stamp_landed(&app_pool, group).await;
-
-    let stamped_member = visible_ids(&app_pool, &member, member_agent).await;
+    // ---- The query's own predicate still judges the VIEWER: the owning
+    // group's stamp does not serve its rows to a stranger.
     let stamped_stranger = visible_ids(&app_pool, &stranger, member_agent).await;
-    assert_eq!(
-        stamped_member, for_member,
-        "stamping must not change the member's answer"
-    );
     assert_eq!(
         stamped_stranger, seen,
         "stamping the OWNING group must not make the private claim's event \
-         visible to a STRANGER. The viewer is the authority here, not the \
-         session GUC — and a test that relied on the GUC instead would have \
-         passed on the unfixed tree."
+         visible to a STRANGER: the query's own predicate consults the viewer, \
+         not the session."
     );
 }
 

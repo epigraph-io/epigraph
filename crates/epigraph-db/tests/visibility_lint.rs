@@ -1723,7 +1723,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "event.rs",
         "log_bounds",
-        "READ of positions in the event log (migration 499): the snapshot horizon, the highest \
+        "READ of positions in the event log (migration 499), through 538's definer \
+         `epigraph_event_log_bounds`: the snapshot horizon, the highest \
          `events.written_xact` below it, and the transaction and `graph_version` where the page's \
          scan budget ends. The horizon moves with every write \
          transaction in the cluster. By replaying cursors, a caller can learn how many hidden \
@@ -4463,7 +4464,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "ingest_author.rs",
         "registered_name_conn",
         "UNTENANTED. The name an agent was registered under, from its `agent.registered` event \
-         (backlog def105f5): `events` has no visibility column. Compared with the document's own \
+         (backlog def105f5): it names no claim and no edge, so 538's policy shows it to every \
+         session. Compared with the document's own \
          spelling for a node renamed since, and never output.",
     ),
     (
@@ -5140,6 +5142,13 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "event.rs",
+        "get_latest_version",
+        "READ of one number, the highest `events.graph_version` of the whole log, through \
+         `epigraph_events_latest_version()` (538, SECURITY DEFINER). A write counter, not a \
+         row: a viewer has nothing to narrow, and over the readable rows it would be too low.",
+    ),
+    (
         "run.rs",
         "unknown_agents",
         "READ of which of the caller's own ids name no `agents` row. `agents` carries its own \
@@ -5227,7 +5236,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "learning_event.rs",
         "insert",
-        "INSERT INTO `learning_events` (no tenancy columns, no row security). The route writes \
+        "INSERT INTO `learning_events` (no tenancy columns; 538 lets every session but an \
+         elevated one append). The route writes \
          it on the stamped transaction that filed the challenge it names, and `list` filters by \
          the challenge and claims with the viewer (backlog 30c84267).",
     ),

@@ -64,6 +64,11 @@ const ARMED_READ_WRITE: &[(&str, &str)] = &[
 const ARMED_READ_ONLY: &[(&str, &str)] = &[
     ("privatization_audit", "T-AUDIT"),
     ("security_events", "T-AUDIT"),
+    // T-AUDIT (migration 538): the event log. Best-effort publishers append to it
+    // on whatever session did the work, so a refusal would drop the record. What
+    // elevation must not widen (another agent's `tool.invoked` rows) is a
+    // restrictive policy of its own.
+    ("events", "T-AUDIT"),
 ];
 
 /// Write refusal only (T-DROP): retired machinery the application can still
@@ -105,6 +110,10 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // claim settled carries that claim's tenancy; an elevated session reads it
     // as its plain viewer does and writes none.
     ("claim_resolutions", "T-PLAN"),
+    // T-PLAN (migration 538): a lesson is read with its challenge and the claims
+    // it names, whose own elevated arms its policy reads through; an elevated
+    // session writes none.
+    ("learning_events", "T-PLAN"),
     // T-PLAN (migration 472, backlog 75d6dd3c): an analysis carries the tenancy
     // of the claims it concludes on; an elevated session reads it as its plain
     // viewer does and writes none, as for experiments.
@@ -139,6 +148,8 @@ const ARMED_AFTER_126: &[&str] = &[
     "analyses",
     "evidence_embeddings",
     "claim_resolutions",
+    "events",
+    "learning_events",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write
