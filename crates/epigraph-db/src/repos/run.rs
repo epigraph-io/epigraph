@@ -18,6 +18,19 @@
 //! and need not come back as the float it was sent as. `previous_hash` chains
 //! the revisions of one run.
 //!
+//! # What reading the chain shows, and what it cannot
+//!
+//! [`RunRepository::revisions_conn`] answers the records together with a
+//! [`RunChain`]: whether each record names the one before it, whether any
+//! revision up to the run's own is one the reader does not see, and whether a
+//! record lies past it. A broken chain never hides a record: the reader gets
+//! all of them and what is wrong.
+//!
+//! It CANNOT see a last record that was removed when the run's row was set
+//! back to the revision before it: what is left is a whole, shorter chain.
+//! Only a copy of the later digest kept elsewhere shows that. Nor can it tell
+//! a record that is missing from one this reader may not read.
+//!
 //! The status, the times, the protocol and the methods are NOT in the record;
 //! they still change on their own.
 
@@ -171,6 +184,106 @@ pub struct RunRevision {
     pub signature_valid: bool,
     /// For the current revision: the run's own columns are what it recorded.
     pub matches_run: Option<bool>,
+}
+
+/// What is wrong at one revision of a run's chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainFault {
+    /// The record does not name the digest of the record before it; or it is
+    /// the first and names one.
+    PreviousHash,
+    /// The run is not at this revision yet.
+    PastTheRun,
+    /// The run is at this revision and holds another digest.
+    NotTheRunsHash,
+}
+
+impl ChainFault {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreviousHash => "previous_hash_mismatch",
+            Self::PastTheRun => "past_the_run_revision",
+            Self::NotTheRunsHash => "not_the_run_revision_hash",
+        }
+    }
+}
+
+/// The links between a run's records, over every record the reader sees,
+/// whatever page of them was asked for. It says nothing about a record's own
+/// content or signature ([`RunRevision`] does), nor about a removed last record
+/// (module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunChain {
+    /// The run's revision when the chain was read.
+    pub revision: i32,
+    /// `(revision, what is wrong)`, in order.
+    pub faults: Vec<(i32, ChainFault)>,
+    /// The revisions, as inclusive ranges, that the run counts and this reader
+    /// sees no record of: missing, or withheld from this reader.
+    pub unseen: Vec<(i32, i32)>,
+}
+
+impl RunChain {
+    /// `broken` with a fault, else `incomplete` with an unseen revision, else
+    /// `unbroken`.
+    #[must_use]
+    pub fn status(&self) -> &'static str {
+        if !self.faults.is_empty() {
+            "broken"
+        } else if !self.unseen.is_empty() {
+            "incomplete"
+        } else {
+            "unbroken"
+        }
+    }
+}
+
+/// One record's place in the chain.
+#[derive(Debug, Clone)]
+struct Link {
+    revision: i32,
+    content_hash: Vec<u8>,
+    previous_hash: Option<String>,
+}
+
+/// Check `links`, ordered by revision (one record a revision: the unique index
+/// of migration 494), against the run they belong to.
+fn check_chain(revision: i32, revision_hash: Option<&[u8]>, links: &[Link]) -> RunChain {
+    let mut faults = Vec::new();
+    let mut unseen = Vec::new();
+    let mut before: Option<&Link> = None;
+    for link in links {
+        let at = link.revision;
+        let last = before.map_or(0, |b| b.revision);
+        if at - last > 1 {
+            // Its predecessor is unseen: `previous_hash` cannot be compared,
+            // but only a first record may name none.
+            if last < revision {
+                unseen.push((last + 1, revision.min(at - 1)));
+            }
+            if link.previous_hash.is_none() {
+                faults.push((at, ChainFault::PreviousHash));
+            }
+        } else if link.previous_hash != before.map(|b| hex::encode(&b.content_hash)) {
+            faults.push((at, ChainFault::PreviousHash));
+        }
+        if at > revision {
+            faults.push((at, ChainFault::PastTheRun));
+        } else if at == revision && revision_hash != Some(link.content_hash.as_slice()) {
+            faults.push((at, ChainFault::NotTheRunsHash));
+        }
+        before = Some(link);
+    }
+    let last = before.map_or(0, |b| b.revision);
+    if last < revision {
+        unseen.push((last + 1, revision));
+    }
+    RunChain {
+        revision,
+        faults,
+        unseen,
+    }
 }
 
 /// The digest of a run's revision: BLAKE3 over a domain, the run's id and the
@@ -506,7 +619,10 @@ impl RunRepository {
     }
 
     /// The recorded revisions of run `id` after revision `after` that `viewer`
-    /// reads, oldest first, each checked.
+    /// reads, oldest first, each checked, and the chain of ALL the revisions
+    /// the viewer reads, whatever the page ([`RunChain`]; the module docs say
+    /// what it cannot see). `None` in place of the chain when the viewer does
+    /// not read the run.
     ///
     /// A revision recorded while the run was private stays with its group when
     /// the run is published (migration 457), so a reader may see fewer
@@ -521,7 +637,46 @@ impl RunRepository {
         id: Uuid,
         after: i32,
         limit: i64,
-    ) -> Result<Vec<RunRevision>, DbError> {
+    ) -> Result<(Vec<RunRevision>, Option<RunChain>), DbError> {
+        // One statement, so the run and its records are of one moment.
+        #[derive(FromRow)]
+        struct ChainRow {
+            run_revision: i32,
+            run_hash: Option<Vec<u8>>,
+            revision: Option<i32>,
+            content_hash: Option<Vec<u8>>,
+            previous_hash: Option<String>,
+        }
+        let sql = viewer.splice(
+            "SELECT x.revision AS run_revision, x.revision_hash AS run_hash, \
+                    (l.patch_payload ->> 'revision')::integer AS revision, l.content_hash, \
+                    l.patch_payload ->> 'previous_hash' AS previous_hash \
+               FROM experiments x \
+               LEFT JOIN provenance_log l \
+                 ON l.record_type = 'experiment' AND l.record_id = x.id \
+                AND (l.patch_payload ->> 'revision')::integer > 0 /* {VISIBILITY:l} */ \
+              WHERE x.id = $1 /* {VISIBILITY:x} */ \
+              ORDER BY 3",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, ChainRow>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(&mut *conn).await?;
+        let run = rows.first().map(|r| (r.run_revision, r.run_hash.clone()));
+        let links: Vec<Link> = rows
+            .into_iter()
+            .filter_map(|r| {
+                Some(Link {
+                    revision: r.revision?,
+                    content_hash: r.content_hash?,
+                    previous_hash: r.previous_hash,
+                })
+            })
+            .collect();
+        let chain = run.map(|(revision, hash)| check_chain(revision, hash.as_deref(), &links));
+
         #[derive(FromRow)]
         struct Row {
             revision: i32,
@@ -600,7 +755,7 @@ impl RunRepository {
                 matches_run: r.matches_run,
             });
         }
-        Ok(out)
+        Ok((out, chain))
     }
 
     /// Which of `ids` name no agent.
@@ -619,5 +774,86 @@ impl RunRepository {
         .bind(ids)
         .fetch_all(executor)
         .await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_chain, ChainFault, Link};
+
+    /// A whole chain of `n` records; record `i` has the digest `[i; 32]`.
+    fn chain(n: u8) -> Vec<Link> {
+        (1..=n)
+            .map(|i| Link {
+                revision: i32::from(i),
+                content_hash: vec![i; 32],
+                previous_hash: (i > 1).then(|| hex::encode([i - 1; 32])),
+            })
+            .collect()
+    }
+
+    /// Every run length up to 6 and every subset of its records a reader may
+    /// see: never broken, and unseen exactly where a record is not shown.
+    #[test]
+    fn a_reader_who_sees_fewer_records_is_told_which_and_never_broken() {
+        for n in 0..=6_u8 {
+            for seen in 0..(1_u32 << n) {
+                let shown = |r: i32| seen & (1 << (r - 1)) != 0;
+                let links: Vec<Link> = chain(n).into_iter().filter(|l| shown(l.revision)).collect();
+                let hash = [n; 32];
+                let got = check_chain(i32::from(n), (n > 0).then_some(&hash[..]), &links);
+                let unseen: Vec<i32> = got.unseen.iter().flat_map(|&(a, b)| a..=b).collect();
+                let want: Vec<i32> = (1..=i32::from(n)).filter(|r| !shown(*r)).collect();
+                assert_eq!(unseen, want, "{n} records, shown {seen:b}");
+                assert_eq!(got.faults, vec![], "{n} records, shown {seen:b}");
+                let status = if want.is_empty() {
+                    "unbroken"
+                } else {
+                    "incomplete"
+                };
+                assert_eq!(got.status(), status);
+            }
+        }
+    }
+
+    #[test]
+    fn each_fault_is_found_at_its_revision() {
+        use ChainFault::{NotTheRunsHash, PastTheRun, PreviousHash};
+        let head = [3_u8; 32];
+        let faults = |revision, links: &[Link]| check_chain(revision, Some(&head), links).faults;
+
+        let mut altered = chain(3);
+        altered[1].content_hash = vec![9; 32];
+        assert_eq!(faults(3, &altered), vec![(3, PreviousHash)]);
+
+        let mut first = chain(3);
+        first[0].previous_hash = Some("00".into());
+        assert_eq!(faults(3, &first), vec![(1, PreviousHash)]);
+
+        let mut unnamed = chain(3);
+        unnamed[2].previous_hash = None;
+        assert_eq!(faults(3, &unnamed), vec![(3, PreviousHash)]);
+        unnamed.remove(1);
+        assert_eq!(faults(3, &unnamed), vec![(3, PreviousHash)]);
+
+        assert_eq!(
+            faults(2, &chain(3)),
+            vec![(2, NotTheRunsHash), (3, PastTheRun)]
+        );
+        assert_eq!(
+            check_chain(0, None, &chain(1)).faults,
+            vec![(1, PastTheRun)]
+        );
+        assert_eq!(
+            check_chain(3, None, &chain(3)).faults,
+            vec![(3, NotTheRunsHash)]
+        );
+    }
+
+    /// The documented limit: a removed last record with the run set back.
+    #[test]
+    fn a_removed_last_record_of_a_run_set_back_is_not_seen() {
+        let got = check_chain(2, Some(&[2; 32]), &chain(2));
+        assert_eq!(got.status(), "unbroken");
     }
 }

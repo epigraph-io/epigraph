@@ -353,6 +353,37 @@ async fn a_revision_is_recorded_signed_and_never_lands_on_a_stale_one(pool: PgPo
         revisions[0]["content_hash"]
     );
     assert_eq!(revisions[1]["matches_run"], true);
+    assert_eq!(
+        body["chain"],
+        json!({"status": "unbroken", "revision": 2, "faults": [], "unseen": []})
+    );
+
+    // A broken chain is told, and the records are still answered.
+    sqlx::raw_sql(
+        "SET session_replication_role = replica; \
+         UPDATE provenance_log SET content_hash = decode(repeat('ab', 32), 'hex') \
+          WHERE record_type = 'experiment' AND patch_payload ->> 'revision' = '1'; \
+         SET session_replication_role = origin;",
+    )
+    .execute(&pool)
+    .await
+    .expect("edit the ledger as its owner");
+    let (status, body) = get(&w, &w.reader, &path).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["revisions"].as_array().map(Vec::len),
+        Some(2),
+        "{body}"
+    );
+    assert_eq!(
+        body["chain"],
+        json!({
+            "status": "broken",
+            "revision": 2,
+            "faults": [{"revision": 2, "fault": "previous_hash_mismatch"}],
+            "unseen": [],
+        })
+    );
 }
 
 /// A reader of a public run whose parent is private learns that there is a
