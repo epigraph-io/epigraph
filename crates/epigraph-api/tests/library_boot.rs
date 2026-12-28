@@ -186,19 +186,19 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
         );
         assert!(!r.line().contains("MARKER"), "{}", r.line());
     }
-    let r = refused_with(
+    for var in [
         "EPIGRAPH_WEBHOOK_SECRET_KEY",
-        OsStr::from_bytes(b"MARKER\xff"),
-    )
-    .await;
-    assert!(matches!(r, BootRefusal::WebhookSecretKey(_)), "{r:?}");
-    assert!(
-        r.line()
-            .contains("EPIGRAPH_WEBHOOK_SECRET_KEY is not valid Unicode"),
-        "{}",
-        r.line()
-    );
-    assert!(!r.line().contains("MARKER"), "{}", r.line());
+        "EPIGRAPH_WEBHOOK_SECRET_KEY_ID",
+    ] {
+        let r = refused_with(var, OsStr::from_bytes(b"MARKER\xff")).await;
+        assert!(matches!(r, BootRefusal::WebhookSecretKey(_)), "{r:?}");
+        assert!(
+            r.line().contains(&format!("{var} is not valid Unicode")),
+            "{}",
+            r.line()
+        );
+        assert!(!r.line().contains("MARKER"), "{}", r.line());
+    }
 
     // A database URL that is not UTF-8 is refused without its text.
     let r = refused_with(

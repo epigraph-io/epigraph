@@ -135,6 +135,9 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
 
+    if let Err(reason) = epigraph_engine::belief_modes::check_unicode() {
+        fail(&reason);
+    }
     // Belief modes (SPEC §10.2, backlog a7ab715d): read once, here, and
     // journalled before anything can stop the run, as the API server does at
     // boot, so the journal shows the modes every job of this run ran under.

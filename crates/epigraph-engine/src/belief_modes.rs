@@ -68,6 +68,10 @@
 //! [`unrecognised`]) so the process can warn at boot: a typo must not
 //! silently enable a mode, and the report on `/health` then shows the mode
 //! the process actually runs, which is what the pre-flip check compares.
+//!
+//! A value that is not Unicode refuses the start instead ([`check_unicode`]):
+//! it cannot be shown in such a warning, and as the default it would turn a
+//! `refuse` guard into `warn`.
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -544,6 +548,22 @@ impl fmt::Display for UnrecognisedFlag {
             self.env, self.value, self.running
         )
     }
+}
+
+/// The environment variable of every flag, in report order.
+#[must_use]
+pub fn env_vars() -> [&'static str; 8] {
+    BeliefModes::default().fields().map(|field| field.env)
+}
+
+/// Refuse a flag whose value is not Unicode. For a process's boot, before it
+/// acts on a mode: [`current`] reads such a flag as unset. (The API server's
+/// environment gates read [`env_vars`] themselves.)
+///
+/// # Errors
+/// The first such variable, by name; never its value.
+pub fn check_unicode() -> Result<(), String> {
+    env_vars().into_iter().try_for_each(crate::env_text::check)
 }
 
 static CURRENT: OnceLock<ModeRead> = OnceLock::new();

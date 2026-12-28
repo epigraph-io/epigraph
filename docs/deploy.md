@@ -832,7 +832,7 @@ For the others, anything else is off.
 | `EPIGRAPH_TENANCY_GAUGE_INTERVAL_SECS` | `30` | The tick of the tenancy gauges exported on the metrics listener. |
 | `OPENAI_API_KEY`, `JINA_API_KEY`, `EMBEDDING_DIMENSION` | unset, unset, `1536` | The embedding provider. OpenAI first; then Jina, which works only in a build with the `jina` feature; otherwise a mock provider for development (`Embedding service: Mock (development only)`). |
 | `CALIBRATION_PATH` | the `calibration.toml` compiled into the binary | An override file. One that does not load is logged as an error, and the compiled-in calibration is served instead. Changes need a restart, and a changed calibration needs a belief recompute after the rollout ([section 11](#every-upgrade-a-calibration-change-needs-a-belief-recompute)). |
-| `EPIGRAPH_ATOM_FOLD` (`legacy`\|`aef_standalone`\|`aef`), `EPIGRAPH_COMPOUND_BELIEF` (`legacy`\|`shadow`\|`progressive`\|`strict`), `EPIGRAPH_COMPOUND_WRITE_GUARD` (`warn`\|`refuse`), `EPIGRAPH_CONTRADICT_COMPOUND_GUARD` (`warn`\|`refuse`), `EPIGRAPH_COMPOUND_SOURCE_EDGES` (`frozen`\|`excluded`), `EPIGRAPH_ATOM_CACHE_MODE` (`display`\|`pure`), `EPIGRAPH_INFERENCE` (`off`\|`shadow`\|`on`) | the first value listed for each | The belief modes. Logged at boot (`belief modes read at startup`) and reported in `/health`. An unrecognised value runs the default and logs `belief-mode flag ignored`. `EPIGRAPH_COMPOUND_WRITE_GUARD` governs the textless BBA writers (MCP `submit_ds_evidence`, `POST /api/v1/frames/:id/evidence`, `POST /api/v1/claims/:id/assess`) on a compound target: `warn` accepts the write (never folded into the compound's cached belief), answers `deprecated_compound_target` and logs a WARN under target `epigraph::compound_write_guard` (writer, claim id, caller) once the write commits, so a request that fails later adds no line; `refuse` refuses it (422 / `invalid_params`, `compound_target`) before anything is written. Read that log before flipping to `refuse`. `EPIGRAPH_CONTRADICT_COMPOUND_GUARD` governs the edge writers (MCP `link_epistemic`, `POST /api/v1/edges`) for a `contradicts` or `refutes` edge onto a claim whose text screens compound and that has no `decomposes_to` children: `warn` writes the edge, answers `partial_contradiction_risk` and logs a WARN under target `epigraph::contradiction_guard` (writer, caller) once the edge commits; `refuse` refuses it (422 / `invalid_params`, `compound_contradiction_target`) before anything is written. `/health` also reports `belief_modes_served`, the mode each flag is actually served in where that can differ from the configured one (`compound_belief`: `progressive` and `strict` are served as `legacy`; `atom_cache_mode` and `inference`, not acted on in this build, are served as `display` and `off`). Every belief mode is compared by the CLI wave bins' mode check, so set a flag in their environment too before flipping it, and deploy the wave bins together with the API when a release adds a flag (a bin refuses a `/health` that reports a flag it does not know, and the reverse). |
+| `EPIGRAPH_ATOM_FOLD` (`legacy`\|`aef_standalone`\|`aef`), `EPIGRAPH_COMPOUND_BELIEF` (`legacy`\|`shadow`\|`progressive`\|`strict`), `EPIGRAPH_COMPOUND_WRITE_GUARD` (`warn`\|`refuse`), `EPIGRAPH_CONTRADICT_COMPOUND_GUARD` (`warn`\|`refuse`), `EPIGRAPH_COMPOUND_SOURCE_EDGES` (`frozen`\|`excluded`), `EPIGRAPH_ATOM_CACHE_MODE` (`display`\|`pure`), `EPIGRAPH_INFERENCE` (`off`\|`shadow`\|`on`) | the first value listed for each | The belief modes. Logged at boot (`belief modes read at startup`) and reported in `/health`. An unrecognised value runs the default and logs `belief-mode flag ignored`; one that is not valid Unicode refuses the start. `EPIGRAPH_COMPOUND_WRITE_GUARD` governs the textless BBA writers (MCP `submit_ds_evidence`, `POST /api/v1/frames/:id/evidence`, `POST /api/v1/claims/:id/assess`) on a compound target: `warn` accepts the write (never folded into the compound's cached belief), answers `deprecated_compound_target` and logs a WARN under target `epigraph::compound_write_guard` (writer, claim id, caller) once the write commits, so a request that fails later adds no line; `refuse` refuses it (422 / `invalid_params`, `compound_target`) before anything is written. Read that log before flipping to `refuse`. `EPIGRAPH_CONTRADICT_COMPOUND_GUARD` governs the edge writers (MCP `link_epistemic`, `POST /api/v1/edges`) for a `contradicts` or `refutes` edge onto a claim whose text screens compound and that has no `decomposes_to` children: `warn` writes the edge, answers `partial_contradiction_risk` and logs a WARN under target `epigraph::contradiction_guard` (writer, caller) once the edge commits; `refuse` refuses it (422 / `invalid_params`, `compound_contradiction_target`) before anything is written. `/health` also reports `belief_modes_served`, the mode each flag is actually served in where that can differ from the configured one (`compound_belief`: `progressive` and `strict` are served as `legacy`; `atom_cache_mode` and `inference`, not acted on in this build, are served as `display` and `off`). Every belief mode is compared by the CLI wave bins' mode check, so set a flag in their environment too before flipping it, and deploy the wave bins together with the API when a release adds a flag (a bin refuses a `/health` that reports a flag it does not know, and the reverse). |
 | `RUST_LOG` | `info,epigraph_api=debug` | Log filter. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | In an `otel` build, only logged: the OTLP exporter is not initialised by this binary. |
 
@@ -926,7 +926,7 @@ at a time.
 | Variable | Read by | Default | Meaning |
 |---|---|---|---|
 | `RERANK_API_KEY` | the MCP server, for `recall_with_context` called with `rerank: true` | unset | The key for a cross-encoder rerank service. Unset → the call degrades to plain ANN order with a warning. Set → the query and the candidate claims' content are sent to `RERANK_ENDPOINT`. |
-| `RERANK_ENDPOINT`, `RERANK_MODEL` | as above, only when `RERANK_API_KEY` is set | `https://api.cohere.com/v2/rerank`, `rerank-english-v3.0` | The rerank endpoint and the model it is asked for. |
+| `RERANK_ENDPOINT`, `RERANK_MODEL` | as above, only when `RERANK_API_KEY` is set | `https://api.cohere.com/v2/rerank`, `rerank-english-v3.0` | The rerank endpoint and the model it is asked for. An endpoint that is set but is not valid Unicode refuses the start; the default is used only when it is unset. |
 | `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | the built-in Anthropic client (`epigraph_service::llm`, re-exported as the CLI's `enrichment::llm_client`): the CLIs that call an LLM (`decompose_claims`, `protocol_gen`, `method_search`, `embed_bridge`, `rerank_bridges`, `ingest_git --enricher llm`) and the API server in a `genai` build | unset | Credentials for the Anthropic API. The OAuth token is used when both are set. With neither, the `epigraph` auto-detect selector finds no active provider and the caller fails. |
 | `EPIGRAPH_CLAUDE_CREDENTIALS_FILE` | the same Anthropic client, with `CLAUDE_CODE_OAUTH_TOKEN` | unset | A file holding the current Claude login in the Claude CLI's shape (`claudeAiOauth.accessToken`), for a host where another process renews the login while the program runs. After a 401 to its OAuth token the client reads the file, for up to 5 seconds until it holds another token, and sends the call once more. The file is never written, and never read with an API key. Unset, or with no other token in the file, a 401 fails the call. |
 | `ENRICHMENT_MODEL` | the same client | `claude-sonnet-5-6` | The model that client requests. |
@@ -6297,21 +6297,46 @@ migrations those scans. It does not replace the stop.
 
 ### Stricter start-up checks (no migration): check the JWT secret first
 
-The API, and every MCP server given `EPIGRAPH_JWT_SECRET`, refuses to start with
-a secret that is blank, has fewer than 5 different bytes, or repeats one unit
-shorter than 16 bytes. A server that runs today on such a secret stops at its
-next restart. A secret from `openssl rand` passes. This prints `ok` or
-`refused` for the secret in its environment, and never the secret:
+The API, and every MCP server that listens (`--listen`) with an
+`EPIGRAPH_JWT_SECRET`, refuses to start with a secret that is blank, has fewer
+than 5 different bytes, repeats one unit shorter than 16 bytes, is not valid
+Unicode, or is the committed development literal with blanks or quotes around
+it. A server that runs today on such a secret stops at its next restart. A
+secret from `openssl rand -hex 32` passes. An MCP server on stdio does not check
+the secret.
+
+Before the restart, ask the NEW `server` binary about the keys of each running
+process that holds the secret: the API, the listening MCP servers and the
+extensions. `server --check-jwt-keys` applies the start's own check to
+`EPIGRAPH_JWT_SIGNING_KEY` and `EPIGRAPH_JWT_SECRET`, opens no database and no
+port, and prints `ok` (exit status 0) or the reason (exit status 1), never a key.
+Run this as root, with the process id and the full path of the new binary:
 
 ```bash
-python3 -c 'import os; s = os.environb.get(b"EPIGRAPH_JWT_SECRET", b""); print("refused" if len(s) < 32 or len(set(s)) < 5 or any(s[p:] == s[:-p] for p in range(1, 16)) else "ok")'
+python3 -I -c 'import os, sys; e = dict(v.split(b"=", 1) for v in open("/proc/" + sys.argv[1] + "/environ", "rb").read().split(b"\0") if b"=" in v); os.chdir("/"); os.execve(sys.argv[2], [sys.argv[2], "--check-jwt-keys"], {k: v for k, v in e.items() if k in (b"EPIGRAPH_JWT_SECRET", b"EPIGRAPH_JWT_SIGNING_KEY")})' <pid> <path to the new server binary>
 ```
+
+The keys go from the running process to the check without being typed: they are
+not in the shell's history, on a command line or on the screen. Do not set the
+variable by hand for this.
+
+- `EPIGRAPH_JWT_SECRET is empty` means that the process has neither key in its
+  environment. That is right for an MCP server or an extension that verifies with
+  a JWKS alone. A key given by `--jwt-secret`, or in a `.env` file beside the
+  process, is not in its environment, so the check does not see it.
+- The check ignores `EPIGRAPH_ALLOW_INSECURE_SECRET`.
+- It answers for the environment the process was started with, not for an
+  environment file edited since.
 
 Replacing the secret ends every HS256 token it signed; restart the API and every
 verifier together.
 
 A variable the start-up checks read whose value is not valid Unicode refuses the
-start and is named; it used to count as unset.
+start and is named; it used to count as unset. Besides the keys and the settings
+those checks parse, that holds for `EPIGRAPH_ASSERTION_V1`,
+`EPIGRAPH_OAUTH_REDIRECT_ORIGINS` and `EPIGRAPH_REQUIRE_SIGNATURES` (API), and
+for `RERANK_ENDPOINT` and the belief-mode flags (API and MCP; the flags also in
+`drain_jobs` and the CLI wave bins).
 
 ### Broken HTTPS stops the API (no migration): check the TLS setting first
 
@@ -6806,7 +6831,7 @@ Do not improvise it against a live database without that entry's context.
 | Symptom (exact text where the code emits one) | Cause and fix |
 |---|---|
 | `ERROR: MAINTENANCE_DATABASE_URL is set; a request-serving process never holds the maintenance DSN (operator decision D9). ...` | The API or an MCP unit has the maintenance DSN in its environment (an EnvironmentFile, `.env`, or an MCP client's env block). Remove it. |
-| `FATAL: EPIGRAPH_JWT_SECRET is empty. ...` / `... is N bytes; minimum is 32` / `... is blank` / `... repeated ...` / `... is the committed dev literal; refusing to start in production` | Set a generated secret (`openssl rand -hex 32`), or `EPIGRAPH_JWT_SIGNING_KEY`. `EPIGRAPH_ALLOW_INSECURE_SECRET=1` is for development and CI only. |
+| `FATAL: EPIGRAPH_JWT_SECRET is empty. ...` / `... is shorter than the minimum of 32 bytes` / `... is blank` / `... repeated ...` / `... is the committed dev literal; refusing to start in production` | Set a generated secret (`openssl rand -hex 32`), or `EPIGRAPH_JWT_SIGNING_KEY`. `EPIGRAPH_ALLOW_INSECURE_SECRET=1` is for development and CI only. |
 | `FATAL: EPIGRAPH_JWT_SIGNING_KEY is not hex. ...` / `... is N bytes; an Ed25519 seed is 32 (64 hex characters)` | Fix the key: 64 hex characters. The opt-out does not skip this check. |
 | `FATAL: HTTPS is misconfigured: ...` | The line names the variable and the fault. Repair the file or value, or unset both `EPIGRAPH_TLS_CERT` and `EPIGRAPH_TLS_KEY` for plain HTTP behind a proxy. |
 | `failed to build providers registry: "providers.toml not found at ..."` | Create `providers.toml` (empty is valid) or set `EPIGRAPH_PROVIDERS_CONFIG`. The template is `providers.toml.example`. |

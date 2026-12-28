@@ -608,10 +608,11 @@ pub async fn revise_run(
 ///
 /// `chain` checks the links between the records ([`chain_json`]). A broken
 /// chain is still a `200` with every record: the caller is told what is wrong
-/// and keeps what there is. `unbroken` does not show that nothing was removed:
-/// a removed LAST record whose run was set back with it leaves a whole chain.
-/// Keep a run's `revision_hash` elsewhere to notice that. Nor does it cover the
-/// records' own checks (`content_matches`, `signature_valid`, `matches_run`).
+/// and keeps what there is. `unbroken` means that the numbers and the links fit
+/// together: without signatures it does not show that the records were not all
+/// rewritten, and removed LAST records, any number of them or all, leave a whole
+/// chain when the run was set back with them. Keep a run's `revision_hash`
+/// elsewhere to notice either. Nor does it cover the records' own checks (`content_matches`, `signature_valid`, `matches_run`).
 pub async fn list_run_revisions(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,

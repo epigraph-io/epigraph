@@ -161,10 +161,11 @@ impl std::fmt::Debug for ExchangedToken {
 }
 
 /// Fail-closed production secret gate. Returns `Err(reason)` if the secret is
-/// empty, shorter than [`MIN_SECRET_LEN`] bytes, equal to [`DEV_JWT_SECRET`],
-/// blank, or trivially repeated: fewer than [`MIN_SECRET_DISTINCT_BYTES`]
+/// empty, shorter than [`MIN_SECRET_LEN`] bytes, equal to [`DEV_JWT_SECRET`]
+/// (also with blanks or quotes around it), blank, or trivially repeated: fewer than [`MIN_SECRET_DISTINCT_BYTES`]
 /// different bytes, or a text shorter than [`MIN_SECRET_PERIOD`] bytes over
-/// and over (the last copy may be cut short). No reason echoes the secret.
+/// and over (the last copy may be cut short). No reason echoes any part of the
+/// secret, nor its length.
 ///
 /// It is not a strength estimate: a long guessable phrase passes.
 ///
@@ -177,11 +178,17 @@ pub fn assert_production_secret(secret: &[u8]) -> Result<(), String> {
     }
     if secret.len() < MIN_SECRET_LEN {
         return Err(format!(
-            "EPIGRAPH_JWT_SECRET is {} bytes; minimum is {MIN_SECRET_LEN}",
-            secret.len()
+            "EPIGRAPH_JWT_SECRET is shorter than the minimum of {MIN_SECRET_LEN} bytes"
         ));
     }
-    if secret == DEV_JWT_SECRET {
+    // The literal copied with a line end or its quotes is still the literal.
+    let padding = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'');
+    let bare = secret
+        .iter()
+        .position(|b| !padding(b))
+        .zip(secret.iter().rposition(|b| !padding(b)))
+        .map(|(first, last)| &secret[first..=last]);
+    if bare == Some(DEV_JWT_SECRET) {
         return Err(
             "EPIGRAPH_JWT_SECRET is the committed dev literal; refusing to start in production"
                 .to_string(),
@@ -1612,7 +1619,9 @@ mod tests {
     #[test]
     fn assert_production_secret_rejects_short() {
         // 31 bytes — one below the 32-byte floor.
-        assert!(assert_production_secret(b"0123456789012345678901234567890").is_err());
+        let reason = assert_production_secret(b"0123456789012345678901234567890").unwrap_err();
+        assert!(!reason.contains("31"), "tells the length: {reason}");
+        assert!(!reason.contains("01234567"), "{reason}");
     }
 
     #[test]
@@ -1621,6 +1630,19 @@ mod tests {
             assert_production_secret(DEV_JWT_SECRET).is_err(),
             "the committed dev literal must never pass the production gate"
         );
+        let dev = std::str::from_utf8(DEV_JWT_SECRET).unwrap();
+        for copied in [
+            format!("{dev}\n"),
+            format!("{dev}\r\n"),
+            format!(" {dev}\t"),
+            format!("\"{dev}\""),
+            format!("'{dev}'\n"),
+        ] {
+            let reason = assert_production_secret(copied.as_bytes()).expect_err(&copied);
+            assert!(reason.contains("dev literal"), "{copied:?}: {reason}");
+        }
+        // Only around it: a secret that contains it is another secret.
+        assert!(assert_production_secret(format!("{dev}x").as_bytes()).is_ok());
     }
 
     #[test]
@@ -1650,7 +1672,11 @@ mod tests {
         ] {
             let reason = assert_production_secret(weak.as_bytes()).expect_err(&weak);
             assert!(reason.contains(why), "{weak:?}: {reason}");
-            assert!(!reason.contains(&weak), "{reason}");
+            // Not the unit either, which a refusal could name to be helpful.
+            let start: String = weak.chars().take(8).collect();
+            for shown in [&weak, &start] {
+                assert!(!reason.contains(shown.as_str()), "{weak:?}: {reason}");
+            }
             // As the only key and as the accept window beside a signing key.
             let seed = "11".repeat(32);
             for signing_key in [None, Some(seed.as_str())] {
@@ -1688,6 +1714,8 @@ mod tests {
             "correct horse battery staple and more",
             "0123456789abcdef0123456789abcdef",
             "a-window-secret-that-is-at-least-32-bytes",
+            // Exactly 5 different bytes.
+            "abcdeabcdeaabbccddeeabcdeeeedcba",
         ] {
             assert_eq!(assert_production_secret(phrase.as_bytes()), Ok(()));
         }

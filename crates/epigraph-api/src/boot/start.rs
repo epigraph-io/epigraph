@@ -278,11 +278,9 @@ pub async fn boot(extensions: Vec<RouterExtension>) -> Result<(Router, BootHandl
     // request-signing middleware (`middleware::require_signature`) was deleted;
     // transport authentication is OAuth2 Bearer, unconditionally.
     //
-    // The operator-facing env var name is deliberately unchanged.
-    let require_packet_signatures = std::env::var("EPIGRAPH_REQUIRE_SIGNATURES")
-        .ok()
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+    // The operator-facing env var name is deliberately unchanged
+    // (EPIGRAPH_REQUIRE_SIGNATURES, read by the gates).
+    let require_packet_signatures = env.require_packet_signatures;
     // Public HTTPS base URL this API is reachable at externally (no trailing
     // slash), used to build OAuth discovery documents and consent/redirect
     // links. Defaults to localhost for local dev/CI (read by the gates).

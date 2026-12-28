@@ -26,10 +26,16 @@
 //! record lies past it. A broken chain never hides a record: the reader gets
 //! all of them and what is wrong.
 //!
-//! It CANNOT see a last record that was removed when the run's row was set
-//! back to the revision before it: what is left is a whole, shorter chain.
-//! Only a copy of the later digest kept elsewhere shows that. Nor can it tell
-//! a record that is missing from one this reader may not read.
+//! `unbroken` means that the numbers and the links fit together, and no more:
+//!
+//! * without signatures it does not show that the records were not all
+//!   rewritten, each digest and the run's own with them;
+//! * it cannot see that the last records, any number of them or all, were
+//!   removed and the run's row set back with them: what is left is a whole,
+//!   shorter chain.
+//!
+//! Only a copy of a digest kept elsewhere shows either. Nor can it tell a
+//! record that is missing from one this reader may not read.
 //!
 //! The status, the times, the protocol and the methods are NOT in the record;
 //! they still change on their own.
@@ -211,8 +217,8 @@ impl ChainFault {
 
 /// The links between a run's records, over every record the reader sees,
 /// whatever page of them was asked for. It says nothing about a record's own
-/// content or signature ([`RunRevision`] does), nor about a removed last record
-/// (module docs).
+/// content or signature ([`RunRevision`] does), nor that no record was rewritten
+/// or removed (module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunChain {
     /// The run's revision when the chain was read.
@@ -850,10 +856,38 @@ mod tests {
         );
     }
 
-    /// The documented limit: a removed last record with the run set back.
+    /// A break outranks a gap, and a gap ends at the run's own revision.
     #[test]
-    fn a_removed_last_record_of_a_run_set_back_is_not_seen() {
-        let got = check_chain(2, Some(&[2; 32]), &chain(2));
-        assert_eq!(got.status(), "unbroken");
+    fn a_chain_with_a_fault_and_a_gap_is_broken_and_still_lists_the_gap() {
+        use ChainFault::{PastTheRun, PreviousHash};
+        let mut links = chain(6);
+        links[4].previous_hash = Some("00".into());
+        links.remove(1);
+        let got = check_chain(6, Some(&[6; 32]), &links);
+        assert_eq!(got.faults, vec![(5, PreviousHash)]);
+        assert_eq!(got.unseen, vec![(2, 2)]);
+        assert_eq!(got.status(), "broken");
+
+        // Records 1 and 6 of a run at 3: 4 and 5 are not the run's.
+        let links = [chain(1).remove(0), chain(6).remove(5)];
+        let got = check_chain(3, Some(&[3; 32]), &links);
+        assert_eq!(got.unseen, vec![(2, 3)]);
+        assert_eq!(got.faults, vec![(6, PastTheRun)]);
+        assert_eq!(got.status(), "broken");
+    }
+
+    /// The documented limit: removed last records with the run set back, one,
+    /// some or all.
+    #[test]
+    fn removed_last_records_of_a_run_set_back_are_not_seen() {
+        for left in 0..=2_u8 {
+            let head = [left; 32];
+            let got = check_chain(
+                i32::from(left),
+                (left > 0).then_some(&head[..]),
+                &chain(left),
+            );
+            assert_eq!(got.status(), "unbroken", "{left} left");
+        }
     }
 }
