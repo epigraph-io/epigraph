@@ -602,7 +602,8 @@ async fn graph_query_walk_does_not_cross_a_retired_edge(pool: PgPool) {
 async fn whole_graph_edges_skip_a_retired_edge(pool: PgPool) {
     let star = Star::seed(&pool, "supports", true).await;
     let viewer = public_viewer(&pool).await;
-    let rows = EdgeRepository::list_all(&pool, &viewer, 1000)
+    let mut conn = pool.acquire().await.expect("acquire");
+    let rows = EdgeRepository::list_all(&mut conn, &viewer, 1000)
         .await
         .expect("list_all");
     let got: BTreeSet<Uuid> = rows

@@ -96,18 +96,20 @@ async fn a_deferred_supersede_names_every_readable_dependent(pool: PgPool) {
 
     // Preconditions, each of which would make an assertion below vacuous.
     assert_eq!(bba_count(&pool, b).await, 0, "B must hold no BBA");
+    let mut conn = pool.acquire().await.expect("acquire");
     assert!(
-        epigraph_db::EdgeRepository::visible_to(&pool, &viewer, a_to_p)
+        epigraph_db::EdgeRepository::visible_to(&mut conn, &viewer, a_to_p)
             .await
             .expect("edge visibility"),
         "the caller must be able to read the A->P edge"
     );
     assert!(
-        !epigraph_db::EdgeRepository::visible_to(&pool, &viewer, a_to_h)
+        !epigraph_db::EdgeRepository::visible_to(&mut conn, &viewer, a_to_h)
             .await
             .expect("edge visibility"),
         "the caller must not be able to read the A->H edge"
     );
+    drop(conn);
     let readable = epigraph_db::ClaimRepository::visible_claim_ids(&pool, &viewer, &[p, b, c, h])
         .await
         .expect("claim visibility");

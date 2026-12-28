@@ -2209,7 +2209,7 @@ pub async fn list_edges(
     // cascade. Per #65: source_type defaults to None (not "claim") so
     // callers querying non-claim sources don't get silently filtered.
     let mut rows = EdgeRepository::list_filtered(
-        &mut *read,
+        &mut read,
         &viewer,
         params.source_id,
         params.target_id,
@@ -2268,7 +2268,7 @@ pub async fn get_edge(
     Path(edge_id): Path<Uuid>,
 ) -> Result<Json<EdgeResponse>, ApiError> {
     let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_edge").await?;
-    let mut row: Vec<_> = EdgeRepository::get_visible(&mut *read, &viewer, edge_id)
+    let mut row: Vec<_> = EdgeRepository::get_visible(&mut read, &viewer, edge_id)
         .await?
         .into_iter()
         .collect();
@@ -2371,7 +2371,7 @@ pub async fn claim_neighborhood(
                     relationship: None,
                 };
                 let page = EdgeRepository::incident_page(
-                    &mut *read,
+                    &mut read,
                     &viewer,
                     &of,
                     in_force_at,
@@ -2526,7 +2526,7 @@ pub async fn graph_edges(
         }
     })?;
 
-    let rows = EdgeRepository::list_all(&mut *read, &viewer, 5000).await?;
+    let rows = EdgeRepository::list_all(&mut read, &viewer, 5000).await?;
 
     // Filter to claim-to-claim edges. `list_all` is spliced with `&viewer`, so
     // the endpoint-visibility half of this loop is now the database's job.
@@ -2675,7 +2675,7 @@ pub async fn graph_full(
     })?;
 
     // 1. Fetch all edges (capped)
-    let edge_rows = EdgeRepository::list_all(&mut *read, &viewer, 2000).await?;
+    let edge_rows = EdgeRepository::list_all(&mut read, &viewer, 2000).await?;
 
     // 2. Collect unique entity IDs by type
     let mut claim_ids = std::collections::HashSet::new();

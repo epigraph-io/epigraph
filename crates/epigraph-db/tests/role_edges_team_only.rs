@@ -81,7 +81,7 @@ async fn seen(pool: &PgPool, scoped: &ScopedPool, who: Option<Uuid>, holder: Uui
     let mut read = scoped.read_as(&v).await.expect("read_as");
     let is_rel = |r: &str| r.eq_ignore_ascii_case(REL);
     let listed = epigraph_db::EdgeRepository::list_filtered(
-        &mut *read,
+        &mut read,
         &v,
         Some(holder),
         None,
@@ -143,7 +143,7 @@ async fn roster_seen(
         .filter(|e| is_rel(&e.relationship))
         .count();
     let listed = epigraph_db::EdgeRepository::list_filtered(
-        &mut *read,
+        &mut read,
         &v,
         None,
         Some(node),

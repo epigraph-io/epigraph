@@ -410,6 +410,124 @@ async fn an_untenanted_end_is_readable_and_a_missing_one_is_not(pool: PgPool) {
     );
 }
 
+/// `n` public edges between the hub and new claims, `hidden(i)` of them onto
+/// another group's claim. Edge `i` is the `i`-th newest by `created_at` and the
+/// `i`-th oldest by `valid_from`, three to an instant of each. Returns
+/// `(edge, readable)` by `i`.
+async fn fan(
+    pool: &PgPool,
+    c: &Cast,
+    end: EdgeEnd,
+    n: usize,
+    hidden: impl Fn(usize) -> bool,
+) -> Vec<(Uuid, bool)> {
+    let edges: Vec<(Uuid, bool)> = (0..n).map(|i| (Uuid::new_v4(), !hidden(i))).collect();
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    sqlx::query(
+        "WITH far AS ( \
+             INSERT INTO claims (id, content, content_hash, agent_id, visibility, owner_group_id) \
+             SELECT id, id::text, sha256(id::text::bytea), $3, \
+                    CASE WHEN readable THEN 'public' ELSE 'group' END, \
+                    CASE WHEN readable THEN $4::uuid ELSE $5 END \
+               FROM unnest($1::uuid[], $2::bool[]) AS x(id, readable)) \
+         INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, created_at, valid_from) \
+         SELECT id, CASE WHEN $6 THEN $7 ELSE id END, 'claim', \
+                CASE WHEN $6 THEN id ELSE $7 END, 'claim', 'relates_to', 'public', $4, \
+                now() - (i - 1) / 3 * interval '1 second', \
+                now() - interval '1 day' + (i - 1) / 3 * interval '1 second' \
+           FROM unnest($1::uuid[]) WITH ORDINALITY AS x(id, i)",
+    )
+    .bind(edges.iter().map(|e| e.0).collect::<Vec<_>>())
+    .bind(edges.iter().map(|e| e.1).collect::<Vec<_>>())
+    .bind(c.agent)
+    .bind(c.world)
+    .bind(c.theirs)
+    .bind(matches!(end, EdgeEnd::Source))
+    .bind(c.hub)
+    .execute(&mut *tx)
+    .await
+    .expect("seed fan");
+    tx.commit().await.expect("commit");
+    edges
+}
+
+/// The readable edges of a [`fan`] in the order `instant` gives them, ties by id.
+fn in_order(edges: &[(Uuid, bool)], instant: impl Fn(usize) -> usize) -> Vec<Uuid> {
+    let mut keyed: Vec<(usize, Uuid)> = edges
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, readable))| *readable)
+        .map(|(i, (id, _))| (instant(i / 3), *id))
+        .collect();
+    keyed.sort();
+    keyed.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A page is full and in order whatever share of the edges the viewer may not
+/// be shown: an unreadable end takes no place on it. In the first fan the first
+/// 200 edges of either order are hidden, so nothing near the start of a read can
+/// fill a page; in the second one edge in ten is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_page_is_full_and_in_order_past_edges_that_are_not_shown(pool: PgPool) {
+    for (n, most) in [(460, true), (300, false)] {
+        for end in [EdgeEnd::Source, EdgeEnd::Target] {
+            // A hub, and a graph, of its own.
+            sqlx::query("DELETE FROM edges")
+                .execute(&pool)
+                .await
+                .expect("clear");
+            let mut c = cast(&pool).await;
+            c.hub = seed_public_claim(&pool, c.agent, &format!("eer fan {n} {end:?}")).await;
+            let edges = fan(&pool, &c, end, n, |i| {
+                if most {
+                    !(200..260).contains(&i) || i % 3 == 1
+                } else {
+                    i % 10 == 0
+                }
+            })
+            .await;
+            let newest_created = in_order(&edges, |k| k);
+            let newest_valid = in_order(&edges, |k| n - k);
+            let mut conn = pool.acquire().await.expect("acquire");
+            let (source, target) = match end {
+                EdgeEnd::Source => (Some(c.hub), None),
+                EdgeEnd::Target => (None, Some(c.hub)),
+            };
+            for limit in [1, 10, 39, 40, 41, 270, 1000] {
+                let cut = |all: &[Uuid]| all[..limit.min(all.len())].to_vec();
+                let ids = |rows: Vec<EdgeRow>| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+                let of = IncidentEdges {
+                    node_id: c.hub,
+                    node_type: "claim",
+                    end,
+                    relationship: None,
+                };
+                let limit_sql = limit as i64;
+                let page =
+                    EdgeRepository::incident_page(&mut conn, &c.viewer, &of, None, limit_sql)
+                        .await
+                        .expect("incident_page");
+                assert_eq!(ids(page), cut(&newest_created), "incident_page {n} {limit}");
+                let page = EdgeRepository::list_filtered(
+                    &mut conn, &c.viewer, source, target, None, None, None, limit_sql,
+                )
+                .await
+                .expect("list_filtered");
+                assert_eq!(ids(page), cut(&newest_valid), "list_filtered {n} {limit}");
+                let page = EdgeRepository::list_all(&mut conn, &c.viewer, limit_sql)
+                    .await
+                    .expect("list_all");
+                assert_eq!(ids(page), cut(&newest_created), "list_all {n} {limit}");
+            }
+        }
+    }
+}
+
 /// The two answers `get_neighborhood` gives beside its page follow the same
 /// rule: the count of retired edges, and the node's types.
 #[sqlx::test(migrations = "../../migrations")]
@@ -443,6 +561,16 @@ async fn the_retired_count_and_the_node_types_follow_the_ends(pool: PgPool) {
     let types = |id| EdgeRepository::endpoint_types(&pool, &c.viewer, id);
     assert_eq!(types(mine.0).await.expect("types"), ["paper"]);
     assert!(types(theirs.0).await.expect("types").is_empty());
+    // One id under several types: each is named only through an edge of that
+    // type whose other end is readable.
+    c.edge(&pool, (c.hub, "span"), mine, false).await;
+    c.edge(&pool, theirs, (c.hub, "node"), false).await;
+    assert_eq!(types(c.hub).await.expect("types"), ["claim", "span"]);
+    c.edge(&pool, mine, (c.hub, "node"), false).await;
+    assert_eq!(
+        types(c.hub).await.expect("types"),
+        ["claim", "node", "span"]
+    );
 }
 
 /// A maintenance read is not narrowed.

@@ -358,9 +358,10 @@ async fn list_filtered_matches_every_spelling_of_a_folded_relationship(pool: PgP
     legacy_edge(&pool, c[0], c[2], "elaborates", serde_json::json!({})).await;
     let (_scoped, viewer) = fixture::bypass(&pool).await;
 
+    let mut conn = pool.acquire().await.unwrap();
     for asked in ["supports", "SUPPORTS"] {
         let mut got: Vec<Uuid> = EdgeRepository::list_filtered(
-            &pool,
+            &mut conn,
             &viewer,
             None,
             None,
