@@ -328,6 +328,46 @@ async fn claims_are_free_while_a_bridge_run_is_written(pool: PgPool) {
     claims_are_free_while_a_run_writes(pool, Writer::Bridge, CLUSTERS).await;
 }
 
+/// A sealed claim whose row a run cannot delete fails the run: nothing of it is
+/// stored. (Row security leaves a refused row out of a `DELETE` in silence; a
+/// trigger does the same here.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_that_cannot_unplace_a_sealed_claim_is_not_stored(pool: PgPool) {
+    let s = seed(&pool).await;
+    let mut tx = pool.begin().await.expect("begin the seal");
+    seal(&mut tx, &s).await;
+    tx.commit().await.expect("commit the seal");
+    for ddl in [
+        "CREATE FUNCTION public.test_keep() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER test_keep BEFORE DELETE ON public.claim_cluster_membership \
+         FOR EACH ROW EXECUTE FUNCTION public.test_keep()",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.expect("the trigger");
+    }
+    let nightly = viewer_fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    let (run_id, id) = (Uuid::new_v4(), Uuid::new_v4());
+    let cluster = NewGraphCluster {
+        id,
+        label: "cluster-0".into(),
+        size: 2,
+        mean_betp: None,
+        dominant_frame_id: None,
+    };
+    let refused = ClusterRunRepository::write_louvain_clusters(
+        &nightly,
+        run_id,
+        &[cluster],
+        false,
+        &[(s.sealed, id), (s.open, id)],
+        Some(&["supports"]),
+    )
+    .await
+    .expect_err("the sealed claim's row is still there");
+    assert!(refused.to_string().contains("sealed"), "{refused}");
+    assert!(placed(&pool, CLUSTERS, run_id).await.is_empty());
+}
+
 macro_rules! orders {
     ($($name:ident: $body:ident($writer:ident);)*) => {$(
         #[sqlx::test(migrations = "../../migrations")]

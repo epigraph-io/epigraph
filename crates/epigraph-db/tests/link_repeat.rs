@@ -262,6 +262,41 @@ async fn the_look_waits_for_an_open_writer(pool: PgPool) {
     }
 }
 
+/// The clock decides whether a copy is in force, not the start of the asking
+/// transaction: it may have waited for the retraction.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_copy_retired_after_the_transaction_began_does_not_count(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "clock").await;
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let a = fixture::seed_public_claim(&pool, agent, "clock a").await;
+    let b = fixture::seed_public_claim(&pool, agent, "clock b").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let copy = link(&mut conn, a, b, "supports").await;
+    let asked = link(&mut conn, a, b, "supports").await;
+    entry(&mut conn, copy, b, false).await;
+
+    let mut tx = pool.begin().await.expect("begin");
+    let before = EdgeRepository::counted_repeat_locked_conn(&mut tx, &viewer, asked)
+        .await
+        .expect("look");
+    assert_eq!(before, Some(copy), "PREMISE");
+    sqlx::query("UPDATE edges SET valid_to = clock_timestamp() WHERE id = $1")
+        .bind(copy)
+        .execute(&mut *conn)
+        .await
+        .expect("retire the copy");
+    let later: bool = sqlx::query_scalar("SELECT valid_to > now() FROM edges WHERE id = $1")
+        .bind(copy)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("compare");
+    assert!(later, "PREMISE: retired after the transaction began");
+    let after = EdgeRepository::counted_repeat_locked_conn(&mut tx, &viewer, asked)
+        .await
+        .expect("look again");
+    assert_eq!(after, None);
+}
+
 /// Writers of several symmetric links lock the pairs in one order, however they
 /// list them and whichever way round they name them: while the first pair of
 /// that order is taken, a writer that waits for it holds none of the others.
