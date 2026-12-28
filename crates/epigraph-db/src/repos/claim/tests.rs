@@ -742,3 +742,72 @@ fn a_run_takes_its_slots_past_the_reserve_and_at_most_all_of_those() {
         );
     }
 }
+
+/// A run that asks again takes only the slots it does not hold yet, also when it
+/// began in the reserve and has grown past it, on a small server and a large one.
+/// The settings are arguments, so this server's own do not matter.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_that_grows_past_the_reserve_keeps_its_slots(pool: sqlx::PgPool) {
+    async fn held(conn: &mut sqlx::PgConnection) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT objid::int8 FROM pg_locks \
+              WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+                AND classid::int8 = (hashtext('epigraph.claim_dedup_bulk')::int8 & 4294967295) \
+              ORDER BY 1",
+        )
+        .fetch_all(conn)
+        .await
+        .expect("read the locks")
+    }
+    for ((per_transaction, sessions), steps) in [
+        // 25 slots, 3 of them reserved: past the reserve, further, and more than
+        // there are above it.
+        (
+            (64, 100),
+            vec![
+                (2, (1..=2).collect::<Vec<i64>>()),
+                (5, vec![1, 2, 4, 5, 6]),
+                (6, vec![1, 2, 4, 5, 6, 7]),
+                (3, vec![1, 2, 4, 5, 6, 7]),
+                (1000, (1..=2).chain(4..=23).collect()),
+            ],
+        ),
+        // 200 slots, 25 of them reserved: it stays within the reserve.
+        ((256, 200), vec![(2, vec![1, 2]), (5, (1..=5).collect())]),
+    ] {
+        let mut tx = pool.begin().await.expect("begin");
+        for (fills, expected) in steps {
+            let slots = bulk_slots(per_transaction, sessions, fills * 128);
+            assert!(ClaimRepository::try_bulk_slots(&mut tx, slots)
+                .await
+                .expect("try"));
+            assert_eq!(
+                held(&mut tx).await,
+                expected,
+                "{per_transaction} x {sessions}, {fills}"
+            );
+        }
+        // Where the slots it lacks are not free, it keeps what it had.
+        let had = held(&mut tx).await;
+        let mut other = pool.begin().await.expect("begin");
+        let rest = BulkSlots {
+            first: 1,
+            last: 200,
+            needed: 200 - had.len() as i64,
+        };
+        assert!(ClaimRepository::try_bulk_slots(&mut other, rest)
+            .await
+            .expect("try"));
+        let more = BulkSlots {
+            first: 1,
+            last: 200,
+            needed: had.len() as i64 + 1,
+        };
+        assert!(!ClaimRepository::try_bulk_slots(&mut tx, more)
+            .await
+            .expect("try"));
+        assert_eq!(held(&mut tx).await, had);
+        other.rollback().await.expect("roll back");
+        tx.rollback().await.expect("roll back");
+    }
+}

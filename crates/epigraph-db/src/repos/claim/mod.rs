@@ -2394,7 +2394,7 @@ struct BulkSlots {
     first: i64,
     /// The highest, which is how many the server has.
     last: i64,
-    /// How many it takes.
+    /// How many it holds in the end, those it held before included.
     needed: i64,
 }
 
@@ -2413,6 +2413,15 @@ fn bulk_slots(per_transaction: i64, sessions: i64, locks: usize) -> BulkSlots {
         first,
         last,
         needed: fills.min(last - first + 1),
+    }
+}
+
+impl BulkSlots {
+    /// How many slots a transaction that holds `held` of them still takes. One
+    /// held below `first` counts too: it stands for locks of the same run.
+    fn still_needed(self, held: usize) -> i64 {
+        let held = i64::try_from(held).unwrap_or(i64::MAX);
+        self.needed.saturating_sub(held).max(0)
     }
 }
 
@@ -7965,7 +7974,9 @@ impl ClaimRepository {
     /// locks together can then pass the half: they are that paper's own and, at
     /// most, the reserve's, an eighth of the half. Runs that fit in the reserve
     /// use it first and the other slots after it, so many of them can still make
-    /// a very large one wait.
+    /// a very large one wait. A transaction that asks again, for more locks,
+    /// takes only the slots it does not hold yet: one that began in the reserve
+    /// and grows past it keeps those slots and takes the rest above them.
     ///
     /// A writer takes the slots it needs at once if they are free. If not, it
     /// waits for them in ascending order, at most [`Self::BULK_SLOT_WAIT`], and
@@ -8436,27 +8447,41 @@ impl ClaimRepository {
         }
     }
 
-    /// Take the bulk slots `slots` asks for if that many are free, else none,
-    /// without waiting. A slot this transaction already holds counts as free.
+    /// Bring this transaction's bulk slots up to the number `slots` asks for if
+    /// enough are free, else take none, without waiting. A slot it already holds
+    /// counts wherever it is: a run that grows past the reserve keeps the slots
+    /// it took there.
     async fn try_bulk_slots(
         conn: &mut sqlx::PgConnection,
         slots: BulkSlots,
     ) -> Result<bool, DbError> {
+        let held: Vec<i64> = sqlx::query_scalar(
+            "SELECT objid::int8 FROM pg_catalog.pg_locks \
+              WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+                AND granted \
+                AND classid::int8 = (hashtext('epigraph.claim_dedup_bulk')::int8 & 4294967295)",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let needed = slots.still_needed(held.len());
         // A rollback to the savepoint gives back an incomplete set.
         let mut savepoint = sqlx::Connection::begin(&mut *conn).await?;
         // `LIMIT` stops at the last slot needed, so no more are taken.
         let taken: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM \
                (SELECT i FROM generate_series($3::int8, $1::int8) AS i \
-                 WHERE pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i::int4) \
+                 WHERE CASE WHEN i = ANY($4) THEN false ELSE \
+                       pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i::int4) \
+                       END \
                  LIMIT $2) t",
         )
         .bind(slots.last)
-        .bind(slots.needed)
+        .bind(needed)
         .bind(slots.first)
+        .bind(&held)
         .fetch_one(&mut *savepoint)
         .await?;
-        if taken == slots.needed {
+        if taken == needed {
             savepoint.commit().await?;
             return Ok(true);
         }
