@@ -817,7 +817,7 @@ For the others, anything else is off.
 | `EPIGRAPH_RATE_LIMIT_GLOBAL_RPM` | unset (no global limit) | Requests a minute across all buckets; a number turns rate limiting on (at 600 a minute per bucket if `EPIGRAPH_RATE_LIMIT_RPM` is unset). A request refused by its own bucket does not count against it. `off` is the same as unset; any other value that is not a positive whole number → exit 1. Production is to leave it unset (Step 8, "The production posture"). |
 | `EPIGRAPH_RATE_LIMIT_ADDRESS_RPM` | unset (no per-address limit) | Requests a minute per client address, counted before authentication and routing, so 401s and unknown-path 404s are limited too (Step 8, "Per-address rate limiting"). Independent of `EPIGRAPH_RATE_LIMIT_RPM`; `EPIGRAPH_RATE_LIMIT=off` turns it off. Not a positive whole number → exit 1. |
 | `EPIGRAPH_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | Comma-separated addresses or CIDR prefixes whose `X-Forwarded-For` is believed when keying an anonymous request (Step 8, "Rate limiting"); `none` trusts no proxy. It does not turn rate limiting on. An entry that does not parse → exit 1. |
-| `EPIGRAPH_TLS_CERT`, `EPIGRAPH_TLS_KEY` | unset | Both set, in a build with the `tls` feature → HTTPS on the same port. |
+| `EPIGRAPH_TLS_CERT`, `EPIGRAPH_TLS_KEY` | unset | PEM file paths. Both set, in a build with the `tls` feature → HTTPS on the same port. Neither set → plain HTTP. Anything else → exit 1 with `FATAL: HTTPS is misconfigured: ...`: one without the other, a blank or non-Unicode value, a file that cannot be read or does not parse, a key that is not the certificate's, or a build without the feature. Of the chain's later entries only the encoding is checked. An expired certificate is not refused. |
 | `EPIGRAPH_SESSION_GUC_MODE` | `session` | `transaction` for a transaction-mode pooler (section 6). Any other value is `session`. |
 | `EPIGRAPH_MIGRATE_ON_BOOT` | off | `1`/`true`/`yes` → the server applies migrations at boot, on a short-lived pool on `MIGRATION_DATABASE_URL` (falling back to `DATABASE_URL` with a WARN, as `epigraph-migrate` does), closed before it serves. A migration DSN it cannot reach → exit 1, naming the variable; a failed migration panics. The DDL credential is then in the server's environment for as long as it runs, so the supported path is `epigraph-migrate`. |
 | `EPIGRAPH_MIGRATE_ALLOW_DB_AHEAD` | off | The deliberate-rollback opt-in, for any entry point that migrates (section 4). |
@@ -6381,6 +6381,30 @@ those checks parse, that holds for `EPIGRAPH_ASSERTION_V1`,
 for `RERANK_ENDPOINT` and the belief-mode flags (API and MCP; the flags also in
 `drain_jobs` and the CLI wave bins).
 
+### Broken HTTPS stops the API (no migration): check the TLS setting first
+
+An API server with `EPIGRAPH_TLS_CERT` or `EPIGRAPH_TLS_KEY` set refuses to start
+unless it can serve HTTPS with them. Before, it served plain HTTP when only one
+was set, when a value was not Unicode, and always in a build without the `tls`
+feature. A server that runs that way stops at its next restart. With neither
+variable set nothing changes. A variable set to nothing (`EPIGRAPH_TLS_CERT=`)
+counts as set.
+
+Before the restart, ask the NEW `server` binary about the running process.
+`server --check-tls` applies the start's own check, opens no database and no
+port, and prints `ok: plain HTTP` or `ok: HTTPS` (exit status 0) or the reason
+(exit status 1). The reason names the variable and the fault, and may name the
+file, never key material. Run this as the service's user, so that the files are
+read with its permissions, with the process id and the full path of the new
+binary:
+
+```bash
+python3 -I -c 'import os, sys; p = "/proc/" + sys.argv[1]; e = dict(v.split(b"=", 1) for v in open(p + "/environ", "rb").read().split(b"\0") if b"=" in v); os.chdir(p + "/cwd"); os.execve(sys.argv[2], [sys.argv[2], "--check-tls"], {k: v for k, v in e.items() if k in (b"EPIGRAPH_TLS_CERT", b"EPIGRAPH_TLS_KEY")})' <pid> <path to the new server binary>
+```
+
+If it refuses and a proxy terminates TLS, unset both variables; to serve HTTPS,
+repair them. Unsetting them is also the way back to plain HTTP.
+
 ### An analysis recorded between 472 and its binary
 
 A binary built before 472 names no conclusions, so an analysis it records on a
@@ -6855,6 +6879,7 @@ Do not improvise it against a live database without that entry's context.
 | `ERROR: MAINTENANCE_DATABASE_URL is set; a request-serving process never holds the maintenance DSN (operator decision D9). ...` | The API or an MCP unit has the maintenance DSN in its environment (an EnvironmentFile, `.env`, or an MCP client's env block). Remove it. |
 | `FATAL: EPIGRAPH_JWT_SECRET is empty. ...` / `... is shorter than the minimum of 32 bytes` / `... is blank` / `... repeated ...` / `... is the committed dev literal; refusing to start in production` | Set a generated secret (`openssl rand -hex 32`), or `EPIGRAPH_JWT_SIGNING_KEY`. `EPIGRAPH_ALLOW_INSECURE_SECRET=1` is for development and CI only. |
 | `FATAL: EPIGRAPH_JWT_SIGNING_KEY is not hex. ...` / `... is N bytes; an Ed25519 seed is 32 (64 hex characters)` | Fix the key: 64 hex characters. The opt-out does not skip this check. |
+| `FATAL: HTTPS is misconfigured: ...` | The line names the variable and the fault. Repair the file or value, or unset both `EPIGRAPH_TLS_CERT` and `EPIGRAPH_TLS_KEY` for plain HTTP behind a proxy. |
 | `failed to build providers registry: "providers.toml not found at ..."` | Create `providers.toml` (empty is valid) or set `EPIGRAPH_PROVIDERS_CONFIG`. The template is `providers.toml.example`. |
 | `failed to build providers registry: "provider '...': auto_provision is enabled with no allowed_emails/allowed_domains ..."` | Populate the allowlists, or set `EPIGRAPH_ALLOW_ALL_IDENTITIES=true`. `EPIGRAPH_ENV` unset counts as production. |
 | `failed to build providers registry: ... env var GOOGLE_CLIENT_ID not set` | A configured provider names environment variables that are unset. |

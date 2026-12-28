@@ -4,6 +4,26 @@
 use epigraph_api::boot::BootRefusal;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+#[cfg(feature = "tls")]
+type Tls = axum_server::tls_rustls::RustlsConfig;
+#[cfg(not(feature = "tls"))]
+type Tls = std::convert::Infallible;
+
+/// What HTTPS is served with: `None` for plain HTTP, when neither variable of
+/// it is set. Anything asked for that cannot be served is the refusal.
+async fn tls_from_env() -> Result<Option<Tls>, String> {
+    match epigraph_api::tls::TlsConfig::from_env()? {
+        None => Ok(None),
+        #[cfg(feature = "tls")]
+        Some(config) => match config.into_rustls_config().await {
+            Ok(tls) => Ok(Some(tls)),
+            Err(e) => Err(e.to_string()),
+        },
+        #[cfg(not(feature = "tls"))]
+        Some(_) => Err("this server was built without the `tls` feature".into()),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -27,6 +47,19 @@ async fn main() {
             Ok(jwks) => println!("{jwks}"),
             Err(reason) => {
                 eprintln!("ERROR: --print-jwks: {reason}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    // The start's own verdict on the HTTPS setting, before a restart.
+    if args.iter().any(|arg| arg == "--check-tls") {
+        match tls_from_env().await {
+            Ok(None) => println!("ok: plain HTTP"),
+            Ok(Some(_)) => println!("ok: HTTPS"),
+            Err(reason) => {
+                eprintln!("ERROR: --check-tls: {reason}");
                 std::process::exit(1);
             }
         }
@@ -111,6 +144,15 @@ async fn main() {
         }
     }
 
+    // HTTPS that is asked for and cannot be served stops the start here,
+    // before the boot touches the database; it never becomes plain HTTP. With
+    // neither variable set the server speaks plain HTTP (behind a proxy that
+    // terminates TLS, in production).
+    let tls = tls_from_env().await.unwrap_or_else(|reason| {
+        eprintln!("FATAL: HTTPS is misconfigured: {reason}");
+        std::process::exit(1);
+    });
+
     // Everything between logging and the listener, refusals included, is the
     // library's (`epigraph_api::boot::boot`), so a program that embeds the API
     // starts under the same gates. This binary adds no extension routes.
@@ -143,30 +185,13 @@ async fn main() {
         .unwrap_or(8080);
     let addr = std::net::SocketAddr::new(serve.bind_ip, port);
 
-    // Check for TLS configuration via environment variables.
-    // EPIGRAPH_TLS_CERT and EPIGRAPH_TLS_KEY must both be set to enable TLS.
-    // In production, Caddy terminates TLS; this path is for direct-access scenarios.
-    let tls_cert = std::env::var("EPIGRAPH_TLS_CERT").ok();
-    let tls_key = std::env::var("EPIGRAPH_TLS_KEY").ok();
-
     #[cfg(feature = "tls")]
-    if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
-        use epigraph_api::tls::TlsConfig;
-
+    if let Some(rustls_config) = tls {
         tracing::info!(
             "TLS enabled — Starting EpiGraph API server (HTTPS) on {}",
             addr
         );
         tracing::info!("Health check available at https://{}/health", addr);
-
-        let tls_config = TlsConfig {
-            cert_path: cert.into(),
-            key_path: key.into(),
-        };
-        let rustls_config = tls_config
-            .into_rustls_config()
-            .await
-            .expect("Failed to load TLS certificate/key");
 
         // SIGTERM or SIGINT stops accepting and drains in-flight requests
         // for at most the shutdown grace, as on the plain listener below.
@@ -203,10 +228,8 @@ async fn main() {
     }
 
     #[cfg(not(feature = "tls"))]
-    {
-        // Suppress unused variable warnings when TLS feature is disabled
-        let _ = tls_cert;
-        let _ = tls_key;
+    if let Some(never) = tls {
+        match never {}
     }
 
     tracing::info!("Starting EpiGraph API server on {}", addr);
