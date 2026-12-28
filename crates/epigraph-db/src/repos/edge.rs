@@ -569,8 +569,9 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// moved edge. Link writers do not wait for each other.
 ///
 /// Claim-to-claim links only: they are what a cascade moves and what the link
-/// tools repeat. The document ingest's walks (retracted rows count as present)
-/// take none, so a large document does not fill the lock table.
+/// tools repeat. The document ingest's walk takes them on the claims waiting for
+/// review among its links' ends only (`CandidateStateRepository`'s commit is the
+/// other side), so a large document does not fill the lock table.
 ///
 /// In a transaction only; the probe that follows must be a statement of its
 /// own, whose snapshot is taken after the wait.
@@ -584,6 +585,9 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// The commit of a candidate claim holds the same lock EXCLUSIVELY too
 /// (`CandidateStateRepository::lock_claims_for_commit`), so of a link and the
 /// commit of one of its ends the second sees the first, and wires the link.
+///
+/// A create-or-get of a link that is not there takes the link's own lock next
+/// ([`lock_link_fact`]), and only then writes.
 pub(crate) async fn lock_link_endpoints(
     conn: &mut sqlx::PgConnection,
     source: (Uuid, &str),
@@ -595,7 +599,60 @@ pub(crate) async fn lock_link_endpoints(
     EdgeRepository::lock_link_endpoints_shared(conn, &[source.0, target.0]).await
 }
 
+/// Key class of the per-link lock ([`lock_link_fact`]).
+const LINK_FACT_LOCK: &str = "epigraph.link_fact";
+
+/// Before a create-or-get inserts a claim-to-claim link it did not find in
+/// force, take the link's own lock, EXCLUSIVE, to the end of the writer's
+/// transaction, and look again: of two writers of one link the second then
+/// finds the first's edge. The end locks are shared, so they do not order the
+/// two, and no unique index covers most relationships. A link that is found
+/// takes no lock.
+///
+/// One key for every spelling of a case-folded relationship. The two directions
+/// of a symmetric one have a key each: its unique index covers the pair.
+///
+/// After [`lock_link_endpoints`] and before any claim row. A writer of several
+/// links takes all of theirs first ([`EdgeRepository::lock_link_facts`]).
+async fn lock_link_fact(conn: &mut sqlx::PgConnection, key: &str) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+        .bind(LINK_FACT_LOCK)
+        .bind(key)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The key [`lock_link_fact`] takes for the claim-to-claim link
+/// `source -relationship-> target`.
+fn link_fact_key(source: Uuid, target: Uuid, relationship: &str) -> String {
+    let relationship = canonical_relationship(relationship);
+    format!("{source} {relationship} {target}")
+}
+
 impl EdgeRepository {
+    /// The per-link lock of a create-or-get (`lock_link_fact`) on each of
+    /// `links` (claim source, claim target, relationship), in one order for
+    /// every writer, to the end of the transaction. For a writer of several
+    /// links that writes claim rows between them: after
+    /// [`Self::lock_link_endpoints_shared`], before the first link.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn lock_link_facts(
+        conn: &mut sqlx::PgConnection,
+        links: &[(Uuid, Uuid, &str)],
+    ) -> Result<(), DbError> {
+        let keys: std::collections::BTreeSet<String> = links
+            .iter()
+            .map(|&(source, target, relationship)| link_fact_key(source, target, relationship))
+            .collect();
+        for key in &keys {
+            lock_link_fact(&mut *conn, key).await?;
+        }
+        Ok(())
+    }
+
     /// The shared half of the per-claim link lock (`lock_link_endpoints`) on
     /// each of `claims`, in id order, to the end of the transaction. For a
     /// writer of several links, before the first of them: its later links'
@@ -1781,16 +1838,27 @@ impl EdgeRepository {
             Option<chrono::DateTime<chrono::Utc>>,
             bool,
         )> = {
-            let q = sqlx::query_as(&sql)
-                .bind(source_id)
-                .bind(target_id)
-                .bind(relationship_spellings(relationship));
-            match probe {
-                DedupProbe::IngestPrincipal(by) => q.bind(by.to_string()),
-                DedupProbe::InForce | DedupProbe::AnyState => q,
+            let mut last_look =
+                probe != DedupProbe::InForce || source_type != "claim" || target_type != "claim";
+            loop {
+                let q = sqlx::query_as(&sql)
+                    .bind(source_id)
+                    .bind(target_id)
+                    .bind(relationship_spellings(relationship));
+                let found = match probe {
+                    DedupProbe::IngestPrincipal(by) => q.bind(by.to_string()),
+                    DedupProbe::InForce | DedupProbe::AnyState => q,
+                }
+                .fetch_optional(&mut *tx)
+                .await?;
+                if found.is_some() || last_look {
+                    break found;
+                }
+                // Another writer may be storing this very link.
+                let fact = link_fact_key(source_id, target_id, relationship);
+                lock_link_fact(&mut tx, &fact).await?;
+                last_look = true;
             }
-            .fetch_optional(&mut *tx)
-            .await?
         };
 
         if let Some(row) = existing {

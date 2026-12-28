@@ -437,6 +437,15 @@ pub async fn batch_link_epistemic(
     EdgeRepository::lock_link_endpoints_shared(&mut tx, &ends)
         .await
         .map_err(internal_error)?;
+    // Then each link's own lock, for the same reason: two batches that share
+    // links take them in one order, and hold no claim row meanwhile.
+    let facts: Vec<(Uuid, Uuid, &str)> = links
+        .iter()
+        .map(|link| (link.source_id, link.target_id, link.relationship.as_str()))
+        .collect();
+    EdgeRepository::lock_link_facts(&mut tx, &facts)
+        .await
+        .map_err(internal_error)?;
     for v in write_order(&links).into_iter().map(|i| &valid[i]) {
         // `per_edge` writes each row in its own SAVEPOINT so a refused row
         // rolls back alone. `all_or_nothing` writes on the transaction itself:

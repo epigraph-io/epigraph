@@ -3220,6 +3220,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_link_fact",
+        "WRITE-PATH LOCK, private to the create-or-get claim links: the exclusive advisory lock \
+         on one link's own key (its ends and its relationship), on the writer's own transaction, \
+         before the INSERT of a link the probe did not find. Names no table, reads nothing back \
+         and returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_link_facts",
+        "WRITE-PATH LOCK: `lock_link_fact` on each link a batch writer names, in one order for \
+         every writer, on the writer's own transaction. Names no table, reads nothing back and \
+         returns nothing.",
+    ),
+    (
+        "edge.rs",
         "lock_link_endpoint_for_repoint",
         "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade and the \
          commit of a candidate claim: the \

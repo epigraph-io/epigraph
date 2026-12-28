@@ -420,6 +420,64 @@ async fn many_edges_into_one_target_recompute_it_once(pool: PgPool) {
     assert!(close(reported["belief"]["pignistic_prob"].as_f64(), betp));
 }
 
+/// A batch waits for another writer of one of its links before it writes any of
+/// them, so it holds no claim meanwhile.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_that_waits_for_a_link_holds_no_claim(pool: PgPool) {
+    let server = server(&pool).await;
+    let s = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let mut targets = [
+        seed_claim(&pool, "waiting batch target one", 0.5).await,
+        seed_claim(&pool, "waiting batch target two", 0.5).await,
+    ];
+    targets.sort_unstable();
+    let mut other = pool.begin().await.expect("begin");
+    let (stored, _) = epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+        &mut other, None, s, "claim", targets[1], "claim", "supports", None, None, None,
+    )
+    .await
+    .expect("the other writer's link");
+
+    let call = {
+        let (server, pool) = (server.clone(), pool.clone());
+        let rows = targets.iter().map(|t| edge(s, *t, "supports")).collect();
+        tokio::spawn(async move {
+            let viewer = fixture::public_viewer(&pool).await;
+            run(&server, &viewer, batch(rows, BatchLinkMode::PerEdge, false)).await
+        })
+    };
+    for tick in 0.. {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the waits");
+        if waiting {
+            break;
+        }
+        assert!(!call.is_finished() && tick < 1200, "the batch did not wait");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let free: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM claims WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED")
+            .bind(targets[0])
+            .fetch_all(&pool)
+            .await
+            .expect("probe the claim");
+    assert_eq!(free, [targets[0]], "the batch wrote before it waited");
+    other.commit().await.expect("commit the other writer");
+
+    let resp = call.await.expect("the batch");
+    assert_eq!(statuses(&resp), ["created", "existing"], "{resp}");
+    assert_eq!(
+        resp["results"][1]["edge_id"],
+        stored.id.to_string(),
+        "{resp}"
+    );
+}
+
 /// S -> T1, then T1 -> T2: T1 is refolded before the second row reads it, and
 /// not again at the end; T2 once at the end. Two recomputes, and T1's wire
 /// into T2 sees T1's belief (it is not `source_has_no_belief`).
