@@ -17,13 +17,15 @@
 //! whatever else the agent could read.
 //!
 //! The protocol of a hypothesis that is not public is written only to a path
-//! named with `--output`, and only its owner may open the file.
+//! named with `--output`, and only its owner may open the file. With
+//! `--overwrite` a new file takes the place of the old one, which must be a
+//! regular file.
 
 use clap::Parser;
 use epigraph_cli::agent_session::{Access, AgentSession};
 use epigraph_cli::enrichment::llm_client::{create_llm_client, LlmProvider};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -81,7 +83,7 @@ fn output_for(args: &Args, public: bool) -> Result<&str, String> {
 }
 
 /// Write the protocol. A `private` one, and each folder made for it, is open to
-/// its owner alone, whatever the umask and whatever an overwritten file allowed.
+/// its owner alone, whatever the umask.
 fn write_protocol(path: &Path, text: &str, overwrite: bool, private: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let mut folder = std::fs::DirBuilder::new();
@@ -91,21 +93,57 @@ fn write_protocol(path: &Path, text: &str, overwrite: bool, private: bool) -> st
         }
         folder.create(parent)?;
     }
+    if private {
+        return write_private(path, overwrite, |file| file.write_all(text.as_bytes()));
+    }
     let mut options = std::fs::OpenOptions::new();
     if overwrite {
         options.write(true).create(true).truncate(true);
     } else {
         options.write(true).create_new(true);
     }
-    if private {
-        options.mode(0o600);
+    options.open(path)?.write_all(text.as_bytes())
+}
+
+/// Fill a new file that only its owner may open. With `overwrite` it is made
+/// beside `path` and takes that name once it is complete: the old file is never
+/// written to, and it stays when anything fails.
+fn write_private(
+    path: &Path,
+    overwrite: bool,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    require_regular_or_absent(path)?;
+    let made = if overwrite {
+        path.with_file_name(format!(".{}.tmp", Uuid::new_v4()))
+    } else {
+        path.to_path_buf()
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&made)?;
+    let mut done = fill(&mut file).and_then(|()| file.sync_all());
+    if overwrite && done.is_ok() {
+        done = std::fs::rename(&made, path);
     }
-    let mut file = options.open(path)?;
-    if private {
-        // An existing file keeps its mode when it is opened.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    if done.is_err() {
+        // The first error is the one to report.
+        let _ = std::fs::remove_file(&made);
     }
-    file.write_all(text.as_bytes())
+    done
+}
+
+/// Refuse a link, a folder or a device in the place of a private protocol. A
+/// link is not followed.
+fn require_regular_or_absent(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => Ok(()),
+        Ok(_) => Err(std::io::Error::other("it is there and not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[tokio::main]
@@ -179,6 +217,10 @@ async fn run(
     // Before the model call: what this run would replace.
     let output = output_for(args, public)?;
     let output_path = Path::new(output);
+    if !public {
+        require_regular_or_absent(output_path)
+            .map_err(|e| format!("could not write {output}: {e}"))?;
+    }
     if !args.overwrite {
         if let Some(exp) = experiments.first().filter(|e| e.protocol.is_some()) {
             return Err(format!(
@@ -765,11 +807,59 @@ mod tests {
         meta.permissions().mode() & 0o777
     }
 
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// A new folder no other test uses.
+    fn folder() -> PathBuf {
+        let folder = output().with_extension("");
+        std::fs::create_dir(&folder).expect("make the folder");
+        folder
+    }
+
+    /// What `folder` holds, sorted.
+    fn names(folder: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Fails the test when it ends with a file at the default path, and takes
+    /// that file away, so that a failure does not fail the next run too.
+    struct NoDefaultFile;
+
+    impl NoDefaultFile {
+        fn expected() -> Self {
+            let path = super::PUBLIC_OUTPUT;
+            assert!(
+                !std::path::Path::new(path).exists(),
+                "{path} is in the way of this test"
+            );
+            Self
+        }
+    }
+
+    impl Drop for NoDefaultFile {
+        fn drop(&mut self) {
+            let written = std::fs::remove_file(super::PUBLIC_OUTPUT).is_ok();
+            assert!(
+                !written || std::thread::panicking(),
+                "a file was written to the default path"
+            );
+        }
+    }
+
     /// The default folder is shared, so a hypothesis that is not public needs a
     /// named file: without one the model is not asked, nothing is stored or
     /// written, and the refusal does not quote the hypothesis.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_private_hypothesis_needs_a_named_output(pool: PgPool) {
+        let _default = NoDefaultFile::expected();
         let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-unnamed").await;
         let hypothesis = fixture::seed_group_claim(&pool, agent, own, "zebrafish secret").await;
         let run_id = experiment(&pool, hypothesis, agent, &[], None).await;
@@ -784,7 +874,6 @@ mod tests {
         }
         assert!(client.prompts().is_empty(), "no model call was made");
         assert_eq!(stored(&pool, run_id).await, None);
-        assert!(!std::path::Path::new(super::PUBLIC_OUTPUT).exists());
     }
 
     /// The protocol of a private hypothesis is open to its owner alone: the
@@ -792,15 +881,11 @@ mod tests {
     /// it was overwritten. A folder that was there keeps its mode.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_private_protocol_is_open_to_its_owner_alone(pool: PgPool) {
-        use std::os::unix::fs::PermissionsExt;
+        let _default = NoDefaultFile::expected();
         let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-mode").await;
         let hypothesis = fixture::seed_group_claim(&pool, agent, own, "zebrafish secret").await;
-        let base = output().with_extension("");
-        std::fs::create_dir(&base).expect("base");
-        let open = |path: &std::path::Path, mode| {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
-        };
-        open(&base, 0o755);
+        let base = folder();
+        set_mode(&base, 0o755);
         let file = base.join("made/deeper/p.md");
         let client = Recorder::default();
         generate(&pool, agent, &client, hypothesis, file.as_path(), false)
@@ -810,18 +895,11 @@ mod tests {
         assert_eq!(mode(&base.join("made")), 0o700);
         assert_eq!(mode(&base.join("made/deeper")), 0o700);
         assert_eq!(mode(&base), 0o755);
-        let names = |folder: &std::path::Path| -> Vec<String> {
-            std::fs::read_dir(folder)
-                .expect("list")
-                .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
-                .collect()
-        };
         assert_eq!(names(&base), ["made"], "only the folders and file named");
         assert_eq!(names(&base.join("made")), ["deeper"]);
         assert_eq!(names(&base.join("made/deeper")), ["p.md"]);
-        assert!(!std::path::Path::new(super::PUBLIC_OUTPUT).exists());
 
-        open(&file, 0o644);
+        set_mode(&file, 0o644);
         generate(&pool, agent, &client, hypothesis, file.as_path(), true)
             .await
             .expect("overwrite");
@@ -830,32 +908,153 @@ mod tests {
             std::fs::read_to_string(&file).expect("read"),
             "# the generated protocol"
         );
+        assert_eq!(names(&base.join("made/deeper")), ["p.md"]);
         std::fs::remove_dir_all(&base).expect("clean up");
     }
 
-    /// Makes `hypothesis` private to its group while the model answers.
-    struct GoesPrivate {
+    /// `--overwrite` puts a new file in the place of the old one, so whoever
+    /// has the old file by another name, or has it open, keeps the old text.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_overwritten_file_does_not_receive_a_private_protocol(pool: PgPool) {
+        use std::io::Read;
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-inode").await;
+        let hypothesis = fixture::seed_group_claim(&pool, agent, own, "zebrafish secret").await;
+        let base = folder();
+        let (file, link) = (base.join("p.md"), base.join("q.md"));
+        std::fs::write(&file, "old text").expect("the old file");
+        std::fs::hard_link(&file, &link).expect("its second name");
+        let mut opened = std::fs::File::open(&file).expect("open before the run");
+        let client = Recorder::default();
+        generate(&pool, agent, &client, hypothesis, file.as_path(), true)
+            .await
+            .expect("overwrite");
+        let read = |path| std::fs::read_to_string(path).expect("read");
+        assert_eq!(read(&file), "# the generated protocol");
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(read(&link), "old text");
+        let mut seen = String::new();
+        opened.read_to_string(&mut seen).expect("read the old file");
+        assert_eq!(seen, "old text");
+        assert_eq!(names(&base), ["p.md", "q.md"], "nothing else is left");
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    /// Only a regular file is replaced by a private protocol: a link, dangling
+    /// or not, and a folder are refused before the model is asked.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_private_protocol_replaces_only_a_regular_file(pool: PgPool) {
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-target").await;
+        let hypothesis = fixture::seed_group_claim(&pool, agent, own, "zebrafish secret").await;
+        let run_id = experiment(&pool, hypothesis, agent, &[], None).await;
+        let base = folder();
+        let file = base.join("p.md");
+        std::fs::write(&file, "old text").expect("the old file");
+        std::os::unix::fs::symlink(&file, base.join("link")).expect("link");
+        std::os::unix::fs::symlink(base.join("gone"), base.join("dangling")).expect("link");
+        std::fs::create_dir(base.join("made")).expect("folder");
+        let client = Recorder::default();
+        for name in ["link", "dangling", "made"] {
+            for overwrite in [false, true] {
+                let target = base.join(name);
+                let refused = generate(
+                    &pool,
+                    agent,
+                    &client,
+                    hypothesis,
+                    target.as_path(),
+                    overwrite,
+                )
+                .await;
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.contains("not a regular file")),
+                    "{name}: {refused:?}"
+                );
+            }
+        }
+        assert!(client.prompts().is_empty(), "no model call was made");
+        assert_eq!(stored(&pool, run_id).await, None);
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "old text");
+        assert_eq!(names(&base), ["dangling", "link", "made", "p.md"]);
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    /// The file of a public hypothesis has the mode the umask gives, and one
+    /// that is overwritten keeps its own.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_public_protocol_has_an_ordinary_file(pool: PgPool) {
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-plain").await;
+        let hypothesis =
+            fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: open").await;
+        let base = folder();
+        let (file, plain) = (base.join("p.md"), base.join("plain"));
+        std::fs::write(&plain, "").expect("a file made the ordinary way");
+        let client = Recorder::default();
+        generate(&pool, agent, &client, hypothesis, file.as_path(), false)
+            .await
+            .expect("generate");
+        assert_eq!(mode(&file), mode(&plain));
+        set_mode(&file, 0o640);
+        generate(&pool, agent, &client, hypothesis, file.as_path(), true)
+            .await
+            .expect("overwrite");
+        assert_eq!(mode(&file), 0o640);
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    /// A write that fails half way leaves the old text, or no file where there
+    /// was none, and nothing beside it.
+    #[test]
+    fn a_failed_private_write_leaves_what_was_there() {
+        use std::io::Write;
+        let base = folder();
+        let file = base.join("p.md");
+        std::fs::write(&file, "old text").expect("the old file");
+        for (name, overwrite) in [("p.md", true), ("new.md", true), ("new.md", false)] {
+            let failed = super::write_private(&base.join(name), overwrite, |file| {
+                file.write_all(b"half")?;
+                Err(std::io::Error::other("disk full"))
+            });
+            assert!(failed.is_err_and(|e| e.to_string() == "disk full"));
+            assert_eq!(std::fs::read_to_string(&file).expect("read"), "old text");
+            assert_eq!(names(&base), ["p.md"]);
+        }
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    /// Gives `hypothesis` the visibility `to` while the model answers.
+    struct TurnsVisibility {
         pool: PgPool,
         hypothesis: Uuid,
+        to: &'static str,
     }
 
     #[async_trait::async_trait]
-    impl LlmProvider for GoesPrivate {
+    impl LlmProvider for TurnsVisibility {
         fn name(&self) -> &str {
-            "goes-private"
+            "turns-visibility"
         }
         fn model_name(&self) -> &str {
-            "goes-private"
+            "turns-visibility"
         }
         fn is_active(&self) -> bool {
             true
         }
         async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
-            sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
-                .bind(self.hypothesis)
-                .execute(&self.pool)
+            let mut tx = self.pool.begin().await.expect("begin");
+            // As the publishing functions do; the tenancy trigger asks for it.
+            sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+                .execute(&mut *tx)
                 .await
-                .expect("the hypothesis goes private");
+                .expect("allow a claim to turn public");
+            sqlx::query("UPDATE claims SET visibility = $2 WHERE id = $1")
+                .bind(self.hypothesis)
+                .bind(self.to)
+                .execute(&mut *tx)
+                .await
+                .expect("change the visibility");
+            tx.commit().await.expect("commit");
             Ok(serde_json::json!({ "protocol_markdown": "# the generated protocol" }))
         }
     }
@@ -864,28 +1063,64 @@ mod tests {
     /// went private meanwhile is treated as private.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_hypothesis_that_goes_private_during_the_call_is_private(pool: PgPool) {
+        let _default = NoDefaultFile::expected();
         let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-goes").await;
-        let base = output().with_extension("");
-        std::fs::create_dir(&base).expect("base");
-        let file = base.join("p.md");
-        for named in [None, Some(file.as_path())] {
+        let base = folder();
+        let (file, link, old) = (base.join("p.md"), base.join("link"), base.join("old.md"));
+        std::fs::write(&old, "old text").expect("the old file");
+        std::os::unix::fs::symlink(&old, &link).expect("link");
+        for (named, overwrite, said) in [
+            (None, false, Some("--output")),
+            (Some(link.as_path()), true, Some("not a regular file")),
+            (Some(file.as_path()), false, None),
+        ] {
             let hypothesis =
                 fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: closing").await;
             let run_id = experiment(&pool, hypothesis, agent, &[], None).await;
-            let client = GoesPrivate {
+            let client = TurnsVisibility {
                 pool: pool.clone(),
                 hypothesis,
+                to: "group",
             };
-            let done = generate(&pool, agent, &client, hypothesis, named, false).await;
-            if named.is_some() {
+            let done = generate(&pool, agent, &client, hypothesis, named, overwrite).await;
+            if let Some(said) = said {
+                assert!(done.as_ref().is_err_and(|e| e.contains(said)), "{done:?}");
+                assert_eq!(stored(&pool, run_id).await, None);
+            } else {
                 done.expect("a named file");
                 assert_eq!(mode(&file), 0o600);
-            } else {
-                assert!(done.is_err_and(|e| e.contains("--output")));
-                assert_eq!(stored(&pool, run_id).await, None);
-                assert!(!std::path::Path::new(super::PUBLIC_OUTPUT).exists());
             }
         }
+        assert_eq!(std::fs::read_to_string(&old).expect("read"), "old text");
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    /// The prompt of a hypothesis that was private when it was read may hold
+    /// its group's claims, so one that turns public during the call is still
+    /// treated as private.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_hypothesis_that_turns_public_during_the_call_is_private(pool: PgPool) {
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-turns").await;
+        let hypothesis = fixture::seed_group_claim(&pool, agent, own, "hypothesis: opening").await;
+        let base = folder();
+        let file = base.join("p.md");
+        std::fs::write(&file, "old text").expect("the old file");
+        set_mode(&file, 0o644);
+        let client = TurnsVisibility {
+            pool: pool.clone(),
+            hypothesis,
+            to: "public",
+        };
+        generate(&pool, agent, &client, hypothesis, file.as_path(), true)
+            .await
+            .expect("overwrite");
+        let now: String = sqlx::query_scalar("SELECT visibility FROM claims WHERE id = $1")
+            .bind(hypothesis)
+            .fetch_one(&pool)
+            .await
+            .expect("read the visibility");
+        assert_eq!(now, "public", "the hypothesis turned public");
+        assert_eq!(mode(&file), 0o600);
         std::fs::remove_dir_all(&base).expect("clean up");
     }
 

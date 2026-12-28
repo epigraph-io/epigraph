@@ -1873,7 +1873,10 @@ receives nothing.
 - **The protocol of a hypothesis that is not public needs a named file.**
   `protocol_gen` and `experiment design --llm` stop before the model call when
   such a hypothesis comes without `--output`. The file, and each folder made for
-  it, is readable by its owner alone. Install the two programs together: only
+  it, is readable by its owner alone. `--overwrite` puts a new file in the place
+  of the old one, so the run needs write access to the folder, and the new file
+  belongs to the user who runs it. A link, or anything else that is not a
+  regular file, is refused at that path. Install the two programs together: only
   `protocol_gen` decides whether its default path may be used.
 - **`POST /api/v1/reasoning-traces` refuses inputs it cannot read** with `400`;
   it used to store the trace without them. `inputs` is a list of
