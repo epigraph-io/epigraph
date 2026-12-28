@@ -528,7 +528,7 @@ async fn a_repeated_link_is_not_counted_twice(pool: PgPool) {
     }
     assert!(
         r.stdout
-            .contains("belief_entries=0 beliefs_changed=0 repeats=2"),
+            .contains("belief_entries=0 beliefs_changed=0 repeats=2 sealed=0"),
         "{}",
         r.all
     );
@@ -634,5 +634,67 @@ async fn repairs_at_once_store_one_entry_per_fact(pool: PgPool) {
                 "round {round}: {one} and {two} state one fact"
             );
         }
+    }
+}
+
+/// A seal takes neither half of a link away, so a link with a sealed end, and
+/// a sealed link, get what a normal write gives them; the report counts them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn sealed_links_are_repaired_and_counted(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed").await;
+    let mut c = Vec::new();
+    for n in 0..8 {
+        c.push(fixture::seed_group_claim(&pool, agent, group, &format!("sealed {n}")).await);
+    }
+    for source in [c[0], c[2], c[4], c[6]] {
+        exec(
+            &pool,
+            "UPDATE claims SET belief = 0.8, plausibility = 0.9 WHERE id = $1",
+            source,
+        )
+        .await;
+    }
+    let from_sealed = supports(&pool, c[0], c[1]).await;
+    let to_sealed = supports(&pool, c[2], c[3]).await;
+    let sealed_link = supports(&pool, c[4], c[5]).await;
+    let wired = supports(&pool, c[6], c[7]).await;
+    drop_factor(&pool, from_sealed).await;
+    let r = repair(&pool, &[wired], &["--apply"]).await;
+    assert_eq!(halves(&pool, wired).await, (1, 1), "{}", r.all);
+    let kept = belief(&pool, c[7]).await;
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    for claim in [c[0], c[3], c[6], c[7]] {
+        fixture::seal_bare_claim(&mut conn, group, claim).await;
+    }
+    drop(conn);
+    sqlx::query(
+        "INSERT INTO edge_encryption (edge_id, group_id, epoch, privacy_tier) \
+         VALUES ($1, $2, 0, 'fully_private')",
+    )
+    .bind(sealed_link)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("seal the link");
+    assert_eq!(
+        halves(&pool, wired).await,
+        (1, 1),
+        "a seal of both ends leaves the factor and the entry"
+    );
+    assert_eq!(belief(&pool, c[7]).await, kept, "and the stored belief");
+
+    let links = [from_sealed, to_sealed, sealed_link];
+    let dry = repair(&pool, &links, &[]).await;
+    assert_eq!(dry.code, Some(0), "{}", dry.all);
+    assert!(
+        dry.stdout.contains("belief_entries=3 ") && dry.stdout.contains(" sealed=3"),
+        "{}",
+        dry.all
+    );
+    let r = repair(&pool, &links, &["--apply"]).await;
+    for link in links {
+        assert!(r.line(link).ends_with("; sealed"), "{}", r.all);
+        assert_eq!(halves(&pool, link).await, (1, 1), "{}", r.all);
     }
 }

@@ -23,6 +23,10 @@
 //!   repeats another link in force which holds the fact's entry
 //!   (`epigraph_db::repos::link_repeat`): the report names that link.
 //!
+//! A seal of a claim or of the link takes neither half away, and a normal
+//! write gives both, so a sealed link is repaired like any other. The report
+//! marks and counts those links.
+//!
 //! # A dry run is the run, rolled back
 //!
 //! Both modes do the same work in ONE transaction, in the same order (by
@@ -78,6 +82,8 @@ pub enum LinkOutcome {
     Checked {
         factor: Half,
         entry: Half,
+        /// The link, or a claim at one of its ends, is sealed.
+        sealed: bool,
     },
 }
 
@@ -127,6 +133,12 @@ impl Report {
         })
     }
 
+    /// How many of the links looked at are sealed, or have a sealed end.
+    #[must_use]
+    pub fn sealed(&self) -> usize {
+        self.count(|o| matches!(o, LinkOutcome::Checked { sealed: true, .. }))
+    }
+
     fn count(&self, is: impl Fn(&LinkOutcome) -> bool) -> usize {
         self.links.iter().filter(|(_, o)| is(o)).count()
     }
@@ -144,11 +156,16 @@ impl fmt::Display for Report {
         for (link, outcome) in &self.links {
             match outcome {
                 LinkOutcome::Skipped(why) => writeln!(f, "link={link} skipped: {why}")?,
-                LinkOutcome::Checked { factor, entry } => writeln!(
+                LinkOutcome::Checked {
+                    factor,
+                    entry,
+                    sealed,
+                } => writeln!(
                     f,
-                    "link={link} factor: {}; belief entry: {}",
+                    "link={link} factor: {}; belief entry: {}{}",
                     half(factor),
-                    half(entry)
+                    half(entry),
+                    if *sealed { "; sealed" } else { "" }
                 )?,
             }
         }
@@ -163,7 +180,7 @@ impl fmt::Display for Report {
         write!(
             f,
             "missing-factors phase{}: links={} factors={} belief_entries={} \
-             beliefs_changed={} repeats={}",
+             beliefs_changed={} repeats={} sealed={}",
             if self.applied {
                 ""
             } else {
@@ -173,7 +190,8 @@ impl fmt::Display for Report {
             self.factors(),
             self.entries(),
             self.beliefs.len(),
-            self.repeats()
+            self.repeats(),
+            self.sealed()
         )
     }
 }
@@ -201,6 +219,8 @@ struct Link {
     factor_type: Option<String>,
     /// A factor holds the link's type and pair, in any frame.
     factor_held: bool,
+    /// The link or one of its claims is sealed.
+    sealed: bool,
 }
 
 async fn read_link(conn: &mut PgConnection, link: Uuid) -> anyhow::Result<Option<Link>> {
@@ -217,7 +237,10 @@ async fn read_link(conn: &mut PgConnection, link: Uuid) -> anyhow::Result<Option
                          WHERE k.factor_type = m.factor_type
                            AND k.variable_ids = ARRAY[LEAST(e.source_id, e.target_id),
                                                       GREATEST(e.source_id, e.target_id)])
-                  AS factor_held
+                  AS factor_held,
+                (EXISTS (SELECT 1 FROM edge_encryption ee WHERE ee.edge_id = e.id)
+                 OR EXISTS (SELECT 1 FROM claim_encryption ce
+                             WHERE ce.claim_id IN (e.source_id, e.target_id))) AS sealed
            FROM edges e
            JOIN claims s ON s.id = e.source_id
            JOIN claims t ON t.id = e.target_id
@@ -389,5 +412,9 @@ async fn repair(conn: &mut PgConnection, viewer: &Viewer, id: Uuid) -> anyhow::R
             EdgeFactorOutcome::NotInForce => Half::NotDue("not in force"),
         }
     };
-    Ok(LinkOutcome::Checked { factor, entry })
+    Ok(LinkOutcome::Checked {
+        factor,
+        entry,
+        sealed: link.sealed,
+    })
 }
