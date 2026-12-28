@@ -4811,12 +4811,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          returns nothing. An unspent viewer would leave a sealed claim placed.",
     ),
     (
-        "cluster_run.rs",
-        "temp_file_limit",
-        "READ of the server setting `temp_file_limit` of the caller's own session; reads no \
-         table, so there is no row to filter.",
-    ),
-    (
         "link_repeat.rs",
         "lock_symmetric_pairs_conn",
         "LOCK. Takes the transaction-scoped pair locks of the symmetric links the caller names by \
@@ -7052,6 +7046,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          table carries no tenancy to filter (a subscription belongs to its `agent_id`). Generic \
          over the executor so `insert_within_limit` can run it in the transaction that counted \
          the principal's subscriptions. SCOPE: executor only; the SQL is unchanged.",
+    ),
+    (
+        "cluster_run.rs",
+        "temp_file_limit",
+        "READ of the server setting `temp_file_limit` of the caller's own session; reads no \
+         table, so there is no row to filter.",
     ),
 ];
 
