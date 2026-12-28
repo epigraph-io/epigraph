@@ -771,6 +771,55 @@ impl AgentRepository {
         .await
     }
 
+    /// The public node the server itself stored under `key`, a hash no private
+    /// key is known for (`did_key::group_author_key` of a name,
+    /// `did_key::group_organization_key`). Such a key is never proven, so
+    /// `POST /api/v1/agents` stores no `seed-derived` row under it and a row of
+    /// another kind is not the server's.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn public_identifier_conn(
+        conn: &mut sqlx::PgConnection,
+        key: &[u8; 32],
+    ) -> Result<Option<Uuid>, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM agents \
+              WHERE public_key = $1 AND scope_group_id IS NULL AND key_kind = $2",
+        )
+        .bind(key.as_slice())
+        .bind(KEY_KIND_SEED_DERIVED)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
+    /// Store `agent` as a public identifier ([`Self::create_seed_derived_conn`])
+    /// under its key or, when another row holds that key, under the public half
+    /// of a fresh keypair whose secret is dropped here.
+    ///
+    /// # Errors
+    /// As [`Self::create_seed_derived_conn`].
+    pub async fn create_public_identifier_conn(
+        conn: &mut sqlx::PgConnection,
+        mut agent: Agent,
+    ) -> Result<Uuid, DbError> {
+        use sqlx::Acquire;
+        let mut sp = conn.begin().await?;
+        match Self::create_seed_derived_conn(&mut sp, &agent).await {
+            Ok(created) => {
+                sp.commit().await?;
+                return Ok(created.id.into());
+            }
+            Err(DbError::DuplicateKey { .. }) => sp.rollback().await?,
+            Err(e) => return Err(e),
+        }
+        agent.public_key = epigraph_crypto::AgentSigner::generate().public_key();
+        Ok(Self::create_seed_derived_conn(conn, &agent)
+            .await?
+            .id
+            .into())
+    }
+
     /// The id of `owner_group_id`'s own author node for the name whose
     /// name-derived key (`did_key_for_author(None, name)`) is `name_key`
     /// (migration 405), or `None` when the group has none, or the session on

@@ -148,7 +148,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "epigraph-db/src/repos/ingest_author.rs",
         "key_holder_conn",
-        "an internal check of the document ingest's author matching: the stored name is compared \
+        "an internal check of the ingests' author matching: the stored name is compared \
          with the document's own spelling and never returned to a caller; the ingest reports an \
          agent id and the document's spelling only",
     ),

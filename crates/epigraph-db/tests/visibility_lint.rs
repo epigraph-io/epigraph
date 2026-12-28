@@ -3600,6 +3600,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "public_identifier_conn",
+        "UNTENANTED. The id of the public `agents` row the server stored under a key nobody can \
+         prove: `agents` has no visibility column, and the read asks unscoped rows only. No name \
+         leaves it.",
+    ),
+    (
+        "agent.rs",
+        "create_public_identifier_conn",
+        "WRITE. `create_seed_derived_conn` in a savepoint, again under a fresh key when the first \
+         one is held. Reads nothing.",
+    ),
+    (
+        "agent.rs",
         "create_or_get_declaring_conn",
         "WRITE, with the find-by-key around it: the existing `agents` row holding the key, or \
          the INSERT of `create_conn` / `create_seed_derived_conn` in a savepoint. `agents` is \
@@ -4448,6 +4461,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_group_name_node_conn",
         "WRITE. `create_group_author_conn` under the key `group_name_node_conn` looks for \
          (backlog 34864fb5); row security on the stamped connection decides it.",
+    ),
+    (
+        "ingest_author.rs",
+        "public_name_node_conn",
+        "READ with a Viewer of its own: `Viewer::public_only()`, whoever asks, so every caller \
+         gets one answer. It returns an id; the stored name is compared and never returned.",
+    ),
+    (
+        "ingest_author.rs",
+        "create_public_name_node_conn",
+        "WRITE. `create_public_identifier_conn` under the key `public_name_node_conn` looks for.",
     ),
     (
         "ingest_author.rs",

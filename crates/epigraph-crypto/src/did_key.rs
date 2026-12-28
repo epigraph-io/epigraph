@@ -352,6 +352,10 @@ pub fn author_name_key_is_exact(name: &str) -> bool {
 /// (`agents.scoped_name_key`, migration 405): the ORCID's derived key, or for
 /// an author known by name only a hash of its [`author_name_identity`].
 ///
+/// It is also the `public_key` of the PUBLIC node a workflow credits for a name.
+/// Unlike [`did_key_for_author`]'s name key it tells every name apart, and it is
+/// a hash that no private key is known for: nobody can prove or sign with it.
+///
 /// A group node may instead be stored under the key derived from the name
 /// alone, when that key is exact ([`author_name_key_is_exact`]) and free in
 /// the group; `epigraph_db`'s `IngestAuthorRepository` holds that rule.
