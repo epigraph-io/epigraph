@@ -730,16 +730,15 @@ async fn an_evolve_that_waits_for_the_lineage_does_not_hold_the_step(pool: PgPoo
     WorkflowRepository::lock_step_lineage_shared(&mut writer, step)
         .await
         .expect("the key, as the writer of the link takes it first");
-    let mut evolve = pool.acquire().await.expect("acquire").detach();
+    let mut evolve = pool.begin().await.expect("begin");
     let (pid_w, pid_e) = (backend(&mut writer).await, backend(&mut evolve).await);
     let task = tokio::spawn(async move {
-        evolve.execute("BEGIN").await.expect("begin");
         let out = WorkflowRepository::lock_step_lineage_for_evolve(&mut evolve, step).await;
         let holds: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks \
               WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted",
         )
-        .fetch_one(&mut evolve)
+        .fetch_one(&mut *evolve)
         .await
         .expect("the evolve's keys");
         (out.map_err(|e| e.to_string()), holds)
