@@ -253,3 +253,55 @@ async fn a_wake_up_under_a_held_claim_does_not_deadlock_a_supersession(pool: PgP
     assert_eq!(woken, Some(EdgeFactorOutcome::Wired));
     assert_eq!(entries(&pool, &[asked, copy]).await, 1);
 }
+
+/// Links that were counted twice before are both re-derived when a supersession
+/// has moved them onto a new claim: the cascade replaces what each held, and
+/// reports no failure.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cascade_re_derives_both_entries_of_a_link_counted_twice(pool: PgPool) {
+    let (author, _) = fixture::seed_agent_with_group(&pool, "cascade").await;
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let old = believed(&pool, author, "the superseded source").await;
+    let new = believed(&pool, author, "the new source").await;
+    let target = fixture::seed_public_claim(&pool, author, "the target").await;
+    let mut edges = Vec::new();
+    for _ in 0..2 {
+        let edge = link(&pool, new, target, "supports").await;
+        let mut tx = pool.begin().await.expect("begin");
+        let wired = auto_wire_edge_if_epistemic(
+            &mut tx, &viewer, true, edge, new, "claim", target, "claim", "supports", author,
+        )
+        .await;
+        tx.commit().await.expect("commit");
+        assert_eq!(wired, Some(EdgeFactorOutcome::Wired), "PREMISE");
+        edges.push(edge);
+    }
+    let stored = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT masses::text FROM mass_functions \
+              WHERE slot_kind = 'edge' AND slot_id = ANY($1) ORDER BY slot_id",
+        )
+        .bind(&edges)
+        .fetch_all(&pool)
+        .await
+        .expect("read the entries")
+    };
+    let before = stored().await;
+    assert_eq!(before.len(), 2, "PREMISE");
+
+    sqlx::query("UPDATE claims SET belief = 0.3, plausibility = 0.6 WHERE id = $1")
+        .bind(new)
+        .execute(&pool)
+        .await
+        .expect("move the source's interval");
+    let mut tx = pool.begin().await.expect("begin");
+    let report =
+        epigraph_engine::retraction_cascade::cascade_after_supersede(&mut tx, &viewer, old, new)
+            .await;
+    tx.commit().await.expect("commit");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let after = stored().await;
+    assert_eq!(after.len(), 2, "{report:?}");
+    assert_eq!(after[0], after[1], "both from the present belief");
+    assert_ne!(after[0], before[0], "{report:?}");
+}
