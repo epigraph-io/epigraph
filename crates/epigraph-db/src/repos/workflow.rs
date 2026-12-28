@@ -1345,7 +1345,15 @@ impl WorkflowRepository {
         use sqlx::Acquire;
         loop {
             let mut turn = conn.begin().await?;
-            let Some(key) = Self::lock_evolved_step(&mut turn, parent).await? else {
+            let key: Option<Uuid> = sqlx::query_scalar(
+                "-- VISIBILITY-EXEMPT: WRITE path. The evolve's own lock of the parent it is about to \
+                 evolve, on the caller-stamped write transaction; returns the lineage key only.\n\
+                 SELECT COALESCE(c.step_lineage_id, c.id) FROM claims c WHERE c.id = $1 FOR UPDATE",
+            )
+            .bind(parent)
+            .fetch_optional(&mut *turn)
+            .await?;
+            let Some(key) = key else {
                 turn.rollback().await?;
                 return Ok(false);
             };
@@ -1369,22 +1377,6 @@ impl WorkflowRepository {
                 .await?;
             wait.rollback().await?;
         }
-    }
-
-    /// Lock the row of the step an evolve starts from, and return its lineage's
-    /// key; `None` when this session does not find the row.
-    async fn lock_evolved_step(
-        conn: &mut sqlx::PgConnection,
-        parent: Uuid,
-    ) -> Result<Option<Uuid>, DbError> {
-        Ok(sqlx::query_scalar(
-            "-- VISIBILITY-EXEMPT: WRITE path. The evolve's own lock of the parent it is about to \
-             evolve, on the caller-stamped write transaction; returns the lineage key only.\n\
-             SELECT COALESCE(c.step_lineage_id, c.id) FROM claims c WHERE c.id = $1 FOR UPDATE",
-        )
-        .bind(parent)
-        .fetch_optional(&mut *conn)
-        .await?)
     }
 
     /// Take the advisory lock of the step lineage `claim_id` belongs to
