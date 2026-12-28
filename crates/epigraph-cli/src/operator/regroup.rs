@@ -2269,6 +2269,7 @@ pub async fn run(
         "source_group_id": opts.source,
         "target_group_id": opts.target,
         "created_at": chrono::Utc::now().to_rfc3339(),
+        "database_time": super::reverse::database_now(conn).await?.to_rfc3339(),
         "ruling": opts.ruling,
         "reason": opts.reason,
         "claims_file_sha256": ids_sha256,
@@ -3310,7 +3311,7 @@ pub async fn reverse_manifest(
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<bool> {
     let res = super::reverse::resolve(m, specs)?;
-    let ran_after = super::reverse::created_at(m, path)?;
+    let ran_after = super::reverse::database_time(m, path)?;
     let uuid_of = |k: &str| -> anyhow::Result<Uuid> {
         m.header
             .get(k)

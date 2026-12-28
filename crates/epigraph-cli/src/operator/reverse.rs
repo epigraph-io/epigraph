@@ -742,6 +742,34 @@ pub(super) fn created_at(
         .with_timezone(&chrono::Utc))
 }
 
+/// The database's clock now, for a manifest's `database_time`.
+///
+/// # Errors
+/// A failed query.
+pub(super) async fn database_now(
+    conn: &mut PgConnection,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    Ok(sqlx::query_scalar("SELECT now()").fetch_one(conn).await?)
+}
+
+/// A moment before the manifest's run moved a claim, by the database's clock
+/// (header `database_time`), which its fold times are compared with. A manifest
+/// written before that was recorded has only this machine's ([`created_at`]).
+///
+/// # Errors
+/// The header has no such time.
+pub(super) fn database_time(
+    m: &manifest::Manifest,
+    path: &Path,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    let Some(at) = m.header.get("database_time").and_then(|v| v.as_str()) else {
+        return created_at(m, path);
+    };
+    Ok(chrono::DateTime::parse_from_rfc3339(at)
+        .with_context(|| format!("{}: database_time {at:?}", path.display()))?
+        .with_timezone(&chrono::Utc))
+}
+
 /// Read every manifest and order them newest-first by header `created_at`.
 /// With `allow_truncated_tail`, each is read with
 /// [`manifest::read_tolerating_truncated_tail`]; what it dropped is in each

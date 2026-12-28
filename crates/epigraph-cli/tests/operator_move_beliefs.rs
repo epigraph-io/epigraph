@@ -915,6 +915,26 @@ async fn the_end_of_a_chain_shows_the_same_however_it_was_cut(pool: PgPool) {
     }
 }
 
+/// The time a reversal compares fold times with is the database's: a machine
+/// whose clock was an hour ahead wrote this manifest, and the number set while the
+/// claim was restricted is still none its readers had. They get full ignorance.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_does_not_ask_the_clock_of_the_machine_that_ran_the_command(pool: PgPool) {
+    let w = world(pool).await;
+    let written = fixture::seed_public_claim(&w.pool, w.operator, "written").await;
+    set_cache(&w, written, 0.42).await;
+    let manifest = apply(&w, Move::Restrict, &[written], 500).await;
+    set_cache(&w, written, 0.77).await;
+    let text = std::fs::read_to_string(&manifest).expect("the manifest");
+    let (header, rows) = text.split_once('\n').expect("a header line");
+    let mut header: serde_json::Value = serde_json::from_str(header).expect("the header");
+    header["created_at"] =
+        serde_json::json!((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+    std::fs::write(&manifest, format!("{header}\n{rows}")).expect("rewrite");
+    reverse(&w, Move::Restrict, &manifest, &[written]).await;
+    expect(&w, written, 0.5, "a number of the group's").await;
+}
+
 struct Lcg(u64);
 
 impl Lcg {
