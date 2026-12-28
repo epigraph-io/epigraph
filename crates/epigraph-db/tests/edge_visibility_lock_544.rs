@@ -1454,6 +1454,97 @@ async fn a_hidden_end_answers_as_a_missing_one(pool: PgPool) {
     }
 }
 
+/// The same for a link whose end is moved to one the writer does not see. Mutation: run
+/// `edges_ends_exist` on an INSERT only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_to_a_hidden_end_answers_as_to_a_missing_one(pool: PgPool) {
+    let p = person(&pool, "544-move-hidden").await;
+    let q = person(&pool, "544-move-hidden-q").await;
+    let hidden = an_end(&pool, &p, "home").await;
+    let mut mine = Vec::new();
+    for _ in 0..3 {
+        mine.push(an_end(&pool, &q, "public").await);
+    }
+    let (a, b, seen) = (mine[0], mine[1], mine[2]);
+    let mut conn = session(&pool, q.agent).await;
+    conn.execute("SET statement_timeout = '4s'")
+        .await
+        .expect("statement_timeout");
+    let link = run(&mut conn, &Act::Link((a, "claim"), (b, "claim")))
+        .await
+        .expect("the link")[0]
+        .parse::<Uuid>()
+        .expect("id");
+    for held in [false, true] {
+        let mut change = pool.begin().await.expect("begin");
+        if held {
+            sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+                .bind(hidden)
+                .execute(&mut *change)
+                .await
+                .expect("what a change of the row holds");
+        }
+        for end in ["source_id", "target_id"] {
+            let mut said = Vec::new();
+            for id in [hidden, Uuid::new_v4()] {
+                let e = sqlx::query(&format!("UPDATE edges SET {end} = $1 WHERE id = $2"))
+                    .bind(id)
+                    .bind(link)
+                    .execute(&mut conn)
+                    .await
+                    .expect_err("neither is an end for this session");
+                said.push(say(&e).replace(&id.to_string(), "<id>"));
+            }
+            assert_eq!(said[0], said[1], "{end}, held {held}");
+            assert!(said[0].starts_with("23503 "), "{end}: {}", said[0]);
+        }
+        change.rollback().await.expect("rollback");
+    }
+    let moved = sqlx::query("UPDATE edges SET target_id = $2 WHERE id = $1")
+        .bind(link)
+        .bind(seen)
+        .execute(&mut conn)
+        .await
+        .expect("a move to an end the writer sees");
+    assert_eq!(moved.rows_affected(), 1, "PREMISE: the writer may move it");
+}
+
+/// The count of a plan's outcome and a link of that plan do not wait for each other, in
+/// either order. Mutation: `epigraph_workflow_record_outcome` takes the row `FOR UPDATE`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outcome_of_a_plan_and_a_link_of_it_do_not_wait(pool: PgPool) {
+    let p = person(&pool, "544-outcome").await;
+    let plan = one_of_each(&pool, &p)
+        .await
+        .iter()
+        .find(|e| e.0 == "workflow")
+        .expect("a plan")
+        .2;
+    let claim = an_end(&pool, &p, "public").await;
+    let outcome: &'static str =
+        format!("SELECT public.epigraph_workflow_record_outcome('{plan}', true, 0.5)::text").leak();
+    for link_first in [true, false] {
+        let mut acts = [
+            Act::Link((claim, "claim"), (plan, "workflow")),
+            Act::Sql(outcome),
+        ];
+        if !link_first {
+            acts.reverse();
+        }
+        let mut one = session(&pool, p.agent).await;
+        let mut two = session(&pool, p.agent).await;
+        two.execute("SET lock_timeout = '1s'")
+            .await
+            .expect("lock_timeout");
+        one.execute("BEGIN").await.expect("begin");
+        run(&mut one, &acts[0]).await.expect("the first");
+        run(&mut two, &acts[1])
+            .await
+            .unwrap_or_else(|e| panic!("link first {link_first}: {}", say(&e)));
+        one.execute("ROLLBACK").await.expect("rollback");
+    }
+}
+
 /// The INSERT of a link takes the workflows before the claims, and two workflows in id
 /// order, whichever end they are: stopped at the later row, it holds the earlier one
 /// and nothing after. Mutation: lock the claims first, or the ends as they come.
