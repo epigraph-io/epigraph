@@ -8,13 +8,16 @@
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
+use axum::{Extension, Json};
 use epigraph_api::errors::ApiError;
-use epigraph_api::middleware::bearer::ViewerExtractor;
+use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
 use epigraph_api::routes::edges::{
-    claim_neighborhood, get_edge, graph_edges, list_edges, EdgeQueryParams, GraphAccessParams,
-    NeighborhoodParams, NeighborhoodResponse,
+    claim_neighborhood, delete_edge, get_edge, graph_edges, list_edges, patch_edge,
+    EdgeQueryParams, GraphAccessParams, NeighborhoodParams, NeighborhoodResponse, PatchEdgeRequest,
 };
 use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_auth::ClientType;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use sqlx::PgPool;
@@ -180,4 +183,76 @@ async fn an_edge_onto_an_unreadable_claim_is_not_served(pool: PgPool) {
             .expect("own"),
         withheld
     );
+}
+
+/// The status and body a caller gets for `answer`, without the edge's id.
+async fn told(answer: Result<impl IntoResponse, ApiError>, edge: Uuid) -> (u16, String) {
+    let response = answer.into_response();
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let body = String::from_utf8(body.to_vec()).expect("utf-8");
+    (status, body.replace(&edge.to_string(), "<id>"))
+}
+
+/// A change of an edge the caller is not shown, because an end is hidden from
+/// it or gone, is answered as a change of an id no edge has. The edge stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_of_an_edge_that_is_not_shown_answers_like_an_unknown_id(pool: PgPool) {
+    let (owner, group) = seed_agent_with_group(&pool, "eerh-owner").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "eerh-stranger").await;
+    let hub = seed_public_claim(&pool, owner, "eerh hub").await;
+    let hidden = seed_group_claim(&pool, owner, group, "eerh hidden").await;
+    let onto_hidden = public_edge(&pool, hub, hidden, false).await;
+    let onto_gone = public_edge(&pool, hub, Uuid::new_v4(), false).await;
+    let state = app_role_state(&pool).await;
+    let token = || AuthContext {
+        client_id: stranger,
+        agent_id: Some(stranger),
+        owner_id: Some(stranger),
+        client_type: ClientType::Service,
+        scopes: vec!["edges:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+
+    for (name, edge) in [("hidden", onto_hidden), ("gone", onto_gone)] {
+        let mut answers = Vec::new();
+        for id in [edge, Uuid::new_v4()] {
+            let patched = patch_edge(
+                viewer(&pool, stranger).await,
+                State(state.clone()),
+                Some(Extension(token())),
+                Path(id),
+                Json(PatchEdgeRequest {
+                    valid_to: None,
+                    properties: Some(serde_json::json!({"note": "x"})),
+                }),
+            )
+            .await;
+            let deleted = delete_edge(
+                viewer(&pool, stranger).await,
+                State(state.clone()),
+                Some(Extension(token())),
+                Path(id),
+            )
+            .await;
+            answers.push([told(patched, id).await, told(deleted, id).await]);
+        }
+        assert_eq!(answers[0][0].0, 404, "{name}: {answers:?}");
+        assert_eq!(answers[0], answers[1], "{name}: patch, delete");
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT valid_to IS NULL AND NOT properties ? 'note' FROM edges WHERE id = $1",
+        )
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("edge");
+        assert!(untouched, "{name}: nothing is written");
+    }
 }

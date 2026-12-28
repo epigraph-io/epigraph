@@ -1449,11 +1449,16 @@ pub async fn delete_edge(
     let mut tx = state.write_as(&viewer, "delete_edge").await?;
     let deleted = match EdgeRepository::retract_by_id(&mut tx, id).await {
         Ok(deleted) => deleted,
-        Err(e @ epigraph_db::DbError::WriteRefused { .. }) => {
+        Err(epigraph_db::DbError::WriteRefused { .. }) => {
             return Err(
                 match EdgeRepository::refusal_for(&mut *tx, &viewer, id).await? {
                     Some(refusal) => ApiError::edge_not_owned(refusal, id, "delete"),
-                    None => ApiError::from(e),
+                    // Nothing this caller reads carries the id: the answer an
+                    // unknown one gets.
+                    None => ApiError::NotFound {
+                        entity: "Edge".to_string(),
+                        id: id.to_string(),
+                    },
                 },
             );
         }
@@ -1792,11 +1797,16 @@ pub async fn patch_edge(
     .await
     {
         Ok(updated) => updated,
-        Err(e @ epigraph_db::DbError::WriteRefused { .. }) => {
+        Err(epigraph_db::DbError::WriteRefused { .. }) => {
             return Err(
                 match EdgeRepository::refusal_for(&mut *tx, &viewer, id).await? {
                     Some(refusal) => ApiError::edge_not_owned(refusal, id, "patch"),
-                    None => ApiError::from(e),
+                    // Nothing this caller reads carries the id: the answer an
+                    // unknown one gets.
+                    None => ApiError::NotFound {
+                        entity: "edge".to_string(),
+                        id: id.to_string(),
+                    },
                 },
             );
         }
