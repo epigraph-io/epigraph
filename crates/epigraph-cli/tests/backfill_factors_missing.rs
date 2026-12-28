@@ -1083,7 +1083,7 @@ async fn an_undo_refuses_when_a_recorded_row_was_written_since(pool: PgPool) {
             "UPDATE claims SET belief = belief / 2 WHERE id = $1",
             "UPDATE claims SET belief = belief * 2 WHERE id = $1",
             held,
-            "Claims",
+            "belief of claim",
         ),
         (
             "UPDATE mass_functions SET source_strength = source_strength / 2 \

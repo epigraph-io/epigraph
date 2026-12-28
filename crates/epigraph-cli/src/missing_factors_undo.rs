@@ -2,9 +2,8 @@
 //! `--phase undo-missing-factors`, which takes such a run back.
 //!
 //! The record is one JSON file: the links the run took, and every row it wrote
-//! with its values before and after, as PostgreSQL prints them (so a float
-//! comes back bit for bit). The rows are read back from the tables inside the
-//! run's own transaction, not derived from its report:
+//! with its values before and after, floats bit for bit. The values are read
+//! back from the tables inside the run's own transaction:
 //!
 //! * `factors` and `mass_functions`: the rows the run added;
 //! * `claim_frames`: a frame assignment it added, or whose index it changed;
@@ -46,6 +45,9 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::belief_cache::{
+    read_cache_columns, restore_wave_with, CacheColumns, RestoreEntry, RestoreOptions, RestorePlan,
+};
 use crate::missing_factors::LOCK_TIMEOUT;
 
 /// A listed link: its id, its two ends and its relationship.
@@ -60,8 +62,6 @@ enum Table {
     Factors,
     MassFunctions,
     ClaimFrames,
-    /// The belief-cache columns only.
-    Claims,
 }
 
 impl Table {
@@ -70,13 +70,13 @@ impl Table {
             "factors" => Self::Factors,
             "mass_functions" => Self::MassFunctions,
             "claim_frames" => Self::ClaimFrames,
-            "claims" => Self::Claims,
             other => bail!("unknown table {other}"),
         })
     }
 }
 
-/// One row the run wrote. `before` is absent for a row it added.
+/// One row the run wrote, as PostgreSQL prints it. `before` is absent for a row
+/// it added.
 #[derive(Debug, Serialize, Deserialize)]
 struct Row {
     table: Table,
@@ -91,25 +91,29 @@ struct UndoRecord {
     version: u32,
     links: Vec<Listed>,
     rows: Vec<Row>,
+    beliefs: Vec<Belief>,
 }
 
-/// The cache columns as one JSON object, for the claim row `c`.
-const CACHE_JSON: &str = "jsonb_build_object('belief', c.belief, \
-     'plausibility', c.plausibility, 'pignistic_prob', c.pignistic_prob, \
-     'mass_on_empty', c.mass_on_empty, 'mass_on_missing', c.mass_on_missing, \
-     'belief_frame_id', c.belief_frame_id, 'classification', c.classification)";
+/// The stored belief of a target that moved.
+#[derive(Debug, Serialize, Deserialize)]
+struct Belief {
+    claim: Uuid,
+    before: CacheColumns,
+    after: CacheColumns,
+}
 
-/// Every row a repair of some links could write, as PostgreSQL prints it.
+/// Every row a repair of some links could write but the targets' stored
+/// beliefs, as PostgreSQL prints it.
 #[derive(Debug, Default)]
 pub(crate) struct Snapshot(BTreeMap<(Table, String), String>);
 
 impl Snapshot {
-    /// Read the factors on the links' pairs, and the belief entries, frame
-    /// assignments and cached belief of their targets.
+    /// Read the factors on the links' pairs, and the belief entries and frame
+    /// assignments of their targets.
     pub(crate) async fn read(conn: &mut PgConnection, links: &[Listed]) -> anyhow::Result<Self> {
         let sources: Vec<Uuid> = links.iter().map(|(_, source, ..)| *source).collect();
         let targets: Vec<Uuid> = links.iter().map(|(_, _, target, _)| *target).collect();
-        let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
             "-- VISIBILITY-EXEMPT: maintenance read of the rows an operator's list touches.
              SELECT 'factors', f.id::text, to_jsonb(f)::text
                FROM (SELECT DISTINCT ARRAY[LEAST(s, t), GREATEST(s, t)] AS ids
@@ -120,11 +124,8 @@ impl Snapshot {
                FROM mass_functions m WHERE m.claim_id = ANY($2)
              UNION ALL
              SELECT 'claim_frames', cf.claim_id || ' ' || cf.frame_id, to_jsonb(cf)::text
-               FROM claim_frames cf WHERE cf.claim_id = ANY($2)
-             UNION ALL
-             SELECT 'claims', c.id::text, {CACHE_JSON}::text
-               FROM claims c WHERE c.id = ANY($2)"
-        ))
+               FROM claim_frames cf WHERE cf.claim_id = ANY($2)",
+        )
         .bind(&sources)
         .bind(&targets)
         .fetch_all(&mut *conn)
@@ -137,10 +138,12 @@ impl Snapshot {
     }
 }
 
-/// The links whose factor, and whose belief entry, the run wrote.
+/// What the run wrote: the links whose factor and whose belief entry, and the
+/// stored beliefs that moved, before and after.
 pub(crate) struct Wrote {
     pub factors: BTreeSet<Uuid>,
     pub entries: BTreeSet<Uuid>,
+    pub beliefs: Vec<(Uuid, CacheColumns, CacheColumns)>,
 }
 
 /// Write the undo record of a run to `path`, a new file only its owner reads,
@@ -158,7 +161,7 @@ pub(crate) async fn write_record(
     path: &Path,
     links: &[Listed],
     before: &Snapshot,
-    wrote: &Wrote,
+    wrote: Wrote,
 ) -> anyhow::Result<()> {
     let after = Snapshot::read(conn, links).await?;
     let uuid_at = |v: &Value| v.as_str().and_then(|s| Uuid::parse_str(s).ok());
@@ -194,8 +197,6 @@ pub(crate) async fn write_record(
             Table::ClaimFrames => {
                 frames.contains(&(row["claim_id"].to_string(), row["frame_id"].to_string()))
             }
-            // The run holds the row's lock.
-            Table::Claims => true,
         };
         if ours {
             rows.push(Row {
@@ -221,6 +222,15 @@ pub(crate) async fn write_record(
         version: VERSION,
         links: links.to_vec(),
         rows,
+        beliefs: wrote
+            .beliefs
+            .into_iter()
+            .map(|(claim, before, after)| Belief {
+                claim,
+                before,
+                after,
+            })
+            .collect(),
     };
     let mut file = crate::operator::create_private(path)
         .with_context(|| format!("creating the undo record {}", path.display()))?;
@@ -339,6 +349,15 @@ pub async fn undo_missing_factors(
             other.push(format!("{:?} {}", row.table, row.key));
         }
     }
+    let ids: Vec<Uuid> = record.beliefs.iter().map(|b| b.claim).collect();
+    let stored = read_cache_columns(&mut *tx, &ids).await?;
+    for b in &record.beliefs {
+        match stored.get(&b.claim) {
+            Some(now) if *now == b.after => done += 1,
+            Some(now) if *now == b.before => undone += 1,
+            _ => other.push(format!("belief of claim {}", b.claim)),
+        }
+    }
     let mut report = UndoReport {
         applied: apply,
         ..UndoReport::default()
@@ -348,7 +367,7 @@ pub async fn undo_missing_factors(
             "{} of {} recorded rows were written after the run and {undone} are already as before \
              it; nothing was undone{}{}",
             other.len(),
-            record.rows.len(),
+            record.rows.len() + record.beliefs.len(),
             if other.is_empty() { "" } else { ": " },
             other.join(", ")
         );
@@ -359,6 +378,7 @@ pub async fn undo_missing_factors(
                 .await
                 .with_context(|| format!("{:?} {}; nothing was undone", row.table, row.key))?;
         }
+        report.beliefs = put_beliefs_back(&mut tx, record.beliefs).await?;
     }
     if apply {
         tx.commit()
@@ -368,6 +388,38 @@ pub async fn undo_missing_factors(
         tx.rollback().await.context("rollback")?;
     }
     Ok(report)
+}
+
+/// Put the stored beliefs back with the restore of a belief-cache wave, which
+/// writes only where the claim still holds what the run left.
+async fn put_beliefs_back(conn: &mut PgConnection, beliefs: Vec<Belief>) -> anyhow::Result<u64> {
+    let plan = RestorePlan {
+        entries: beliefs
+            .into_iter()
+            .map(|b| RestoreEntry {
+                claim_id: b.claim,
+                before: b.before,
+                written: b.after,
+                partial: false,
+            })
+            .collect(),
+        ..RestorePlan::default()
+    };
+    let mut restored = 0;
+    restore_wave_with(conn, &plan, &RestoreOptions::default(), |batch| {
+        restored += batch.restored.len();
+        Ok(())
+    })
+    .await?;
+    if restored != plan.entries.len() {
+        bail!(
+            "{} of {} stored beliefs could not be put back (written since, or their frame is \
+             gone); nothing was undone",
+            plan.entries.len() - restored,
+            plan.entries.len()
+        );
+    }
+    Ok(restored as u64)
 }
 
 /// Put one row back. Each statement matches the row's recorded state again, so
@@ -395,7 +447,8 @@ async fn put_back(
         }
         (Table::MassFunctions, None) => (
             "DELETE FROM mass_functions m \
-              WHERE m.id = ($1::jsonb->>'id')::uuid AND to_jsonb(m) = $1::jsonb"
+              WHERE m.id = ($1::jsonb->>'id')::uuid AND to_jsonb(m) = $1::jsonb \
+                AND m.retracted_at IS NULL"
                 .to_string(),
             &mut report.entries,
         ),
@@ -418,18 +471,6 @@ async fn put_back(
                 AND to_jsonb(cf) = $1::jsonb"
                 .to_string(),
             &mut report.frames,
-        ),
-        (Table::Claims, Some(_)) => (
-            format!(
-                "UPDATE claims c SET belief = b.belief, plausibility = b.plausibility, \
-                        pignistic_prob = b.pignistic_prob, mass_on_empty = b.mass_on_empty, \
-                        mass_on_missing = b.mass_on_missing, \
-                        belief_frame_id = b.belief_frame_id, classification = b.classification \
-                   FROM jsonb_populate_record(NULL::claims, $2::jsonb) b \
-                  WHERE c.id = '{}'::uuid AND {CACHE_JSON} = $1::jsonb",
-                Uuid::parse_str(&row.key)?
-            ),
-            &mut report.beliefs,
         ),
         (table, before) => bail!(
             "a {table:?} row {} is nothing the run writes",

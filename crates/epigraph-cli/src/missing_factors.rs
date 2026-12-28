@@ -131,7 +131,7 @@ impl Report {
         self.written(LinkOutcome::entry)
     }
 
-    /// The links each half was written for.
+    /// The links each half was written for, and the beliefs that moved.
     fn wrote(&self) -> Wrote {
         let links = |half: fn(&LinkOutcome) -> Option<&Half>| {
             self.links
@@ -143,6 +143,11 @@ impl Report {
         Wrote {
             factors: links(LinkOutcome::factor),
             entries: links(LinkOutcome::entry),
+            beliefs: self
+                .beliefs
+                .iter()
+                .map(|(claim, (before, after))| (*claim, before.clone(), after.clone()))
+                .collect(),
         }
     }
 
@@ -380,7 +385,7 @@ pub async fn run_missing_factors(
         }
     }
     if let Some(path) = apply {
-        write_record(&mut tx, path, &links, &rows_before, &report.wrote())
+        write_record(&mut tx, path, &links, &rows_before, report.wrote())
             .await
             .context("the undo record; nothing was written to the graph")?;
         tx.commit().await.with_context(|| {
