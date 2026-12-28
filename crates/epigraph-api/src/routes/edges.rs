@@ -1414,6 +1414,48 @@ async fn create_edge_core(
 // DELETE EDGE
 // =============================================================================
 
+/// The signed-in caller of a handler that changes an existing edge, which must
+/// hold `edges:write`.
+#[cfg(feature = "db")]
+fn require_edges_write(
+    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+) -> Result<crate::middleware::bearer::AuthContext, ApiError> {
+    // `ViewerExtractor` has already refused a request with no `AuthContext`, so
+    // there is always one to check (W12b).
+    let Some(axum::Extension(auth)) = auth_ctx else {
+        return Err(ApiError::Unauthorized {
+            reason: "authentication required".into(),
+        });
+    };
+    crate::middleware::scopes::check_scopes(&auth, &["edges:write"])?;
+    Ok(auth)
+}
+
+/// Closing an edge with a workflow at either end changes what the workflow
+/// runs or references, so it takes `claims:write` beside `edges:write`, as
+/// creating one does (MCP `workflow_authority::require_workflow_edge_scope`).
+/// `closes` is whether the request sets `valid_to`; a patch of properties
+/// alone asks for nothing more. An edge the caller cannot read asks for nothing
+/// here: the write that follows answers "not found".
+#[cfg(feature = "db")]
+async fn require_workflow_end_scope(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    auth: &crate::middleware::bearer::AuthContext,
+    id: Uuid,
+    closes: bool,
+) -> Result<(), ApiError> {
+    let edge = EdgeRepository::get_visible(&mut *conn, viewer, id).await?;
+    let changes_a_workflow =
+        closes && edge.is_some_and(|e| e.source_type == "workflow" || e.target_type == "workflow");
+    let asked: &[&str] = if changes_a_workflow {
+        &["claims:write"]
+    } else {
+        &[]
+    };
+    crate::middleware::scopes::check_scopes(auth, asked)
+}
+
 /// Delete an edge by ID
 ///
 /// DELETE /api/v1/edges/:id
@@ -1427,6 +1469,9 @@ async fn create_edge_core(
 /// only through `delete_step`. Any other `executes` edge of a workflow needs a
 /// live admin of the WORKFLOW's owner group (403 `WEX02`; 404 when the caller
 /// cannot read the workflow).
+///
+/// Needs `edges:write`, and `claims:write` as well for an edge with a workflow
+/// at either end (`require_workflow_end_scope`).
 #[cfg(feature = "db")]
 pub async fn delete_edge(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1434,19 +1479,13 @@ pub async fn delete_edge(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    // The scope check is unconditional: `ViewerExtractor` has already refused a
-    // request with no `AuthContext`, so there is always one to check (W12b).
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".into(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    let auth = &require_edges_write(auth_ctx)?;
     crate::middleware::provenance::record_write_call(&state, &viewer, auth, "delete_edge").await;
 
     // Stamped with the CALLER's viewer (migration 120): the edge's owner or
     // co-owner retracts it; anybody else who can read it is refused by name.
     let mut tx = state.write_as(&viewer, "delete_edge").await?;
+    require_workflow_end_scope(&mut tx, &viewer, auth, id, true).await?;
     let deleted = match EdgeRepository::retract_by_id(&mut tx, id).await {
         Ok(deleted) => deleted,
         Err(e @ epigraph_db::DbError::WriteRefused { .. }) => {
@@ -1724,6 +1763,9 @@ pub async fn create_hierarchical_edge(
 /// WORKFLOW's owner group (403 `WEX02`; 404 when the caller cannot read the
 /// workflow).
 ///
+/// Needs `edges:write`, and `claims:write` as well to set `valid_to` on an edge
+/// with a workflow at either end (`require_workflow_end_scope`).
+///
 /// Edges previously had no in-place lifecycle update path — retiring an
 /// edge required DELETE + POST, which loses audit. PATCH closes that gap.
 #[cfg(feature = "db")]
@@ -1734,14 +1776,7 @@ pub async fn patch_edge(
     Path(id): Path<Uuid>,
     Json(request): Json<PatchEdgeRequest>,
 ) -> Result<Json<EdgeResponse>, ApiError> {
-    // The scope check is unconditional: `ViewerExtractor` has already refused a
-    // request with no `AuthContext`, so there is always one to check (W12b).
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".into(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    let auth = &require_edges_write(auth_ctx)?;
     crate::middleware::provenance::record_write_call(&state, &viewer, auth, "patch_edge").await;
 
     if request.is_empty() {
@@ -1783,6 +1818,8 @@ pub async fn patch_edge(
     // `DbError::NotFound` (an edge the caller cannot see) maps to 404 through
     // the From impl in crates/epigraph-api/src/errors.rs.
     let mut tx = state.write_as(&viewer, "patch_edge").await?;
+    let closes = request.valid_to.is_some();
+    require_workflow_end_scope(&mut tx, &viewer, auth, id, closes).await?;
     let mut updated = match EdgeRepository::update_valid_to_and_properties(
         &mut tx,
         id,

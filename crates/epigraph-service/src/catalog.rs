@@ -294,7 +294,8 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("link_hierarchical", "edges:write"),
     // Non-destructive edge correction: closes the lifecycle window and/or
     // merges properties, leaving the row and its audit trail intact. Its
-    // sibling `delete_edge` is admin-gated below.
+    // sibling `delete_edge` is admin-gated below. Setting `valid_to` on an edge
+    // with a workflow at either end asks for `claims:write` as well.
     ("patch_edge", "edges:write"),
     ("stage_candidate_edge", "edges:write"),
     // ─── evidence:write ────────────────────────────────────────────────

@@ -20,6 +20,8 @@ pub enum Http {
     /// The route asks per request: this scope for the act the tool does, and
     /// these for its other acts.
     ForAct(&'static str, &'static [&'static str]),
+    /// The first scope for every request, and the second as well for some.
+    AndForSome(&'static str, &'static str),
     /// The route names no scope: any signed-in caller, whose own visibility
     /// filters what it reads. The tool then asks for `claims:read`.
     SignedIn,
@@ -52,6 +54,8 @@ const READ: Http = Http::AnyOf(&["claims:read"]);
 const WRITE: Http = Http::AnyOf(&["claims:write"]);
 const ADMIN: Http = Http::AnyOf(&["claims:admin"]);
 const EDGES: Http = Http::AnyOf(&["edges:write"]);
+/// `claims:write` as well to close an edge with a workflow at either end.
+const EDGES_OF_WORKFLOWS: Http = Http::AndForSome("edges:write", "claims:write");
 const EVIDENCE: Http = Http::AnyOf(&["evidence:write", "evidence:submit"]);
 const BELIEF_EVIDENCE: Http = Http::AnyOf(&["evidence:write"]);
 const GROUPS_READ: Http = Http::AnyOf(&["groups:read"]);
@@ -191,7 +195,11 @@ pub const TWINS: &[Twin] = &[
         "claims:write",
         "a workflow at either end (executes, invokes, depends_on, related_to): changing a workflow asks for claims:write, as add_step does",
     ),
-    same("patch_edge", "PATCH /api/v1/edges/:id", EDGES),
+    also(
+        same("patch_edge", "PATCH /api/v1/edges/:id", EDGES_OF_WORKFLOWS),
+        "claims:write",
+        "closing an edge with a workflow at either end, as creating one asks",
+    ),
     // The route stores the evidence and its edges and never writes the claim
     // row. The tool also recombines the cached belief.
     also(
@@ -212,7 +220,7 @@ pub const TWINS: &[Twin] = &[
     same("submit_ds_evidence", "POST /api/v1/frames/:id/evidence", BELIEF_EVIDENCE),
     same("retract_bba", "POST /api/v1/mass-functions/:id/retract", BELIEF_EVIDENCE),
     same("unretract_bba", "POST /api/v1/mass-functions/:id/unretract", BELIEF_EVIDENCE),
-    set("delete_edge", "DELETE /api/v1/edges/:id", EDGES, "claims:admin", "taking any edge out of force is kept to admins on the tool surface agents hold; patch_edge closes an edge at a chosen time for edges:write"),
+    set("delete_edge", "DELETE /api/v1/edges/:id", EDGES_OF_WORKFLOWS, "claims:admin", "taking any edge out of force is kept to admins on the tool surface agents hold; patch_edge closes an edge at a chosen time for edges:write"),
     set("set_profile_visibility", "PUT /api/v1/agents/:id", AGENTS, "claims:write", "a self-only setter, at the scope of set_default_group; the route also edits agent records"),
 ];
 

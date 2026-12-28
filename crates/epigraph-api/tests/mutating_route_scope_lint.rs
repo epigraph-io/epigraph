@@ -192,8 +192,14 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("edges::create_edge", Scope("edges:write")),
     ("edges::stage_candidate_edge", Scope("edges:write")),
     ("edges::create_hierarchical_edge", Scope("edges:write")),
-    ("edges::delete_edge", Scope("edges:write")),
-    ("edges::patch_edge", Scope("edges:write")),
+    (
+        "edges::delete_edge",
+        Via("edges:write", "require_edges_write"),
+    ),
+    (
+        "edges::patch_edge",
+        Via("edges:write", "require_edges_write"),
+    ),
     ("edges::relate_claims", Scope("edges:write")),
     ("elevate::act_assert", Exempt(ELEVATE_CEREMONY)),
     ("elevate::act_challenge", Exempt(ELEVATE_CEREMONY)),
@@ -968,6 +974,9 @@ fn twin_mismatch(
                 .collect(),
             true,
         ),
+        scope_twins::Http::AndForSome(all, some) => {
+            [row(vec![all], false), row(vec![some], true)].concat()
+        }
         scope_twins::Http::SignedIn => Vec::new(),
     };
     (found != expected).then(|| {
@@ -1004,6 +1013,7 @@ fn every_mcp_twin_row_matches_its_route() {
     for (route, http) in [
         ("POST /api/v1/edges", Http::AnyOf(&["claims:write"])),
         ("POST /api/v1/edges", Http::SignedIn),
+        ("PATCH /api/v1/edges/:id", Http::AnyOf(&["edges:write"])),
         ("POST /api/v1/evidence", Http::AnyOf(&["evidence:write"])),
         ("GET /api/v1/recall-events", Http::SignedIn),
         ("GET /api/v1/claims/:id/verify", Http::SignedIn),

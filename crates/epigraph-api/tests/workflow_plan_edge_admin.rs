@@ -21,7 +21,10 @@
 //!   step back in the plan), and so is one stored as `EXECUTES`;
 //! * a public edge of a public plan stays refused `WEX01`, for an admin too;
 //! * no other relationship of a workflow is gated: a writer still patches and
-//!   retracts a private plan's `variant_of` edge.
+//!   retracts a private plan's `variant_of` edge;
+//! * closing any edge with a workflow at either end asks for `claims:write`
+//!   beside `edges:write`; a patch of properties, and an edge between two
+//!   claims, do not.
 #![cfg(feature = "db")]
 
 #[allow(dead_code)]
@@ -572,4 +575,140 @@ async fn an_unreadable_plan_is_not_disclosed_app_role(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_unreadable_plan_is_not_disclosed_superuser(pool: PgPool) {
     an_unreadable_plan_is_not_disclosed(pool, Harness::Superuser).await;
+}
+
+const EDGES_ONLY: &[&str] = &["claims:read", "edges:write"];
+const NO_CLAIMS_WRITE: (Refusal, &str) = (Refusal::Forbidden, "claims:write");
+
+/// The doors that close an edge for `edges:write`: MCP `delete_edge` is not
+/// one, its scope is `claims:admin`.
+async fn closers(doors: &Doors, edge: Uuid, agent: Uuid, scopes: &[&str]) -> [(String, Answer); 3] {
+    [
+        (
+            "PATCH".into(),
+            doors.rest(Act::Window, edge, agent, scopes).await,
+        ),
+        (
+            "patch_edge".into(),
+            doors.mcp(Act::Window, edge, agent, scopes).await,
+        ),
+        (
+            "DELETE".into(),
+            doors.rest(Act::Retract, edge, agent, scopes).await,
+        ),
+    ]
+}
+
+/// Closing a workflow's reference takes the scope creating one takes. The
+/// stranger's answers come first: a caller that cannot read the edge is told
+/// "not found", never which scope the edge would ask for.
+#[sqlx::test(migrations = "../../migrations")]
+async fn closing_an_edge_of_a_workflow_asks_for_claims_write_as_well(pool: PgPool) {
+    let doors = Doors::open(&pool, Harness::AppRole).await;
+    let (writer, _) = fixture::seed_human_operator(&pool, "close-ref-writer").await;
+    let (stranger, _) = fixture::seed_human_operator(&pool, "close-ref-stranger").await;
+    let team = fixture::verb_team_group(&pool, "Synthetic close team", writer).await;
+    let own = ("group", team);
+    let (a, b) = (
+        plan(&pool, "group", team).await,
+        plan(&pool, "group", team).await,
+    );
+    let claim = fixture::seed_group_claim(&pool, writer, team, "a step that invokes").await;
+    let other = fixture::seed_group_claim(&pool, writer, team, "another claim").await;
+
+    let from_claim = |target: Uuid, target_type: &'static str, relationship: &'static str| {
+        let pool = &pool;
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship) \
+                 VALUES ($1, 'claim', $2, $3, $4) RETURNING id",
+            )
+            .bind(claim)
+            .bind(target)
+            .bind(target_type)
+            .bind(relationship)
+            .fetch_one(pool)
+            .await
+            .expect("the edge")
+        }
+    };
+    let ended = [
+        (
+            "depends_on",
+            edge(&pool, a, (b, "workflow"), "depends_on", own).await,
+        ),
+        (
+            "related_to",
+            edge(&pool, a, (b, "workflow"), "related_to", own).await,
+        ),
+        // Only the target is a workflow.
+        ("invokes", from_claim(b, "workflow", "invokes").await),
+    ];
+    for (relationship, e) in ended {
+        let before = state_of(&pool, e).await;
+        assert!(before.1.is_none(), "PREMISE: {relationship} is in force");
+        for (agent, scopes, want) in [
+            (stranger, EDGES_ONLY, HIDDEN),
+            (writer, EDGES_ONLY, NO_CLAIMS_WRITE),
+        ] {
+            for (door, answer) in closers(&doors, e, agent, scopes).await {
+                let (kind, text) =
+                    answer.expect_err(&format!("{relationship}: {door} must be refused"));
+                assert_eq!(kind, want.0, "{relationship}: {door}: {text}");
+                assert!(text.contains(want.1), "{relationship}: {door}: {text}");
+            }
+        }
+        assert_eq!(
+            state_of(&pool, e).await,
+            before,
+            "{relationship}: untouched"
+        );
+
+        // Properties alone close nothing.
+        for (door, answer) in [
+            ("PATCH", doors.rest(Act::Patch, e, writer, EDGES_ONLY).await),
+            (
+                "patch_edge",
+                doors.mcp(Act::Patch, e, writer, EDGES_ONLY).await,
+            ),
+        ] {
+            answer.unwrap_or_else(|x| panic!("{relationship}: {door} of properties: {x:?}"));
+        }
+        // With both scopes the edge is closed.
+        for act in [Act::Window, Act::Retract] {
+            // A retraction closes an edge that has no end yet.
+            sqlx::query("UPDATE edges SET valid_to = NULL WHERE id = $1")
+                .bind(e)
+                .execute(&pool)
+                .await
+                .expect("reopen");
+            doors
+                .rest(act, e, writer, SCOPES)
+                .await
+                .unwrap_or_else(|x| panic!("{relationship}: REST {act:?}, both scopes: {x:?}"));
+            assert!(state_of(&pool, e).await.1.is_some(), "{relationship}");
+        }
+        doors
+            .mcp(Act::Window, e, writer, SCOPES)
+            .await
+            .unwrap_or_else(|x| panic!("{relationship}: patch_edge, both scopes: {x:?}"));
+    }
+
+    // Between two claims `edges:write` is enough, on each door.
+    for door in 0..3 {
+        let e = from_claim(other, "claim", "supports").await;
+        let answer = match door {
+            0 => doors.rest(Act::Window, e, writer, EDGES_ONLY).await,
+            1 => doors.mcp(Act::Window, e, writer, EDGES_ONLY).await,
+            _ => doors.rest(Act::Retract, e, writer, EDGES_ONLY).await,
+        };
+        answer.unwrap_or_else(|x| panic!("two claims, door {door}: {x:?}"));
+        assert!(state_of(&pool, e).await.1.is_some(), "door {door}");
+        sqlx::query("DELETE FROM edges WHERE id = $1")
+            .bind(e)
+            .execute(&pool)
+            .await
+            .ok();
+    }
 }
