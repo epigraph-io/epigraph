@@ -245,6 +245,7 @@ async fn update_with_evidence(
             server,
             viewer,
             epigraph_mcp::types::UpdateWithEvidenceParams {
+                submission_id: None,
                 canonical_name: None,
                 step_index: None,
                 claim_id: claim.to_string(),
@@ -453,6 +454,7 @@ async fn update_with_evidence_refuses_a_promoted_hypothesis_without_a_binary_res
             server,
             viewer,
             epigraph_mcp::types::UpdateWithEvidenceParams {
+                submission_id: None,
                 canonical_name: None,
                 step_index: None,
                 claim_id: claim.to_string(),
@@ -558,6 +560,7 @@ async fn evidence_on_an_unpromoted_hypothesis_is_one_fold_for_get_belief_and_sta
                 &server,
                 &viewer,
                 epigraph_mcp::types::UpdateWithEvidenceParams {
+                    submission_id: None,
                     canonical_name: None,
                     step_index: None,
                     claim_id: claim.to_string(),

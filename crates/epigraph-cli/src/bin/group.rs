@@ -528,6 +528,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 "add_member_request": {
                     "agent_id": member_agent_id,
                     "wrapped_key_share": hex::encode(wrapped.to_bytes()),
+                    "expected_epoch": epoch,
                     "role": role.as_db_str(),
                 },
                 "epoch": binding.epoch,
@@ -628,6 +629,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 "add_member_request": {
                     "agent_id": to_member_agent_id,
                     "wrapped_key_share": hex::encode(rewrapped.to_bytes()),
+                    "expected_epoch": to_epoch,
                     "role": role.as_db_str(),
                 },
                 "epoch": to.epoch,
@@ -997,6 +999,52 @@ mod tests {
             },
         })
         .is_err());
+    }
+
+    #[test]
+    fn an_emitted_member_body_names_the_epoch_its_share_was_wrapped_for() {
+        // The member route compares this number with the group's current epoch,
+        // because it cannot read the epoch out of the share.
+        let admin = SigningKey::generate(&mut OsRng);
+        let holder = SigningKey::generate(&mut OsRng);
+        let keys = create_group_keys();
+        let (group_id, holder_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let emitted = |command: Command| -> serde_json::Value {
+            serde_json::from_str(&run(Cli { command }).unwrap()).unwrap()
+        };
+
+        let wrapped = emitted(Command::Wrap {
+            base_key: Some(hex::encode(keys.base_key)),
+            base_key_file: None,
+            admin_secret: Some(hex::encode(admin.to_bytes())),
+            admin_secret_file: None,
+            member_public: hex::encode(holder.verifying_key().to_bytes()),
+            group_id,
+            epoch: 4,
+            member_agent_id: holder_id,
+            role: "writer".to_string(),
+        });
+        assert_eq!(wrapped["add_member_request"]["expected_epoch"], 4);
+
+        // A re-wrap names the DESTINATION epoch, not the one it was opened at.
+        let rewrapped = emitted(Command::Rewrap {
+            wrapped_key_share: wrapped["add_member_request"]["wrapped_key_share"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            holder_secret: Some(hex::encode(holder.to_bytes())),
+            holder_secret_file: None,
+            wrapped_by: hex::encode(admin.verifying_key().to_bytes()),
+            from_group_id: group_id,
+            from_epoch: 4,
+            from_member_agent_id: holder_id,
+            recipient_public: hex::encode(admin.verifying_key().to_bytes()),
+            to_group_id: group_id,
+            to_epoch: 5,
+            to_member_agent_id: Uuid::new_v4(),
+            role: "reader".to_string(),
+        });
+        assert_eq!(rewrapped["add_member_request"]["expected_epoch"], 5);
     }
 
     #[test]

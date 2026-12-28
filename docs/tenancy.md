@@ -693,9 +693,11 @@ refuses); ending an agent's writes is a revoke or a retire. Residual, named: a
 writer row that predates the link, or outlives the operator's own membership,
 is not revisited by the door; `epigraph-operator link` lists such rows as
 `FOREIGN-WRITE` and revokes them with `--revoke-foreign-writes`, except a
-group's last admin row, which it keeps and reports (it does not refuse the link, because any application session can enrol an unlinked agent as
-a writer in its own group), and the query in "Existing rows" audits them. `OPL02`
-holds whenever the database is armed, whatever the valve says. The refusal is a
+group's last admin row, which it keeps and reports (in a team, make another
+member an admin and run it again; in a personal group no command does that, so
+the row stays). It does not refuse the link, because any application session can
+enrol an unlinked agent as a writer in its own group. The query in "Existing rows"
+audits them. `OPL02` holds whenever the database is armed, whatever the valve says. The refusal is a
 trigger on `claims` (`claims_require_tenancy_then_operator_binding`, migration
 122, named to fire after the tenancy trigger fills an inherited owner), so it
 holds for every claim INSERT on every path: REST, MCP over HTTP and stdio, the
@@ -1665,10 +1667,11 @@ database functions these commands call:
   there at once (member lists through migration 273's
   `epigraph_group_live_roster`, answered only to a session whose stamp holds
   the group; the profile detail check through the disclosure core, migration
-  343); a few readers still count the raw row until it is revoked: the
-  REST last-admin guard, the database-side admin checks, and the admin counts
-  of instance administration and privatization approval. The roster itself
-  stays closed to the REST routes;
+  343), and the last-admin guard of the REST removal and of
+  `--revoke-foreign-writes` counts live admins only; a few readers still count
+  the raw row until it is revoked: the database-side admin checks, and the
+  admin counts of instance administration and privatization approval. The
+  roster itself stays closed to the REST routes;
 * the last-admin rule counts only admins that are still registered humans;
 * each audit row also carries `actor`: the CLI's tool, command, version and
   process identity (real and login uid), since `session_user` is a shared
@@ -2703,6 +2706,60 @@ server can mark the obligation, measure it, and (in a later release) prepare the
 manifest; only a key-holding admin can complete it. A job that could only ever
 fail would turn a stated, visible gap into a red queue nobody trusts.
 
+### A rotation names the epoch it retires
+
+The body of `POST /api/v1/groups/:id/rotate` carries `expected_epoch` beside
+`shares`: the group's `current_epoch` at the moment the new key was minted, the
+number given to `epigraph-group rotate --current-epoch`. It is required; a body
+without it is refused with `422`.
+
+```json
+{ "expected_epoch": 3, "shares": [ { "agent_id": "…", "wrapped_key_share": "…" } ] }
+```
+
+A wrapped share is bound to the epoch it was wrapped for, and the server cannot
+read that epoch out of it. When `expected_epoch` is not the current epoch the
+rotation answers `409` and changes nothing, so of two rotations prepared against
+the same epoch one succeeds. After that `409`, read the group again, mint a new
+key against its current epoch and wrap it for every live member; sending the
+same shares with another number would store shares nobody can unwrap. A retry
+after a lost answer gets the same `409` if the first attempt was applied.
+
+### A new member's share names its epoch too
+
+The body of `POST /api/v1/groups/:id/members` carries `expected_epoch`, the epoch
+the share was wrapped for: the group's `current_epoch`, the number given to
+`epigraph-group wrap --epoch`. It is required, and `epigraph-group wrap` and
+`rewrap` print it in `add_member_request`.
+
+```json
+{ "agent_id": "…", "wrapped_key_share": "…", "expected_epoch": 3, "role": "writer" }
+```
+
+It is compared with the current epoch under the locks a rotation takes, so a
+rotation and an addition on one group queue. When the epochs differ the answer is
+`409`, which names both, and no row is written: read the group again and wrap the
+current epoch's key for the member. When the addition comes first, a rotation
+prepared without that member is refused for its roster.
+
+These two routes are the only ones that store a share a caller wrapped, so they
+are the only ones that take an epoch. The team-group verbs, invitations, operator
+links and personal groups write an empty share, and so does a community for a new
+member. A community that takes a former member back restores that member's earlier
+row if it is at epoch 0, with the share it had, which is empty unless the row was
+written by one of the two routes. A former member whose row a rotation had moved
+to a later epoch gets a new row with an empty share. Either way the row is at
+epoch 0, and the next rotation stores a current share in it.
+
+### Two changes of one roster at a time
+
+An addition, a removal and a rotation wait for each other. An admin who is removed
+while their own addition or rotation waits is answered `403`, and nothing is
+written. When the database stops one of them to resolve a deadlock, for example
+because a member was added while a removal waited, the answer is `409` with
+`details.code` = `lock_conflict` and `details.retryable` = `true`: nothing was
+changed, and the same request can be sent again.
+
 ### Rotation is refused when the outgoing key is unrecoverable
 
 `POST /api/v1/groups/:id/rotate` answers `409` unless the epoch it is about to
@@ -2990,12 +3047,35 @@ plaintext is one `pg_dump` away.
   and goes on. Its truth value, its trace link and its belief are not sealed:
   they stay readable and writable, because a sealed claim's truth value is meant
   to follow changes in its evidence.
+- **Evidence on a sealed claim is given without text.** MCP
+  `update_with_evidence` with `evidence_type`, `supports`, `strength` and a
+  `submission_id` moves the claim's truth value and belief as on an open claim,
+  for the same callers and under the same armed agent scopes (`evidence_write`
+  and `edge_write`). It writes a BBA and no evidence row. The `submission_id` is
+  a UUID the caller chooses; the same one from the same agent on the same claim
+  is refused as already recorded, so a retry counts once, and only a hash of it
+  is stored. With `evidence_data`,
+  `source_url` or `labels` it is refused (`EVS01`) and writes nothing.
+- **A belief input on a sealed claim carries no words of the caller's own.** MCP
+  `submit_ds_evidence`, `POST /api/v1/frames/:id/evidence` and
+  `POST /api/v1/claims/:id/assess` take, on a sealed claim, only an
+  `evidence_type` the calibration lists (or an alias of one, or `supports`,
+  `corroborates`, `refutes`, `supersedes`, `derived_support`, `derived_refute`,
+  `derived_supersession`) and, where the call has one, a `locality_tag` of the
+  fixed vocabulary (`cross`, `intra`, `intra_methodological_overlap`,
+  `intra_self_cite`, `unknown`). Any other value is refused
+  with `claim_sealed` and writes nothing. An open claim keeps any key.
 - **The audit record of an earlier admin edit is not scrubbed.** An edit on the
   audited `claims:admin` path writes a `claims.admin_write` row to
   `security_events` with the claim's labels and properties before and after it. A
   later seal leaves that row as it is, readable to the admin who made the edit
   and to instance admins (where admin scopes are armed, only while elevated). The
   seal preview says so in `side_effects.stays_plaintext`.
+- **Belief inputs and edge properties are not sealed.** The numbers, evidence type
+  and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
+  and the properties of its edges stay readable, and an edge added while the claim
+  is sealed keeps its properties in plaintext. The seal preview says so in
+  `side_effects.stays_plaintext`.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.
@@ -3119,7 +3199,8 @@ lets its holder test a guess. The audit rows record a digest of the row ids.
 
 After the seal, migration 477 refuses (`EVS01`) a plaintext evidence row that a
 statement would leave in the claim's own group: one inserted, re-pointed or
-re-owned, un-hiding included. Unseal, add the evidence, and seal again. Evidence
+re-owned, un-hiding included. Unseal, add the evidence, and seal again, or give it
+without text (`update_with_evidence`, above). Evidence
 another group holds on the claim is not sealed, and is still admitted. A sealed
 claim still changes group, and its encrypted evidence with it, except to a group that
 holds a plaintext row on it: that move is refused (`EVS02`). Unseal the claim, move it,

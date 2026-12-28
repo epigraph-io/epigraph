@@ -25,8 +25,8 @@
 --     attestation digest covers `relationship`, so folding it would make an
 --     honest signature read as "changed since signed". Left as is, counted.
 --   * a row whose endpoint no longer validates (`validate_edge_reference`):
---     `edges_validate_refs` fires on every UPDATE and would abort the whole
---     run on one dangling row. Left as is, counted.
+--     before migration 530 `edges_validate_refs` refuses any UPDATE of it and
+--     would abort the whole run on one dangling row. Left as is, counted.
 -- Every folded row's id and old spelling go to
 -- `ops_backup.edges_relationship_casefold` first, which is what the undo
 -- reads. Re-running is a no-op for rows already folded (idempotent); a row

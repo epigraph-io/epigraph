@@ -1391,7 +1391,7 @@ async fn seed_supporting_evidence(pool: &PgPool, claim: Uuid, tag: &str) -> Uuid
     id
 }
 
-/// `load_subgraph` must never return an edge naming a node it withheld.
+/// `load_subgraph_conn` must never return an edge naming a node it withheld.
 ///
 /// It used to fetch edges FIRST, over the caller's raw id set, and never
 /// recompute the set from the ids that survived the node projections — so the
@@ -1405,6 +1405,8 @@ async fn seed_supporting_evidence(pool: &PgPool, claim: Uuid, tag: &str) -> Uuid
 /// close this. The ordering is what closes it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn load_subgraph_never_returns_an_edge_naming_a_withheld_node(pool: PgPool) {
+    use epigraph_api::routes::graph_query_utils::load_subgraph_conn;
+
     let (owner, stranger, private_claim) = private_corpus(&pool, "subgraph").await;
     let (agent, _g) = fixture::seed_agent_with_group(&pool, "subgraph-pub").await;
     let public_claim = fixture::seed_public_claim(&pool, agent, "subgraph public content").await;
@@ -1422,10 +1424,10 @@ async fn load_subgraph_never_returns_an_edge_naming_a_withheld_node(pool: PgPool
     let node_ids = vec![private_claim, public_claim];
 
     // Non-vacuity: the owner sees both nodes AND the edge between them.
-    let owner_resp =
-        epigraph_api::routes::graph_query_utils::load_subgraph(&pool, &owner, node_ids.clone())
-            .await
-            .expect("owner load_subgraph");
+    let mut conn = pool.acquire().await.expect("connection");
+    let owner_resp = load_subgraph_conn(&mut conn, &owner, node_ids.clone())
+        .await
+        .expect("owner load_subgraph_conn");
     assert!(
         owner_resp.0.nodes.iter().any(|n| n.id == private_claim),
         "the owner must see its own claim as a node"
@@ -1436,10 +1438,9 @@ async fn load_subgraph_never_returns_an_edge_naming_a_withheld_node(pool: PgPool
         "the owner must see the edge between the two claims"
     );
 
-    let stranger_resp =
-        epigraph_api::routes::graph_query_utils::load_subgraph(&pool, &stranger, node_ids)
-            .await
-            .expect("stranger load_subgraph");
+    let stranger_resp = load_subgraph_conn(&mut conn, &stranger, node_ids)
+        .await
+        .expect("stranger load_subgraph_conn");
     assert!(
         stranger_resp.0.nodes.iter().any(|n| n.id == public_claim),
         "the stranger must still see the public node — otherwise this test \

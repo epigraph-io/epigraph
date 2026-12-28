@@ -472,6 +472,7 @@ async fn evidence_filed_against_its_claim_is_backfilled_refutes(pool: PgPool) {
         &server,
         &viewer,
         epigraph_mcp::types::UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim.to_string(),

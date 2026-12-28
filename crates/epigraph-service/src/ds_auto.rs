@@ -837,11 +837,46 @@ pub async fn auto_wire_ds_update(
         weight,
         supports,
         evidence_type_str,
-        evidence_id,
+        evidence_id.map_or(EvidenceSource::None, EvidenceSource::Row),
         seed_truth_prior,
         None,
     )
     .await
+}
+
+/// What an evidence BBA is filed under: the slot that keeps it apart from the
+/// agent's other BBAs on the frame, and the evidence row it cites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceSource {
+    /// No evidence: the agent's one unscoped BBA on the frame.
+    None,
+    /// An `evidence` row: the BBA takes that row's slot and cites it.
+    Row(Uuid),
+    /// Evidence given without text, for which no `evidence` row exists (a
+    /// sealed claim takes none, migration 477): the submission's own slot id
+    /// (`mass_function::submission_slot`), and no row cited. The fold reads it
+    /// as evidence whose row names no source.
+    Textless(Uuid),
+}
+
+impl EvidenceSource {
+    /// The slot the BBA is stored in.
+    #[must_use]
+    pub const fn slot(self) -> Option<Uuid> {
+        match self {
+            Self::None => None,
+            Self::Row(id) | Self::Textless(id) => Some(id),
+        }
+    }
+
+    /// The `evidence` row the BBA cites (`mass_functions.evidence_id`).
+    #[must_use]
+    pub const fn row(self) -> Option<Uuid> {
+        match self {
+            Self::Row(id) => Some(id),
+            Self::None | Self::Textless(_) => None,
+        }
+    }
 }
 
 /// [`auto_wire_ds_update`], with the evidence BBA filed on `file_on` instead
@@ -869,7 +904,7 @@ pub async fn auto_wire_ds_update_filed_on(
     weight: f64,
     supports: bool,
     evidence_type_str: Option<&str>,
-    evidence_id: Option<Uuid>,
+    evidence: EvidenceSource,
     seed_truth_prior: bool,
     file_on: Option<Uuid>,
 ) -> Result<DsAutoResult, String> {
@@ -888,7 +923,7 @@ pub async fn auto_wire_ds_update_filed_on(
             weight,
             supports,
             evidence_type_str,
-            evidence_id,
+            evidence,
             status_frame,
         )
         .await;
@@ -1014,14 +1049,14 @@ pub async fn auto_wire_ds_update_filed_on(
         claim_id,
         frame_id,
         Some(agent_id),
-        evidence_id, // C-1: the evidence row's own slot prevents overwrite
+        evidence.slot(), // C-1: the evidence's own slot prevents overwrite
         &masses_json,
         None,
         Some("auto_wire"),
         Some(weight),                 // source_strength = the fold's fallback discount
         evidence_type_str.as_deref(), // evidence_type (canonical key)
-        "unknown",   // ds_auto evidence path; locality not derived here (issue #197)
-        evidence_id, // Phase 3: the FK to the evidence row that produced this BBA (issue #197)
+        "unknown",      // ds_auto evidence path; locality not derived here (issue #197)
+        evidence.row(), // Phase 3: the FK to the evidence row that produced this BBA (issue #197)
     )
     .await
     .map_err(|e| format!("store BBA: {e}"))?;
@@ -1224,7 +1259,7 @@ async fn wire_evidence_on_status_frame(
     weight: f64,
     supports: bool,
     evidence_type_str: Option<&str>,
-    evidence_id: Option<Uuid>,
+    evidence: EvidenceSource,
     frame_id: Uuid,
 ) -> Result<DsAutoResult, String> {
     let bba = build_binary_bba(&binary_frame()?, confidence, supports)?;
@@ -1245,14 +1280,14 @@ async fn wire_evidence_on_status_frame(
         claim_id,
         frame_id,
         Some(agent_id),
-        evidence_id,
+        evidence.slot(),
         &mass_to_json(&bba)?,
         None,
         Some("auto_wire"),
         Some(weight),
         evidence_type.as_deref(),
         "unknown",
-        evidence_id,
+        evidence.row(),
     )
     .await
     .map_err(|e| format!("store BBA: {e}"))?;

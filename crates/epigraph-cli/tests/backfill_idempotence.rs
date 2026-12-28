@@ -1936,7 +1936,7 @@ async fn set_ref_check(tx: &mut sqlx::PgConnection, on: bool) {
 }
 
 /// An edge from a private frame to an agent that does not exist cannot be
-/// re-met (`edges_validate_refs` refuses any UPDATE of it), so the registry
+/// re-met (`edges_validate_refs` refuses a new audience for it), so the registry
 /// arm SKIPS it, counts it, and still re-meets the rest; `verify` fails on it
 /// with its own remediation (delete or restore), since the arm cannot fix it.
 ///
@@ -2254,7 +2254,7 @@ async fn verify_flags_a_co_ownerless_edge_of_every_endpoint_type(pool: PgPool) {
 }
 
 /// One world-owned edge whose other endpoint no longer exists does not stop a
-/// full run: the settle SKIPS it (`edges_validate_refs` refuses any UPDATE of
+/// full run: the settle SKIPS it (`edges_validate_refs` refuses a new audience for
 /// it) and prints how many it skipped, still re-stamps the rest, and the
 /// closing `verify` fails on the skipped edge with a remediation of its own.
 ///

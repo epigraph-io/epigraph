@@ -14,11 +14,15 @@ use std::process::Command;
 
 use sqlx::PgPool;
 use uuid::Uuid;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const BIN: &str = env!("CARGO_BIN_EXE_decompose_claims");
 
 /// Two sentences, so the `looks_atomic` filter does not skip it.
 const TEXT: &str = "The exit-test rotor arm turns freely. Its bearing is a single bond.";
+
+const TOKEN: &str = "unused-nothing-is-submitted";
 
 struct Run {
     code: Option<i32>,
@@ -36,6 +40,11 @@ fn refusing_proxy() -> String {
 }
 
 async fn run(pool: &PgPool, args: &[&str]) -> Run {
+    run_with(pool, args, &[("EPIGRAPH_TOKEN", TOKEN)]).await
+}
+
+/// [`run`] with the API settings `api` and no other token.
+async fn run_with(pool: &PgPool, args: &[&str], api: &[(&str, &str)]) -> Run {
     let url = viewer_fixture::database_url_for(pool).await;
     let out = Command::new(BIN)
         .env_clear()
@@ -43,9 +52,9 @@ async fn run(pool: &PgPool, args: &[&str]) -> Run {
         .env("DATABASE_URL", &url)
         .env("MAINTENANCE_DATABASE_URL", &url)
         .env("RUST_LOG", "warn")
-        .env("EPIGRAPH_TOKEN", "unused-nothing-is-submitted")
         .env("ANTHROPIC_API_KEY", "unused-no-request-leaves")
         .env("HTTPS_PROXY", refusing_proxy())
+        .envs(api.iter().copied())
         .args(args)
         .current_dir(std::env::temp_dir())
         .output()
@@ -67,14 +76,18 @@ async fn seed_claim(pool: &PgPool, content: &str) -> (Uuid, Uuid) {
 }
 
 fn plan_line(claim: Uuid, agent: Uuid, content: &str) -> String {
+    // One atom: applying the line submits nothing, so no API is needed.
+    plan_line_of(claim, agent, content, &[content])
+}
+
+fn plan_line_of(claim: Uuid, agent: Uuid, content: &str, atoms: &[&str]) -> String {
     serde_json::json!({
         "kind": "decomposition",
         "claim_id": claim,
         "agent_id": agent,
         "content": content,
-        // One atom: applying the line submits nothing, so no API is needed.
-        "atoms": [content],
-        "generality": [0],
+        "atoms": atoms,
+        "generality": vec![0; atoms.len()],
         "model": "exit-test",
     })
     .to_string()
@@ -161,5 +174,83 @@ async fn a_plan_with_a_refused_line_applies_the_rest_and_exits_non_zero(pool: Pg
         r.stderr
     );
     assert_eq!(r.code, Some(1), "{}", r.stderr);
+    std::fs::remove_file(&plan).ok();
+}
+
+/// The waits of the model client are bounded by a token from the environment, in
+/// both modes that ask a model and then write. A run that writes nothing has none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_token_from_the_environment_bounds_the_waits(pool: PgPool) {
+    let (claim, _) = seed_claim(&pool, TEXT).await;
+    let ids = temp_path("wait-ids");
+    std::fs::write(&ids, format!("{claim}\n")).unwrap();
+    let (plan, manifest) = (temp_path("wait-plan"), temp_path("wait-manifest"));
+    let [ids_s, plan_s, manifest_s] = [&ids, &plan, &manifest].map(|p| p.to_str().unwrap());
+    let decompose = ["--provider", "anthropic", "--ids-file", ids_s];
+    let retarget = [
+        "--provider",
+        "anthropic",
+        "--retarget",
+        "--manifest",
+        manifest_s,
+    ];
+    for (args, bounded) in [
+        (decompose.to_vec(), true),
+        ([&decompose[..], &["--plan", plan_s]].concat(), false),
+        (
+            [&retarget[..], &["--apply", "--allow-mode-skew"]].concat(),
+            true,
+        ),
+    ] {
+        let r = run(&pool, &args).await;
+        assert_eq!(
+            r.stderr.contains("rate limits: no wait goes on after"),
+            bounded,
+            "{args:?}:\n{}",
+            r.stderr
+        );
+    }
+    for file in [ids, plan, manifest] {
+        std::fs::remove_file(file).ok();
+    }
+}
+
+/// The token a run mints for itself has ended by its first write: the run mints
+/// another, and the write carries that one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_renews_the_token_it_minted(pool: PgPool) {
+    let api = MockServer::start().await;
+    // `{"exp":1}`, long ago.
+    for (token, times) in [("e30.eyJleHAiOjF9.c2ln", 1), ("second", 9)] {
+        let answer = serde_json::json!({ "access_token": token });
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .up_to_n_times(times)
+            .mount(&api)
+            .await;
+    }
+    // Refused, so that the run ends there.
+    Mock::given(method("POST"))
+        .and(path("/api/v1/claims"))
+        .and(header("authorization", "Bearer second"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1..)
+        .mount(&api)
+        .await;
+
+    let (claim, agent) = seed_claim(&pool, TEXT).await;
+    let plan = temp_path("renew");
+    let line = plan_line_of(claim, agent, TEXT, &["One atom.", "Another atom."]);
+    std::fs::write(&plan, line + "\n").unwrap();
+    let uri = api.uri();
+    let settings = [
+        ("EPIGRAPH_API_URL", uri.as_str()),
+        ("EPIGRAPH_SERVICE_CLIENT_ID", "the-client"),
+        ("EPIGRAPH_SERVICE_SECRET", "the-secret"),
+    ];
+    let r = run_with(&pool, &["--apply-plan", plan.to_str().unwrap()], &settings).await;
+    assert!(r.stderr.contains("minting another"), "{}", r.stderr);
+    api.verify().await;
     std::fs::remove_file(&plan).ok();
 }

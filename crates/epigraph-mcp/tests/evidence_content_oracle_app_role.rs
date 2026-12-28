@@ -80,6 +80,7 @@ async fn binary_truth(pool: &PgPool) {
 
 fn uwe(claim: Uuid, data: &str) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         canonical_name: None,
         step_index: None,
         claim_id: claim.to_string(),
