@@ -1163,6 +1163,70 @@ async fn a_later_command_does_not_count_what_a_dead_one_has_yet_to_follow(pool: 
     a_later_move_beside_an_unfinished_one(&world(pool).await, true).await;
 }
 
+/// `y` counts `x`, both the home group's, and goes on counting it when it goes to
+/// the team: neither what may be counted nor `y`'s own evidence changes. But `x`
+/// was made public before, by an act whose follow-up is still to come, and what
+/// `stays` gave it stayed with the home group. The team must see `y` count what
+/// `x` shows now, 1 - 0.4 * (1 - 0.56 * 0.6) / 2 = 0.8672, and not 0.8823. So must
+/// `z`, the team's own, which `y` feeds: `y`'s belief is 1 - 0.4 * (1 - 0.56 * 0.6)
+/// = 0.7344 now, and `z` shows 1 - 0.4 * (1 - 0.56 * 0.7344) / 2 = 0.8823.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_refolds_a_claim_that_counts_what_an_act_has_yet_to_follow(pool: PgPool) {
+    let w = world(pool).await;
+    let stays = claim(&w, "stays", false).await;
+    let [x, y, z] = [
+        claim(&w, "x", false).await,
+        claim(&w, "y", false).await,
+        claim(&w, "z", false).await,
+    ];
+    apply(&w, Move::Regroup, &[z], 500).await;
+    derive(&w, stays, x).await;
+    refold(&w, x).await;
+    let x_was = 1.0 - (1.0 - OWN) * (1.0 - PASSED_ON * OWN);
+    derive(&w, x, y).await;
+    refold(&w, y).await;
+    expect(&w, y, fed_by(&[x_was]), "PREMISE: it counts `stays`").await;
+    derive(&w, y, z).await;
+    refold(&w, z).await;
+    expect(&w, z, ALONE, "PREMISE: the team does not read `y`").await;
+
+    let mut tx = w.pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *tx)
+        .await
+        .expect("as the act sets it");
+    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
+        .bind(x)
+        .execute(&mut *tx)
+        .await
+        .expect("make it public");
+    sqlx::query(
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         VALUES ('claim.publicized', $1, true, jsonb_build_object('claim_ids', ARRAY[$2::uuid]))",
+    )
+    .bind(w.operator)
+    .bind(x)
+    .execute(&mut *tx)
+    .await
+    .expect("record the act");
+    tx.commit().await.expect("commit");
+    refold(&w, x).await;
+    expect(&w, x, ALONE, "PREMISE: without `stays`").await;
+    expect(&w, y, fed_by(&[x_was]), "PREMISE: still to follow").await;
+
+    apply(&w, Move::Regroup, &[y], 500).await;
+    let y_now = 1.0 - (1.0 - OWN) * (1.0 - PASSED_ON * OWN);
+    for when in ["after the command", "after the replay"] {
+        if when != "after the command" {
+            replay(&w).await;
+        }
+        for (c, want) in [(y, fed_by(&[OWN])), (z, fed_by(&[y_now]))] {
+            expect(&w, c, want, when).await;
+            assert!(close(truth(&w, c).await, want), "truth with it, {when}");
+        }
+    }
+}
+
 /// `z` is the team's, and `x` and `y` feed it. The command that gave the team `y`
 /// died before its refold; the one that gives it `x` refolds `z`, and must not
 /// count what `y` showed with `stays`: 1 - 0.4 * (1 - 0.56 * 0.6)^2 / 2.
