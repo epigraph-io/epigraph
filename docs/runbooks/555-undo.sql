@@ -11,6 +11,8 @@
 -- re-stated one is undone first. Run on the migration (superuser) DSN, in one
 -- transaction. Idempotent. No row changes. 555's `_sqlx_migrations` row stays;
 -- re-introducing the change is a NEW migration.
+-- After it, `epigraph-tenancy-backfill verify` built with 555 reports the function
+-- as absent while that row is there: expected until 555 is applied again.
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 

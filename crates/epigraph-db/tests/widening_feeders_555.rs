@@ -303,6 +303,85 @@ async fn an_act_counts_until_its_repair_is_applied(pool: PgPool) {
     }
 }
 
+/// What a function owned by a role outside `epigraph_maintenance` answers: an
+/// application session is told of no act but its own, and of no progress row, with
+/// no error. The maintenance session, whose own right the policies ask for, still
+/// gets the whole answer. `epigraph-tenancy-backfill verify` reports the owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn under_a_non_member_owner_an_application_session_misses_what_is_open(pool: PgPool) {
+    let (writer, team) = fixture::seed_agent_with_group(&pool, "w555-writer").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "w555-other").await;
+    let mut asked = Vec::new();
+    for (what, by) in [
+        ("own act", Some(writer)),
+        ("another's act", Some(other)),
+        ("progress", None),
+    ] {
+        let source = fixture::seed_public_claim(&pool, other, &format!("source, {what}")).await;
+        let holder = fixture::seed_group_claim(&pool, writer, team, what).await;
+        feeds(&pool, source, holder).await;
+        if let Some(by) = by {
+            sqlx::query(
+                "INSERT INTO security_events (event_type, success, details, agent_id) \
+                 VALUES ('claim.publicized', true, $1, $2)",
+            )
+            .bind(json!({ "claim_ids": [source] }))
+            .bind(by)
+            .execute(&pool)
+            .await
+            .expect("record the act");
+        } else {
+            let act = event(
+                &pool,
+                EVENT_OPERATOR_MOVED,
+                true,
+                json!({ "claim_ids": [] }),
+            )
+            .await;
+            let next =
+                json!({ "trigger": { "subject_id": act }, "progress": { "next": [source] } });
+            event(&pool, EVENT_CONTINUED, true, next).await;
+        }
+        asked.push((what, source, holder));
+    }
+    let scoped = app_sessions(&pool).await;
+    let viewer = Viewer::resolve(&pool, writer).await.expect("viewer");
+    let answers = || async {
+        let mut out = Vec::new();
+        for (what, source, holder) in &asked {
+            let pair = vec![(*source, *holder)];
+            out.push((
+                *what,
+                told(&scoped, &viewer, *holder).await == pair,
+                all(&pool, *holder, &[]).await == pair,
+            ));
+        }
+        out
+    };
+    assert_eq!(
+        answers().await,
+        [
+            ("own act", true, true),
+            ("another's act", true, true),
+            ("progress", true, true)
+        ],
+        "PREMISE: owned by epigraph_maintenance"
+    );
+    sqlx::query("ALTER FUNCTION epigraph_unfollowed_feeders(uuid[], uuid[]) OWNER TO epigraph_app")
+        .execute(&pool)
+        .await
+        .expect("hand the function over");
+    assert_eq!(
+        answers().await,
+        [
+            ("own act", true, true),
+            ("another's act", false, true),
+            ("progress", false, true)
+        ],
+        "owned by a role outside it"
+    );
+}
+
 /// The names and the date the function writes out are the ones the Rust side has.
 #[test]
 fn the_function_writes_the_same_names_and_date_as_the_rust_side() {
