@@ -1,0 +1,97 @@
+#!/bin/sh
+# Run one nightly cross-source sweep and hold its exit 4 back until it has
+# ended that way three nights in a row.
+#
+# A TEMPLATE: install it by hand, mode 0755, as
+# /usr/local/bin/epigraph-rate-limit-nights (docs/deploy.md, step 10).
+#
+#   epigraph-rate-limit-nights --state-file PATH COMMAND [ARGUMENT...]
+#
+# Exit 4 of cross_source_sweep is a run that the provider rate limited for
+# longer than it would wait. The next run goes on where it stopped, so one such
+# night needs nobody. This script turns exit 4 into 0 on the first two nights
+# and passes it on from the third, until a run ends in any other way. Every
+# other exit status is passed on unchanged and starts the count again.
+#
+# PATH holds the count. Its folder must be writable by the service user (use
+# StateDirectory= in the unit). When the count cannot be read or kept, exit 4 is
+# passed on at once: a limit that never ends must not go unseen.
+#
+# Runs less than 12 hours apart are one night, so a repeat by hand does not
+# count twice. A night without a run neither counts nor starts the count again.
+#
+# Put epigraph-sweep-lock in front of this script, not behind it. The lock
+# script exits 0 when it skips a run, which would start the count again:
+#
+#   epigraph-sweep-lock epigraph-rate-limit-nights --state-file PATH cross_source_sweep ...
+#
+# Not for a sweep that runs every few minutes.
+set -eu
+
+nights=3
+same_night=43200
+
+say() {
+    echo "epigraph-rate-limit-nights: $*" >&2
+}
+
+fail() {
+    say "$*"
+    exit 1
+}
+
+[ "${1:-}" = --state-file ] || fail "--state-file is required; nothing was run"
+[ $# -ge 2 ] && [ -n "$2" ] || fail "--state-file needs a value; nothing was run"
+state=$2
+shift 2
+[ $# -gt 0 ] || fail "no command to run"
+
+started=$(date +%s)
+rc=0
+"$@" || rc=$?
+
+if [ "$rc" -ne 4 ]; then
+    rm -f -- "$state" || say "cannot remove $state; the count was not started again"
+    exit "$rc"
+fi
+
+# The file is one line: the count, and when the last counted run started.
+count=0
+last=0
+if [ -e "$state" ]; then
+    line=$(cat -- "$state") || {
+        say "rate limited, and $state cannot be read; passing exit 4 on"
+        exit 4
+    }
+    count=${line%% *}
+    last=${line#* }
+    # At most four and eleven digits, so that the arithmetic below cannot fail.
+    case "$line" in *" "*) ;; *) count=bad ;; esac
+    case "$count:$last" in
+    *[!0-9:]* | :* | *: | *:*:* | ?????*:* | *:????????????*) count=bad ;;
+    0* | *:0*) count=bad ;;
+    esac
+fi
+
+if [ "$count" = bad ]; then
+    # Start again from this night, and let someone know.
+    echo "1 $started" >"$state.new" && mv -f -- "$state.new" "$state" || true
+    say "rate limited, and $state does not hold a count; passing exit 4 on"
+    exit 4
+fi
+
+since=$((started - last))
+if [ "$count" -eq 0 ] || [ "$since" -lt 0 ] || [ "$since" -ge "$same_night" ]; then
+    count=$((count + 1))
+    if ! { echo "$count $started" >"$state.new" && mv -f -- "$state.new" "$state"; }; then
+        say "rate limited, and the count cannot be kept in $state; passing exit 4 on"
+        exit 4
+    fi
+fi
+
+if [ "$count" -ge "$nights" ]; then
+    say "rate limited $count nights in a row; passing exit 4 on"
+    exit 4
+fi
+say "rate limited, night $count in a row; exit 4 is passed on from night $nights"
+exit 0
