@@ -552,6 +552,34 @@ pub async fn refuse_non_maintenance(conn: &mut PgConnection) -> anyhow::Result<S
     Ok(user)
 }
 
+/// Refold what a batch of `restrict-claims`, `regroup-claims` or their reversal
+/// left to refold (`epigraph_engine::admin_cascade::follow_operator_move`). Call
+/// it once the batch has committed. What cannot be finished now is the maintenance
+/// replay's: a `BELIEFS-LEFT` line says so, and the run goes on.
+///
+/// # Errors
+/// The output cannot be written.
+async fn follow_beliefs(
+    conn: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    batch: epigraph_engine::visibility_act::OperatorMoved,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    use epigraph_engine::admin_cascade::{follow_operator_move, CascadeState};
+    let Some(event) = batch.event else {
+        return Ok(());
+    };
+    let done = follow_operator_move(conn, viewer, event).await;
+    if done.status != CascadeState::Applied {
+        writeln!(
+            out,
+            "BELIEFS-LEFT\t{event}\tto the maintenance replay: {}",
+            done.reason.as_deref().unwrap_or("no reason given")
+        )?;
+    }
+    Ok(())
+}
+
 /// One UUID per line; blank lines and `#` comments ignored; duplicates dropped
 /// with order kept.
 ///

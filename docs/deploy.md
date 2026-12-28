@@ -3930,14 +3930,16 @@ epigraph-operator reown-reverse --manifest restrict-1.jsonl [--apply]
   longer commit public on a restricted claim. Every write to those tables on
   the instance waits for the batch; keep `--batch-size` small on a busy
   instance.
-- **Belief follows, in the batch.** A public claim stops counting evidence that
-  reached it from a restricted claim, and counts it again after the reversal.
-  The refold runs in the batch's transaction, for the moved claims, the claims
-  their edges feed, and up to 100 claims further down; the output counts the
-  first two (`beliefs refolded`). The replay (`replay_deferred_cascades`) does
-  the rest, and the stored scoped folds of the claims further down, normally
-  within two minutes. Until then a reader sees the earlier number of those. A
-  compound that counted a restricted claim goes to full ignorance (0.5) until
+- **Belief follows, right after the batch.** A public claim stops counting
+  evidence that reached it from a restricted claim, and counts it again after
+  the reversal. Once a batch has committed and let go of its locks, the command
+  refolds the moved claims, the claims their edges feed and those further down,
+  up to 250 per transaction, before it starts the next batch; the output counts
+  the first two (`beliefs refolded`; a dry run refolds nothing and counts
+  `beliefs to refold`). Until then a reader sees the earlier number. When the
+  command dies there, or prints `BELIEFS-LEFT` (another writer held a claim for
+  15 seconds, say), the replay (`replay_deferred_cascades`) does it, normally
+  within two minutes; nothing has to be run again. A compound that counted a restricted claim goes to full ignorance (0.5) until
   it is folded again, and the reversal does not bring its number back. A
   `truth_value` set by hand stays.
 - **Not covered (outside the reversal contract)**: `claims.updated_at`. Its
@@ -4066,9 +4068,10 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
   are not narrowed to the moving claims: every edge and fragment writer
   would have to take the same row or advisory lock, which is a schema
   change.
-- **Belief follows, in the batch**, as for `restrict-claims`: each moved claim
-  counts what its new readers may read, and a claim that stays stops counting
-  a moved one. A moved claim also loses its VOI score, which the reversal does
+- **Belief follows**, as for `restrict-claims`: each moved claim counts what its
+  new readers may read, and a claim that stays stops counting a moved one. A
+  moved claim that shows a number its new readers may not be served is refolded
+  in the batch itself; the rest follows right after it. A moved claim also loses its VOI score, which the reversal does
   not bring back.
 - **Left as they are**: an outsider's challenge (it is the challenger's; it
   is readable with its claim) and a fragment shared with a claim that stays.

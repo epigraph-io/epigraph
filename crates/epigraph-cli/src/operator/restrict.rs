@@ -129,12 +129,16 @@
 //!
 //! # The belief
 //!
-//! Once a batch's invariants hold, its transaction refolds what the claims, and
-//! those their edges feed, may no longer count (`epigraph_engine::visibility_act`,
-//! "The operator commands"); a public claim stops counting a restricted one.
-//! The reversal refolds them the other way. The census does not cover these
-//! writes: they are made after it, and touch the belief columns, stored folds
-//! and divergence records only. The output counts them (`beliefs refolded`). A
+//! Once a batch has committed, what the claims, and those their edges feed, may
+//! count now is refolded in transactions of its own, which lock no table
+//! (`epigraph_engine::visibility_act`, "The operator commands"); a public claim
+//! stops counting a restricted one. The batch records which claims those are, so
+//! the maintenance replay does what a run cannot finish (`BELIEFS-LEFT`). The
+//! reversal refolds them the other way, and claims it gives back to readers in
+//! its own transaction, where they show something those may not be served. The
+//! census does not cover these writes: they are made after it, and touch the
+//! belief columns, stored folds and divergence records only. A dry run refolds
+//! nothing else, and counts what would be (`beliefs to refold`). A
 //! stored fold, or an edge's BBA, written since on the claim's own tuple follows
 //! the claim back, as a clustering run's row does.
 //!
@@ -159,7 +163,9 @@ use super::{SEED, WORLD};
 use anyhow::{anyhow, bail, Context};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
-use epigraph_engine::visibility_act::{after_operator_move, before_operator_move, MovedReaders};
+use epigraph_engine::visibility_act::{
+    after_operator_move, before_operator_move, lock_operator_move, MovedReaders, OperatorMoved,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row};
@@ -1087,8 +1093,8 @@ struct Ctx<'a> {
 /// What one apply batch did.
 #[derive(Default, Debug)]
 pub struct BatchOutcome {
-    /// Claims whose belief was refolded, those further downstream left out.
-    pub beliefs_refolded: usize,
+    /// Claims whose belief follows the move once the batch has committed.
+    pub beliefs: OperatorMoved,
     pub claims_moved: usize,
     pub moved_by_table: BTreeMap<String, usize>,
     pub held: Vec<(Uuid, Hold)>,
@@ -1128,10 +1134,12 @@ async fn run_batch(
         .bind(ctx.lock_timeout)
         .execute(&mut *conn)
         .await?;
-    // Before the batch locks a claim (`visibility_act`, "The operator commands").
-    let belief = before_operator_move(conn, ctx.viewer, batch).await?;
     let locked = fetch_claims(conn, batch, true).await?;
+    // No claim but the batch's own is locked while it waits for the tables
+    // (`visibility_act`, "The operator commands").
+    let mut belief = lock_operator_move(conn, ctx.viewer, batch, MovedReaders::Fewer).await?;
     tables::lock_unkeyed_tables(conn, ctx.unkeyed).await?;
+    before_operator_move(conn, ctx.viewer, batch, &mut belief).await?;
     let sealed = sealed_of(conn, batch).await?;
 
     // ---- claims, re-classified under the lock ----
@@ -1525,11 +1533,7 @@ async fn run_batch(
     }
 
     // ---- what the moved claims and those they feed may count now ----
-    let readers = MovedReaders::Fewer;
-    out.beliefs_refolded =
-        after_operator_move(conn, ctx.viewer, OPERATION, &claim_ids, readers, &belief)
-            .await?
-            .len();
+    out.beliefs = after_operator_move(conn, ctx.viewer, OPERATION, &claim_ids, &belief).await?;
 
     // ---- the audit row, in the first batch that changes anything ----
     if let Some((details, operator)) = audit {
@@ -1597,7 +1601,7 @@ async fn run_batch(
 /// The whole run's result.
 #[derive(Default, Debug)]
 pub struct RunReport {
-    /// Claims whose belief the batches refolded, counted per batch.
+    /// Claims whose belief follows the batches, counted per batch.
     pub beliefs_refolded: usize,
     pub requested: usize,
     pub eligible: usize,
@@ -1913,7 +1917,7 @@ pub async fn run(
             Ok(b) => {
                 report.batches_ok += 1;
                 report.claims_moved += b.claims_moved;
-                report.beliefs_refolded += b.beliefs_refolded;
+                report.beliefs_refolded += b.beliefs.to_refold;
                 for (t, n) in &b.moved_by_table {
                     *report.moved_by_table.entry(t.clone()).or_default() += n;
                 }
@@ -1934,6 +1938,9 @@ pub async fn run(
                     i + 1,
                     b.claims_moved
                 )?;
+                if opts.apply {
+                    super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                }
             }
             Err(e) => {
                 writeln!(out, "BATCH {}/{total}\tROLLED BACK\t{e}", i + 1)?;
@@ -1964,8 +1971,9 @@ pub async fn run(
     }
     writeln!(
         out,
-        "  beliefs refolded: {} (claims that may count other evidence than before, moved or fed \
-         by a moved one; the maintenance replay does those further downstream)",
+        "  beliefs {}: {} (claims that may count other evidence than before, moved or fed by a \
+         moved one; those further downstream follow them)",
+        if opts.apply { "refolded" } else { "to refold" },
         report.beliefs_refolded
     )?;
     writeln!(out, "  manifest row records: {}", report.manifest_rows)?;
@@ -2034,8 +2042,8 @@ pub struct RevOutcome {
     pub held: Vec<(Uuid, String)>,
     pub never_moved: usize,
     pub already: usize,
-    /// Claims whose belief was refolded, those further downstream left out.
-    pub beliefs_refolded: usize,
+    /// Claims whose belief follows the move once the batch has committed.
+    pub beliefs: OperatorMoved,
     /// Clustering rows written since the act that followed their claim.
     pub clustering_followed: usize,
     pub audit_written: bool,
@@ -2065,10 +2073,12 @@ async fn reverse_batch(
         .execute(&mut *conn)
         .await?;
     let ids: Vec<Uuid> = batch.iter().map(|(id, _)| *id).collect();
-    // Before the batch locks a claim (`visibility_act`, "The operator commands").
-    let belief = before_operator_move(conn, viewer, &ids).await?;
     let locked = fetch_claims(conn, &ids, true).await?;
+    // As in the apply: no other claim is locked while it waits for the tables.
+    let mut belief =
+        lock_operator_move(conn, viewer, &ids, MovedReaders::Restored(ran_after)).await?;
     tables::lock_unkeyed_tables(conn, unkeyed).await?;
+    before_operator_move(conn, viewer, &ids, &mut belief).await?;
     let sealed = sealed_of(conn, &ids).await?;
     let now: BTreeMap<Uuid, &ClaimRow> = locked.iter().map(|c| (c.id, c)).collect();
     let prior_claims: BTreeMap<Uuid, &Record> = res.claims.iter().map(|(i, r)| (*i, r)).collect();
@@ -2563,11 +2573,7 @@ async fn reverse_batch(
     if !v.is_empty() {
         return Err(BatchError::Invariant(v));
     }
-    let readers = MovedReaders::Restored(ran_after);
-    out.beliefs_refolded =
-        after_operator_move(conn, viewer, "reown-reverse", &claim_ids, readers, &belief)
-            .await?
-            .len();
+    out.beliefs = after_operator_move(conn, viewer, "reown-reverse", &claim_ids, &belief).await?;
     if let Some((details, operator)) = audit {
         let mut d = details.clone();
         d["first_batch"] = json!({"claims_restored": claims_updated});
@@ -2690,6 +2696,9 @@ pub async fn reverse_manifest(
                     o.claims_restored,
                     o.edges_deferred
                 )?;
+                if opts.apply {
+                    super::follow_beliefs(conn, viewer, o.beliefs, out).await?;
+                }
                 audited |= o.audit_written;
                 report.claims_restored += o.claims_restored;
                 for (t, k) in o.rows_restored {
@@ -2699,7 +2708,7 @@ pub async fn reverse_manifest(
                 report.never_moved += o.never_moved;
                 report.already += o.already;
                 report.clustering_followed += o.clustering_followed;
-                report.beliefs_refolded += o.beliefs_refolded;
+                report.beliefs_refolded += o.beliefs.to_refold;
                 for e in &o.settled_ids {
                     still_deferred.remove(e);
                 }

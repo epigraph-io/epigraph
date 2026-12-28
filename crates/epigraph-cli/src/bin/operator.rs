@@ -2324,6 +2324,9 @@ enum Command {
         act: ReownSeedAct,
     },
     /// Restore every row a manifest's run moved to the owner it recorded.
+    /// Belief follows a `restrict-claims` or `regroup-claims` manifest back,
+    /// but two values stay cleared: a compound's number that counted a moved
+    /// claim (0.5 until it is folded again), and a regrouped claim's VOI score.
     ReownReverse {
         /// A manifest to reverse. Repeatable: several are applied newest-first
         /// by their header `created_at`, whatever order they are given in.

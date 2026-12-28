@@ -792,9 +792,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "admin_cascade.rs",
         "record_operator_move",
         "INSERT INTO `security_events` through `record`, twice: that one batch of an operator \
-         command moved claims, naming the command and no claim, and the claims the replay starts \
-         from, in a row only the maintenance connection reads (migration 514). Maintenance \
-         connection only.",
+         command moved claims, naming the command and no claim, and the claims whose belief is \
+         to follow, with the `truth_value` of those that show it, in a row only the maintenance \
+         connection reads (migration 514). Maintenance connection only.",
     ),
     (
         "run.rs",
@@ -5571,9 +5571,22 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "admin_cascade.rs",
         "reverted_and_showing_their_cache",
         "READ of `claims` and `privatization_audit`: which of the given claims an earlier batch \
-         of one plan's revert gave back, or of all the given ones, show their cached belief as \
-         `truth_value`. Maintenance connection only (the revert job, the replay and the operator \
-         CLI); it returns ids the caller passed in.",
+         of one plan's revert gave back and show their cached belief as `truth_value`. \
+         Maintenance connection only (the revert job and the replay); it returns ids the caller \
+         passed in.",
+    ),
+    (
+        "admin_cascade.rs",
+        "showing_their_cache",
+        "READ of `claims`: which of the given claims show their cached belief as `truth_value`, \
+         with that value. Maintenance connection only (the operator CLI and the replay); it \
+         returns ids the caller passed in.",
+    ),
+    (
+        "admin_cascade.rs",
+        "is_operator_move",
+        "READ of `security_events`: whether one row records a batch of an operator command, for \
+         the replay of it. Maintenance connection only, like `pending_replays`; one boolean.",
     ),
     (
         "admin_cascade.rs",
@@ -6724,6 +6737,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          learns whether it has a decomposition it cannot see, the same bit \
          `compound_write_guard` already discloses for a readable claim and migration 193 \
          accepts.",
+    ),
+    (
+        "claim_role.rs",
+        "compounds_among_by_definer",
+        "READ of ids the caller passed in: `is_compound_by_definer` for each of several claims. \
+         Its one caller is a batch of an operator command, on the maintenance connection.",
     ),
     // Backlog 30c84267: the experiment-loop and method-catalog handlers run
     // every statement on the caller's stamped transaction or read, so the repo

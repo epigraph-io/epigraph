@@ -145,7 +145,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-cli/src/rerank/core.rs", Filtered, "create_edge find_candidates_from_table find_candidates_global read_claims", "bridge::candidates::public_current, added by format!, tests the state"),
     ("crates/epigraph-cli/src/shadow_report.rs", Maintenance, "next_page read_bases", "operator comparison of two belief rules"),
     ("crates/epigraph-cli/src/truth_mirror.rs", Maintenance, "read_states restore_into", "operator mirror of a claim's own belief into its truth value"),
-    ("crates/epigraph-db/src/repos/admin_cascade.rs", Write, "reverted_and_showing_their_cache unchanged_while_held", "checks that a held change is still the one that was planned"),
+    ("crates/epigraph-db/src/repos/admin_cascade.rs", Write, "reverted_and_showing_their_cache showing_their_cache unchanged_while_held", "checks that a held change is still the one that was planned"),
     ("crates/epigraph-db/src/repos/agent_key.rs", ById, "attested_keys_for_claim", "the signing keys of the claim named"),
     ("crates/epigraph-db/src/repos/agent_lookup.rs", Count, "counts", "how many claims an agent has written"),
     ("crates/epigraph-db/src/repos/analysis.rs", ById, "get_claims_for_analysis", "the ids an analysis was given; no text and no score"),

@@ -663,8 +663,8 @@ pub struct Report {
     /// Restrict, regroup and reown-workflows manifests: clustering rows written
     /// since the act that followed their claim (`tables::CLUSTERING_TABLES`).
     pub clustering_followed: usize,
-    /// Restrict and regroup manifests: claims whose belief was refolded for the
-    /// readers a claim has again, counted per batch.
+    /// Restrict and regroup manifests: claims whose belief follows the readers a
+    /// claim has again, counted per batch.
     pub beliefs_refolded: usize,
     pub batch_failures: Vec<(usize, String)>,
     /// Hide manifests: rows unpinned and put back on their prior tenancy.
@@ -1051,7 +1051,8 @@ pub async fn run(
         )?;
     }
     if report.beliefs_refolded > 0 {
-        writeln!(out, "  beliefs refolded: {}", report.beliefs_refolded)?;
+        let what = if opts.apply { "refolded" } else { "to refold" };
+        writeln!(out, "  beliefs {what}: {}", report.beliefs_refolded)?;
     }
     if report.clustering_followed > 0 {
         writeln!(

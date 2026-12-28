@@ -620,6 +620,24 @@ pub async fn is_compound_by_definer<'e, E: sqlx::PgExecutor<'e>>(
     .await?)
 }
 
+/// Which of `ids` are compounds, as [`is_compound_by_definer`] decides it for one.
+///
+/// # Errors
+/// Returns [`DbError::QueryFailed`] if the query fails.
+#[instrument(skip(executor, ids))]
+pub async fn compounds_among_by_definer<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar::<_, Uuid>(&format!(
+        "SELECT i.id FROM unnest($1::uuid[]) AS i(id) WHERE {} ORDER BY 1",
+        super::mass_function::IS_COMPOUND_DEFINER_CALL.replace("$1", "i.id")
+    ))
+    .bind(ids)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// `(id, content)` of each of `ids` the viewer can read that is NOT a
 /// compound by migration 193's definer, ordered by id. Used to name a
 /// compound's atoms from its leaf closure ([`leaf_closure_batch`]): a visible
