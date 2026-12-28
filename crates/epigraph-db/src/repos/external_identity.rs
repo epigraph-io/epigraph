@@ -82,6 +82,7 @@ use crate::repos::edge::{
     EDGE_RETRACT_DEFERRAL_REASON,
 };
 use crate::repos::edge_signature::EdgeSigningKey;
+use crate::repos::group_membership::GroupMembershipRepository;
 use crate::repos::paper::{
     canonical_document_key, is_placeholder_document_key, PaperRepository, StoredPaper,
 };
@@ -414,6 +415,8 @@ impl ExternalIdentityRepository {
     ///   record is not revived by a re-import), or when the claim's content
     ///   is a claim another owner group keeps to itself and the session reads
     ///   (the identity would be keyed where the caller did not ask);
+    /// * [`DbError::Refused`] of kind `Authority` when the session may not write
+    ///   in the owner group, whatever that group or any other holds;
     /// * [`DbError::Refused`] of kind `State` when the identity's record was
     ///   retired while this import waited for it, as when a second identity of
     ///   the same claim is imported at the same time. A repeat starts from what
@@ -434,6 +437,18 @@ impl ExternalIdentityRepository {
         let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
             return Err(undeclared_scope());
         };
+        // Asked first: what the lookups below find must not decide the answer
+        // to a caller who may not write there.
+        if !GroupMembershipRepository::session_admits_group_write_conn(&mut *conn, owner_group_id)
+            .await?
+        {
+            return Err(DbError::Refused {
+                kind: RefusalKind::Authority,
+                message: "this session may not write in the owner group the import names; \
+                          nothing was looked up or written"
+                    .to_string(),
+            });
+        }
         let ext = import.external;
         lock_identity(&mut *conn, owner_group_id, ext).await?;
 

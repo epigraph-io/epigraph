@@ -7931,8 +7931,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write (backlog 16f30831, K9 import), all on the caller's stamped
-    // transaction: the transaction-scoped advisory lock that serializes one
-    // identity's imports (`lock_identity`); the read of its current holder in
+    // transaction: whether the session may write in the declared owner group
+    // (it reads the stamp, no table); the transaction-scoped advisory lock that
+    // serializes one identity's imports (`lock_identity`); the read of its current holder in
     // the declared owner group, the check for a retired record of the same
     // content (423's row policy and claims' row security hide what the session
     // cannot read) and the read-back of the claim just written, each only
@@ -7951,6 +7952,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::create_signed_reporting_conn",
             "ClaimRepository::supersede_act_conn",
+            "GroupMembershipRepository::session_admits_group_write_conn",
             "lock_claims",
             "lock_identity",
             "sqlx::query_as(dynamic).fetch_optional",

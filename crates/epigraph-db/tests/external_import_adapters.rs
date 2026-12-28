@@ -23,7 +23,9 @@
 //! * a paper is filled only by a caller who writes its owner group;
 //! * text another group already published is accepted as that claim, with the
 //!   importer's re-assertion recorded, and text it holds privately is not
-//!   noticed.
+//!   noticed;
+//! * an owner group the importer may not write in is refused before anything is
+//!   looked up.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -1286,6 +1288,59 @@ async fn a_text_another_group_published_is_accepted_as_that_claim(pool: PgPool) 
             .await
             .expect("own claim");
     assert_eq!(credit, (to.agent, to.group));
+}
+
+/// An owner group the importer may not write in: one answer, whatever that
+/// group or another one holds, whether the group exists, and whether the
+/// importer reads it. Nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_owner_group_the_importer_may_not_write_in_is_refused_alike(pool: PgPool) {
+    let owner = Importer::new(&pool, "k9owner").await;
+    let outsider = Importer::new(&pool, "k9outsider").await;
+    let reader = Importer::new(&pool, "k9teamreader").await;
+    fixture::make_human_operator(&pool, owner.agent).await;
+    fixture::make_human_operator(&pool, reader.agent).await;
+    let team = fixture::verb_team_group(&pool, "k9owner-team", owner.agent).await;
+    fixture::verb_team_group_add(&pool, team, reader.agent, "reader").await;
+    let id = ext("nanopub", "RAheld", None);
+    for (decl, id, text) in [
+        (TenancyDecl::group(team), &id, "held in the team"),
+        (
+            TenancyDecl::public(owner.group),
+            &ext("nanopub", "RApublic", None),
+            "published by another group",
+        ),
+    ] {
+        owner.claim_in(decl, id, text).await.expect("stored");
+    }
+
+    let before = outsider.footprint().await;
+    for who in [&outsider, &reader] {
+        for group in [team, Uuid::new_v4()] {
+            for decl in [TenancyDecl::public(group), TenancyDecl::group(group)] {
+                for text in [
+                    "nobody has this",
+                    "held in the team",
+                    "published by another group",
+                ] {
+                    let out = who.claim_in(decl, &id, text).await;
+                    let Err(DbError::Refused {
+                        kind: RefusalKind::Authority,
+                        message,
+                    }) = &out
+                    else {
+                        panic!("{text}: {out:?}");
+                    };
+                    assert_eq!(
+                        message,
+                        "this session may not write in the owner group the import names; \
+                         nothing was looked up or written"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(outsider.footprint().await, before, "a refused import wrote");
 }
 
 /// A text another group keeps to itself: an importer outside it is answered as
