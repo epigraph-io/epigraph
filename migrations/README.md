@@ -8572,9 +8572,7 @@ the commit that closes it. No block is open.
   entry of the lock table for each). The lock adds about 0.3 ms to a link (2.6 ms without it) and no lock
   table entry. `edges_tenancy_no_widening` refuses an application session's UPDATE that makes a private link
   public (`TEN11`, 42501); `epigraph_edges_tenancy` refuses an INSERT of a link stated private between
-  public ends that names no group (`TEN12`, 23514). `epigraph_follower_edges_follow` meets the links of an
-  experiment, a result or an analysis again when it follows its claim (426, 472) to a narrower audience, as
-  406 does for a paper. `edges_ends_exist` runs 530's check before
+  public ends that names no group (`TEN12`, 23514). `edges_ends_exist` runs 530's check before
   `edges_tenancy`, so a hidden end is answered as a missing one before anything is locked. **Lock order of a
   link writer:** its advisory locks, then this lock (inside the INSERT: workflows, claims, other ends), then
   the claim rows it writes. A plan edit holds the plan's row while it waits for a step's lineage key, which
@@ -8598,7 +8596,8 @@ the commit that closes it. No block is open.
   1 s instead of once. A take-back judges by the links there were before its first lock
   (`epigraph_links_before_take_back`, kept for the transaction; `epigraph_take_back_built_on` is 396's
   question with them given): one that lands while it waits is narrowed with the claim and does not refuse,
-  the next request finds it, and late evidence, challenges and belief entries still refuse. Only these
+  the next request finds it, and late evidence, challenges and belief entries still refuse. The links of the
+  claims' experiments, results and analyses are met again after them (`epigraph_meet_links_of_followers`). Only these
   statements of the five functions change: the file edits their definitions, so a later migration that re-states one starts from
   `pg_get_functiondef` at 545, not from the text of 479, 482, 516 or 524. Refuses (55000) over any other body.
   Pinned by `epigraph-db/tests/edge_visibility_lock_544.rs` and `author_take_back_516.rs`. Undo:

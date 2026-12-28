@@ -44,8 +44,13 @@
 -- evidence, challenges and belief entries refuse as before. The next request finds the
 -- link and is refused.
 --
--- WHAT CHANGES IN THE FIVE FUNCTIONS. The statements that lock, and in the two
--- take-backs which links count:
+-- THE LINKS OF WHAT FOLLOWS THE CLAIM. Its experiments, their results (426) and the
+-- analyses that conclude on it (472) go back with it, and `epigraph_meet_links_of_followers`
+-- meets their links again after them. Done by the act and not by a trigger on those
+-- tables: `epigraph-operator regroup-claims` counts every write of a link its batch causes.
+--
+-- WHAT CHANGES IN THE FIVE FUNCTIONS. The statements that lock, in the two
+-- take-backs which links count, and in `epigraph_narrow_claims` the call above:
 -- `epigraph_lock_claims_for_share` (479), `epigraph_publicize_claims` (482),
 -- `epigraph_narrow_claims` (516), `epigraph_share_workflow_rows` and
 -- `epigraph_return_workflow_rows` (524). Each definition is read, those statements replaced and
@@ -349,6 +354,67 @@ COMMENT ON FUNCTION public.epigraph_take_back_built_on(uuid, uuid, timestamptz, 
     'Migration 545: whether somebody who will not read the claim built on it since; of the links '
     'only those in p_links (epigraph_links_before_take_back) count.';
 
+-- The links that end on what follows these claims (426, 472): their experiments, the
+-- results of those and the analyses that conclude on them. Those rows have their new
+-- pair by now; the statement that moved the claims met only the claims' own links again.
+-- One statement, so a link between two of them is written once. It only narrows, and
+-- leaves the links of the claims' own evidence to 396's rule in the same act.
+CREATE FUNCTION public.epigraph_meet_links_of_followers(p_claims uuid[])
+RETURNS void
+LANGUAGE sql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp AS $$
+    WITH node AS (
+        SELECT x.id, 'experiment'::text AS ty FROM public.experiments x
+         WHERE x.hypothesis_id = ANY (p_claims)
+        UNION ALL
+        SELECT r.id, 'experiment_result' FROM public.experiment_results r
+          JOIN public.experiments x ON x.id = r.experiment_id
+         WHERE x.hypothesis_id = ANY (p_claims)
+        UNION ALL
+        SELECT a.id, 'analysis' FROM public.analyses a
+         WHERE a.concluded_claim_ids && p_claims
+    ), link AS (
+        SELECT e.id FROM public.edges e
+          JOIN node n ON e.source_id = n.id AND e.source_type = n.ty
+        UNION
+        SELECT e.id FROM public.edges e
+          JOIN node n ON e.target_id = n.id AND e.target_type = n.ty
+    ), meet AS (
+        SELECT e.id, d.g, d.co
+          FROM link l
+          JOIN public.edges e ON e.id = l.id
+         -- LIMIT 1: each function is estimated at 1000 rows (470, section A).
+         CROSS JOIN LATERAL (
+            SELECT n.g, n.v FROM public.epigraph_node_tenancy(e.source_id, e.source_type) n
+             LIMIT 1) s
+         CROSS JOIN LATERAL (
+            SELECT n.g, n.v FROM public.epigraph_node_tenancy(e.target_id, e.target_type) n
+             LIMIT 1) t
+         CROSS JOIN LATERAL (
+            SELECT k.g, k.co FROM public.epigraph_edge_declared_meet(
+                e.declared_owner_group_id, e.declared_co_owner_group_id,
+                'group'::character varying(16),
+                CASE WHEN s.v = 'public' THEN t.g ELSE s.g END,
+                CASE WHEN s.v = 'group' AND t.v = 'group' AND s.g <> t.g THEN t.g END) k
+             LIMIT 1) d
+         WHERE NOT (s.v = 'public' AND t.v = 'public')
+           AND NOT EXISTS (
+                SELECT 1 FROM public.evidence ev
+                 WHERE ev.claim_id = ANY (p_claims)
+                   AND ((e.source_type = 'evidence' AND e.source_id = ev.id)
+                        OR (e.target_type = 'evidence' AND e.target_id = ev.id)))
+    )
+    UPDATE public.edges e
+       SET owner_group_id = m.g, visibility = 'group', co_owner_group_id = m.co
+      FROM meet m
+     WHERE e.id = m.id AND m.g IS NOT NULL
+       AND (e.owner_group_id, e.visibility::text, e.co_owner_group_id)
+           IS DISTINCT FROM (m.g, 'group'::text, m.co);
+$$;
+COMMENT ON FUNCTION public.epigraph_meet_links_of_followers(uuid[]) IS
+    'Migration 545: a take-back meets the links of its claims'' experiments, results and '
+    'analyses again; it only narrows them.';
+
 DO $do$
 DECLARE
     r record;
@@ -361,7 +427,7 @@ BEGIN
         ('public.epigraph_publicize_claims(uuid[], text)',
          'e47dfb11e4beefc1ba40992450049900', 'e56658690b41d6a880ead9917acd280d'),
         ('public.epigraph_narrow_claims(uuid[], text, text)',
-         'c8f39f660cd2c3c723464f3294e7722e', '5c8ec34a6e20d37ecfb64b4581a3abf4'),
+         'c8f39f660cd2c3c723464f3294e7722e', 'ab35a3d1e3c40a59797cb9853846f60b'),
         ('public.epigraph_share_workflow_rows(uuid[], uuid, text)',
          '1ee5c40a372a6acaa82f0f8d42fb1cf1', 'ed0566993820f74bea75602615b80a8c'),
         ('public.epigraph_return_workflow_rows(uuid[], text)',
@@ -434,6 +500,14 @@ $new$);
     v_def := replace(v_def, $old$                      AND public.epigraph_narrowing_built_on(c2.id, c2.tgt, c2.ev_at)
 $old$, $new$                      AND public.epigraph_take_back_built_on(c2.id, c2.tgt, c2.ev_at, v_links)
 $new$);
+    v_def := replace(v_def, $old$    INSERT INTO public.security_events (event_type, agent_id, success, details)
+    SELECT 'claim.narrowed', v_principal, true,
+$old$, $new$    -- 545: the links of what follows the claims.
+    PERFORM public.epigraph_meet_links_of_followers(v_todo);
+
+    INSERT INTO public.security_events (event_type, agent_id, success, details)
+    SELECT 'claim.narrowed', v_principal, true,
+$new$);
     EXECUTE v_def;
     -- epigraph_share_workflow_rows
     v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_share_workflow_rows(uuid[], uuid, text)'));
@@ -502,7 +576,7 @@ $new$);
 
     IF (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])')) IS DISTINCT FROM 'd5d5749499fa79806f91f8aad58592f7'
        OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_publicize_claims(uuid[], text)')) IS DISTINCT FROM 'e56658690b41d6a880ead9917acd280d'
-       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)')) IS DISTINCT FROM '5c8ec34a6e20d37ecfb64b4581a3abf4'
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)')) IS DISTINCT FROM 'ab35a3d1e3c40a59797cb9853846f60b'
        OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_share_workflow_rows(uuid[], uuid, text)')) IS DISTINCT FROM 'ed0566993820f74bea75602615b80a8c'
        OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_return_workflow_rows(uuid[], text)')) IS DISTINCT FROM 'e229d98208e46002e7c311d1cb211645' THEN
         RAISE EXCEPTION '545: an edited body is not the expected one; nothing was changed'
@@ -519,7 +593,8 @@ BEGIN
         'public.epigraph_lock_workflows_for_audience_change(uuid[])',
         'public.epigraph_lock_claims_for_narrowing(uuid[], text, uuid[], uuid, boolean)',
         'public.epigraph_links_before_take_back(uuid[], uuid[])',
-        'public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])'] LOOP
+        'public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])',
+        'public.epigraph_meet_links_of_followers(uuid[])'] LOOP
             EXECUTE format('ALTER FUNCTION %s OWNER TO epigraph_maintenance', f);
         END LOOP;
     ELSE
@@ -531,7 +606,8 @@ BEGIN
         'public.epigraph_lock_workflows_for_audience_change(uuid[])',
         'public.epigraph_lock_claims_for_narrowing(uuid[], text, uuid[], uuid, boolean)',
         'public.epigraph_links_before_take_back(uuid[], uuid[])',
-        'public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])'] LOOP
+        'public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])',
+        'public.epigraph_meet_links_of_followers(uuid[])'] LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
     END LOOP;
 END $$;
