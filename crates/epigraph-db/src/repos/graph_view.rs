@@ -33,6 +33,11 @@
 //!    *which* claims a private cluster or neighborhood contains even where the
 //!    claim rows themselves were withheld.
 //!
+//!    `claim_frames` and `frames` are filtered the same way: a projection that
+//!    returns a frame's id joins the frame with its own marker, because a
+//!    public claim can sit in a frame the viewer cannot read. The claim is
+//!    still served, under the lowest frame the viewer can read or under none.
+//!
 //! 3. **Cluster/run/neighborhood metadata — no column to filter on, so its
 //!    aggregates are NOT served.** `graph_cluster_runs`, `graph_clusters`,
 //!    `graph_neighborhoods`, `cluster_edges` and `neighborhood_edges` are
@@ -521,7 +526,8 @@ impl GraphViewRepository {
                     LEFT JOIN LATERAL (
                         SELECT cf.frame_id
                         FROM claim_frames cf
-                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                        JOIN frames fr ON fr.id = cf.frame_id
+                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                         ORDER BY cf.frame_id
                         LIMIT 1
                     ) f ON true
@@ -563,7 +569,8 @@ impl GraphViewRepository {
                     LEFT JOIN (
                         SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
                         FROM claim_frames cf
-                        WHERE true /* {VISIBILITY:cf} */
+                        JOIN frames fr ON fr.id = cf.frame_id
+                        WHERE true /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                         ORDER BY cf.claim_id, cf.frame_id
                     ) f ON f.claim_id = c.id
                     WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
@@ -770,7 +777,8 @@ impl GraphViewRepository {
                    'claim'::text AS entity_type,
                    c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {{VISIBILITY:cf}} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {{VISIBILITY:cf}} */ /* {{VISIBILITY:fr}} */
                     ORDER BY cf.frame_id LIMIT 1) AS frame_id,
                    $1::uuid AS cluster_id,
                    NULL::float8 AS conflict_k
@@ -868,8 +876,8 @@ impl GraphViewRepository {
     /// stored `size`, `mean_betp` and `dominant_frame_id` are computed by the
     /// clustering job over ALL members, so returning them would tell a viewer
     /// how many private members a neighbourhood has and leak their mean
-    /// pignistic probability. The membership row, the claim and the
-    /// `claim_frames` row all carry a marker (all three are tier-A).
+    /// pignistic probability. The membership row, the claim, the
+    /// `claim_frames` row and the frame all carry a marker (all are tier-A).
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -886,7 +894,8 @@ impl GraphViewRepository {
                 SELECT m.neighborhood_id,
                        c.pignistic_prob,
                        (SELECT cf.frame_id FROM claim_frames cf
-                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                        JOIN frames fr ON fr.id = cf.frame_id
+                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                         ORDER BY cf.frame_id LIMIT 1) AS frame_id
                 FROM graph_neighborhoods n
                 JOIN claim_neighborhood_membership m
@@ -1052,8 +1061,9 @@ impl GraphViewRepository {
     /// readable: a compound the viewer cannot read is not served, so its atom
     /// is served as standalone rather than not at all.
     ///
-    /// `frame_id` is the lowest of the claim's frames whose `claim_frames` row
-    /// the viewer can read, as in [`Self::theme_neighborhoods`].
+    /// `frame_id` is the lowest of the claim's frames the viewer can read, by
+    /// the `claim_frames` row and by the frame itself, as in
+    /// [`Self::theme_neighborhoods`].
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1105,14 +1115,16 @@ impl GraphViewRepository {
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                     ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM compound_nodes cn JOIN claims c ON c.id = cn.id
             WHERE true /* {VISIBILITY:c} */
             UNION ALL
             SELECT c.id, COALESCE(c.content, c.id::text), 'standalone'::text, 0, c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                     ORDER BY cf.frame_id LIMIT 1)
             FROM standalone_nodes s JOIN claims c ON c.id = s.id
             WHERE true /* {VISIBILITY:c} */
@@ -1152,7 +1164,8 @@ impl GraphViewRepository {
                     ORDER BY e.source_id LIMIT 1) AS compound_id,
                    c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                     ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM claim_neighborhood_membership m
             JOIN claims c ON c.id = m.claim_id

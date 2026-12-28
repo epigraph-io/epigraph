@@ -34,7 +34,8 @@ use epigraph_db::{ClaimRepository, GraphViewRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    seed_agent_with_group, seed_group_claim, seed_public_claim, set_claim_embedding, world_group,
+    seed_agent_with_group, seed_frame, seed_group_claim, seed_public_claim, set_claim_embedding,
+    world_group,
 };
 
 // ── fixtures ──
@@ -348,6 +349,133 @@ async fn expand_cluster_degree_counts_only_edges_onto_readable_claims(pool: PgPo
         vec![out, into, busy],
         "out = {out}, into = {into}, busy = {busy}"
     );
+}
+
+// ── frame ids ──
+
+/// A frame's id is served only to a viewer who can read the frame. A claim in
+/// a frame the viewer cannot read is still served, under the lowest frame the
+/// viewer can read, or under none. Every projection that returns a frame id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_frame_id_is_served_only_to_a_viewer_who_can_read_the_frame(pool: PgPool) {
+    let c = cast(&pool, "ev-frames").await;
+    let world = world_group(&pool).await;
+    // Three frames, ids ascending: the stranger's, the viewer's, a public one.
+    let mut frames = Vec::new();
+    for i in 0..3 {
+        frames.push(seed_frame(&pool, &format!("ev frames {i}")).await);
+    }
+    frames.sort();
+    for (frame, visibility, group) in [
+        (frames[0], "group", c.stranger_group),
+        (frames[1], "group", c.viewer_group),
+        (frames[2], "public", world),
+    ] {
+        sqlx::query("UPDATE frames SET visibility = $2, owner_group_id = $3 WHERE id = $1")
+            .bind(frame)
+            .bind(visibility)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("set the frame's tenancy");
+    }
+    // (claim, its frames, the frame id to serve)
+    let arms = [
+        (vec![frames[0]], None),
+        (frames.clone(), Some(frames[1])),
+        (vec![frames[0], frames[2]], Some(frames[2])),
+    ];
+    let relationships = ["supports".to_string()];
+    for (i, (of, want)) in arms.into_iter().enumerate() {
+        let run = seed_run(&pool).await;
+        // One member that is a compound and one that is standalone, both in
+        // the same frames.
+        let compound = claim(&pool, &c, &format!("ev frames {i}: compound")).await;
+        let alone = claim(&pool, &c, &format!("ev frames {i}: standalone")).await;
+        let atom = claim(&pool, &c, &format!("ev frames {i}: atom")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        for member in [compound, alone] {
+            join_neighborhood(&pool, &run, member).await;
+            join_cluster(&pool, &run, member).await;
+            for frame in &of {
+                sqlx::query("INSERT INTO claim_frames (claim_id, frame_id) VALUES ($1, $2)")
+                    .bind(member)
+                    .bind(frame)
+                    .execute(&pool)
+                    .await
+                    .expect("seed claim_frames");
+            }
+        }
+        let both = |rows: Vec<(Uuid, Option<Uuid>)>, name: &str| {
+            for member in [compound, alone] {
+                assert_eq!(
+                    rows.iter().find(|r| r.0 == member).map(|r| r.1),
+                    Some(want),
+                    "arm {i}, {name}: {member}"
+                );
+            }
+        };
+        let rows =
+            GraphViewRepository::neighborhood_compound_nodes(&pool, &c.viewer, run.neighborhood_id)
+                .await
+                .expect("compound nodes");
+        both(
+            rows.into_iter().map(|r| (r.id, r.frame_id)).collect(),
+            "neighborhood_compound_nodes",
+        );
+        let rows =
+            GraphViewRepository::neighborhood_atomic_nodes(&pool, &c.viewer, run.neighborhood_id)
+                .await
+                .expect("atomic nodes");
+        both(
+            rows.into_iter().map(|r| (r.id, r.frame_id)).collect(),
+            "neighborhood_atomic_nodes",
+        );
+        let rows = GraphViewRepository::expand_cluster_nodes(
+            &pool,
+            &c.viewer,
+            run.cluster_id,
+            run.run_id,
+            &relationships,
+            10,
+        )
+        .await
+        .expect("expand");
+        both(
+            rows.into_iter().map(|r| (r.id, r.frame_id)).collect(),
+            "expand_cluster_nodes",
+        );
+        for limit in [None, Some(1)] {
+            let page = GraphViewRepository::cluster_overview(
+                &pool, &c.viewer, run.run_id, false, None, limit,
+            )
+            .await
+            .expect("overview");
+            assert_eq!(page.clusters.len(), 1, "arm {i}, limit {limit:?}");
+            assert_eq!(page.clusters[0].size, 2, "arm {i}, limit {limit:?}");
+            assert_eq!(
+                page.clusters[0].dominant_frame_id, want,
+                "arm {i}, cluster_overview, limit {limit:?}"
+            );
+            let shown = page.clusters[0].label.contains(&frames[0].to_string());
+            assert!(!shown, "arm {i}: {}", page.clusters[0].label);
+        }
+        let theme: Uuid =
+            sqlx::query_scalar("SELECT theme_id FROM graph_neighborhoods WHERE id = $1")
+                .bind(run.neighborhood_id)
+                .fetch_one(&pool)
+                .await
+                .expect("theme");
+        let rows =
+            GraphViewRepository::theme_neighborhoods(&pool, &c.viewer, run.run_id, theme, 10)
+                .await
+                .expect("theme neighbourhoods");
+        assert_eq!(rows.len(), 1, "arm {i}: theme_neighborhoods");
+        assert_eq!(
+            rows[0].dominant_frame_id, want,
+            "arm {i}, theme_neighborhoods"
+        );
+    }
 }
 
 // ── neighborhood_compound_nodes ──
