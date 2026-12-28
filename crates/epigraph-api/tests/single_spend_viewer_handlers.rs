@@ -502,7 +502,7 @@ async fn run_as(pool: &PgPool, viewer: Viewer, query: String) -> BTreeSet<Uuid> 
 }
 
 /// `execute_graph_query` spent its viewer on the final node projection
-/// (`load_subgraph`) only. The id selection and the `edges` walk that decide
+/// (`load_subgraph_conn`) only. The id selection and the `edges` walk that decide
 /// WHICH nodes are projected ran with no predicate. Three consequences, one arm
 /// each below.
 struct GraphWorld {

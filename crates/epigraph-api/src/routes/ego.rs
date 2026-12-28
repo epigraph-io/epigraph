@@ -93,7 +93,7 @@ const MIN_MAX_DEGREE: u32 = 1;
 const MAX_MAX_DEGREE: u32 = 200;
 
 /// Longest `label` this route emits. Counted in characters and cut on a char
-/// boundary — the same rule `load_subgraph` uses, at the length the graph
+/// boundary — the same rule `load_subgraph_conn` uses, at the length the graph
 /// canvas renders.
 const MAX_LABEL_CHARS: usize = 160;
 

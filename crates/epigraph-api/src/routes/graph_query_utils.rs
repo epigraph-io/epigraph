@@ -10,38 +10,6 @@ struct AgentGraphRow {
     display_name: Option<String>,
 }
 
-/// Build a subgraph response for an arbitrary node id set — the `&PgPool`
-/// spelling of [`load_subgraph_conn`], which carries the substantive
-/// documentation.
-///
-/// Kept so the two `routes/graph_query.rs` call sites and
-/// `tests/tenant_isolation_http.rs` compile unedited.
-///
-/// It checks a connection out and delegates to [`load_subgraph_conn`]. Every
-/// statement therefore still runs on ONE connection — which it did before too,
-/// only implicitly and only if the pool happened to hand out the same one.
-///
-/// # This wrapper does NOT stamp, and callers of it are not converted
-///
-/// The connection it acquires comes from `AppState.db_pool`, so under FORCE it
-/// carries no session GUCs. `routes/graph_query.rs` reaching this is still an
-/// unconverted site and `no_unscoped_pool.rs` still counts it as one. The split
-/// exists so conversion shard 6 could move `routes/edges.rs::graph_full` onto a
-/// stamped connection WITHOUT dragging `graph_query.rs` — a file outside that
-/// shard — along with it. Making this wrapper the only spelling and having it
-/// look stamped is exactly the fail-open the series exists to remove.
-#[cfg(feature = "db")]
-pub async fn load_subgraph(
-    pool: &epigraph_db::PgPool,
-    viewer: &epigraph_db::Viewer,
-    node_ids: Vec<Uuid>,
-) -> Result<Json<FullGraphResponse>, ApiError> {
-    let mut conn = pool.acquire().await.map_err(|e| ApiError::InternalError {
-        message: format!("Acquire connection: {e}"),
-    })?;
-    load_subgraph_conn(&mut conn, viewer, node_ids).await
-}
-
 /// Build a subgraph response for an arbitrary node id set: five statements on
 /// ONE caller-supplied connection.
 ///
@@ -83,13 +51,10 @@ pub async fn load_subgraph(
 /// # THE CALLER OWNS THE STAMPING, AND THIS FUNCTION CANNOT VERIFY IT
 ///
 /// Taking a `&mut PgConnection` does NOT mean the connection is viewer-stamped.
-/// `routes/edges.rs::graph_full` passes one from `AppState::read_as` and it is;
-/// [`load_subgraph`] passes one straight off `AppState.db_pool` and it is not.
-/// Nothing here can tell the two apart, and no lint reaches this file —
-/// `visibility_lint.rs` scans `crates/epigraph-db/src/repos/` only. Stated
-/// outright because "takes a connection, therefore stamped" is precisely the
-/// inference a later reader would otherwise make, and it would be wrong half the
-/// time at this function's own call sites.
+/// Both routes that call it, `routes/edges.rs::graph_full` and
+/// `routes/graph_query.rs::execute_graph_query`, pass a stamped one. Nothing
+/// here can tell it from one straight off a pool, and no lint reaches this file:
+/// `visibility_lint.rs` scans `crates/epigraph-db/src/repos/` only.
 ///
 /// What IS guaranteed here is the in-query half: every projection below either
 /// splices `viewer` or says why it does not.

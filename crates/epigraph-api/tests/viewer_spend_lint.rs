@@ -1912,17 +1912,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "propagate_to_dependents",
         &["sqlx::query_as(SELECT).fetch_all"],
     ),
-    // no SQL: the acquire is mechanical and unstamped (graph_query.rs is an
-    // unconverted no_unscoped_pool.rs site); every projection in
-    // load_subgraph_conn splices the viewer except `agents` (untenanted), whose
-    // names it reads through migration 309's disclosure on the caller's
-    // connection (`AgentDisclosureRepository::names`, a definer that applies
-    // its own audience: the session stamp; an unstamped call is the outsider).
-    (
-        "graph_query_utils.rs",
-        "load_subgraph",
-        &["db_pool.acquire"],
-    ),
+    // stamped by both callers: every projection splices the viewer except
+    // `agents` (untenanted), whose names it reads through migration 309's
+    // disclosure on the caller's connection (`AgentDisclosureRepository::names`,
+    // a definer that applies its own audience: the session stamp; an unstamped
+    // call is the outsider).
     (
         "graph_query_utils.rs",
         "load_subgraph_conn",
