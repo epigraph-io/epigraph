@@ -1290,6 +1290,75 @@ async fn a_text_another_group_published_is_accepted_as_that_claim(pool: PgPool) 
     assert_eq!(credit, (to.agent, to.group));
 }
 
+/// The record of a re-assertion is kept once per importer, scheme and id, and
+/// a retracted one does not count.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_importer_and_identity_has_its_own_record(pool: PgPool) {
+    let author = Importer::new(&pool, "k9source").await;
+    let (first, second) = (
+        Importer::new(&pool, "k9first").await,
+        Importer::new(&pool, "k9second").await,
+    );
+    let text = "a published statement";
+    let ExternalImport::Inserted { claim_id, .. } = author
+        .claim_in(
+            TenancyDecl::public(author.group),
+            &ext("nanopub", "RAauthor", None),
+            text,
+        )
+        .await
+        .expect("publish")
+    else {
+        panic!("a new identity inserts");
+    };
+    let id = ext("nanopub", "RA1", None);
+    let same_id_elsewhere = ext("wikidata", "RA1", None);
+    for (who, ext) in [
+        (&first, &id),
+        (&second, &id),
+        (&first, &same_id_elsewhere),
+        (&first, &id),
+    ] {
+        let out = who
+            .claim_in(TenancyDecl::public(who.group), ext, text)
+            .await
+            .expect("import");
+        assert_eq!(out, ExternalImport::Undeclared { claim_id });
+    }
+    assert_eq!(
+        reassertions(&pool, second.agent, claim_id).await,
+        [id.to_json()],
+        "another importer's record is not this one's"
+    );
+    let mut kept = reassertions(&pool, first.agent, claim_id).await;
+    kept.sort_by_key(ToString::to_string);
+    let mut expected = [id.to_json(), same_id_elsewhere.to_json()];
+    expected.sort_by_key(ToString::to_string);
+    assert_eq!(kept, expected, "one record per scheme and id");
+
+    let retracted = sqlx::query(
+        "UPDATE edges SET valid_to = now() \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'CORROBORATED'",
+    )
+    .bind(second.agent)
+    .bind(claim_id)
+    .execute(&pool)
+    .await
+    .expect("retract");
+    assert_eq!(retracted.rows_affected(), 1);
+    for _ in 0..2 {
+        second
+            .claim_in(TenancyDecl::public(second.group), &id, text)
+            .await
+            .expect("import again");
+        assert_eq!(
+            reassertions(&pool, second.agent, claim_id).await.len(),
+            2,
+            "a retracted record is written anew, once"
+        );
+    }
+}
+
 /// An owner group the importer may not write in: one answer, whatever that
 /// group or another one holds, whether the group exists, and whether the
 /// importer reads it. Nothing is written.
