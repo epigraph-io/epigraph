@@ -110,7 +110,7 @@ async fn run(
     // `audience`: the group a private hypothesis is private to, `None` for a
     // public one.
     let (statement, properties, audience, vector) = hypothesis;
-    tracing::info!("Hypothesis: {statement}");
+    tracing::info!("Hypothesis: {}", args.hypothesis_id);
 
     // 2. Load experiments and methods with evidence scores
     let experiments =

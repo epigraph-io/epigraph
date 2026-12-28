@@ -193,7 +193,7 @@ Focus on: specific concentrations, temperatures, thicknesses, performance metric
 Return at most 8 leads."#,
         );
 
-        tracing::info!("Asking for leads on: {gap_desc}");
+        tracing::info!("Asking for leads for hypothesis {}", args.hypothesis_id);
         let response = match client.complete_json(&prompt).await {
             Ok(v) => v,
             Err(e) => {

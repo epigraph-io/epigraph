@@ -57,13 +57,24 @@ struct Run {
 /// model key is not one: `protocol_gen` starts only with a key, and no run here
 /// gets as far as the model.
 fn run(bin: &str, args: &[&str], database_url: &str, agent: Option<Uuid>) -> Run {
+    run_with(&[("RUST_LOG", "warn")], bin, args, database_url, agent)
+}
+
+/// [`run`] with `vars` in the environment in place of its `RUST_LOG`.
+fn run_with(
+    vars: &[(&str, &str)],
+    bin: &str,
+    args: &[&str],
+    database_url: &str,
+    agent: Option<Uuid>,
+) -> Run {
     let mut cmd = Command::new(bin);
     cmd.env_clear()
         .env("DATABASE_URL", database_url)
         .env("MAINTENANCE_DATABASE_URL", "")
         .env("PATH", "")
         .env("ANTHROPIC_API_KEY", "no-key")
-        .env("RUST_LOG", "warn")
+        .envs(vars.iter().copied())
         .args(args)
         .current_dir(std::env::temp_dir());
     if let Some(agent) = agent {
@@ -252,6 +263,51 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
         (1, 2),
         "the agent the command runs as authors what it writes"
     );
+}
+
+/// At the default log level both programs name the hypothesis by its id and
+/// never by its statement, on a run that reaches the model. A proxy that hangs
+/// up stands in for the network, so the model gives no answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_programs_log_the_hypothesis_by_its_id(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "hypothesis-cli-log").await;
+    let hypothesis = fixture::seed_group_claim(&pool, author, group, STATEMENT).await;
+    let method: Uuid = sqlx::query_scalar(
+        "INSERT INTO methods (name, canonical_name, technique_type) \
+         VALUES ('spin coating', 'spin-coating', 'synthesis') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seed a method without evidence");
+    sqlx::query(
+        "INSERT INTO experiments (hypothesis_id, created_by, method_ids) \
+         VALUES ($1, $2, ARRAY[$3])",
+    )
+    .bind(hypothesis)
+    .bind(author)
+    .bind(method)
+    .execute(&pool)
+    .await
+    .expect("seed experiment");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the proxy");
+    let proxy = format!("http://{}", listener.local_addr().expect("its address"));
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    let dsn = fixture::database_url_for(&pool).await;
+    let id = hypothesis.to_string();
+    for (bin, args) in [
+        (PROTOCOL_GEN, vec!["--overwrite", id.as_str()]),
+        (METHOD_SEARCH, vec![id.as_str()]),
+    ] {
+        let r = run_with(&[("HTTPS_PROXY", &proxy)], bin, &args, &dsn, Some(author));
+        let said = format!("{}{}", r.stdout, r.stderr);
+        assert_eq!(r.code, Some(1), "{bin}:\n{said}");
+        assert!(
+            said.contains("INFO") && said.contains(&id),
+            "CALIBRATION: {bin} logged the id at the default level:\n{said}"
+        );
+        assert!(!said.contains(STATEMENT), "{bin}:\n{said}");
+    }
 }
 
 /// A run without a hypothesis is decided by its own group, on the application
