@@ -637,15 +637,14 @@ impl ClusterRunRepository {
         tx.commit().await
     }
 
-    /// The Louvain job's retention sweep: keep the newest `retain` runs by
-    /// `completed_at`, then delete the `cluster_edges`,
+    /// The Louvain job's retention sweep: keep the newest `retain` Louvain
+    /// runs by `completed_at`, then delete the `cluster_edges`,
     /// `claim_cluster_membership` and `graph_clusters` rows of every run that
     /// no longer has a `graph_cluster_runs` row.
     ///
-    /// NOT scoped by `algo`, unlike [`Self::gc_bridge_runs`]: the count of
-    /// runs kept spans Louvain AND bridge runs, so this sweep can retire bridge
-    /// runs too. That is how the job behaved before its SQL moved here, and is
-    /// left as it was.
+    /// Scoped by `algo`, as [`Self::gc_bridge_runs`] is: bridge runs are
+    /// neither counted nor retired here, so each kind keeps its own newest
+    /// runs.
     ///
     /// ZERO ROWS IS FINE HERE (W10 sweep): it runs on the maintenance pool
     /// (migration 119 grants it these DELETEs), which bypasses row security,
@@ -660,6 +659,7 @@ impl ClusterRunRepository {
             r#"
             WITH old AS (
                 SELECT run_id FROM graph_cluster_runs
+                WHERE algo = 'louvain'
                 ORDER BY completed_at DESC
                 OFFSET $1
             )
