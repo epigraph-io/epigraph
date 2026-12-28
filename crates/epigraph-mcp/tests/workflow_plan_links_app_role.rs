@@ -100,6 +100,8 @@ fn extraction(steps: &[&str], generation: u32) -> epigraph_ingest::workflow::Wor
 
 struct Cast {
     pool: PgPool,
+    /// The workflow the calls below are about: `NAME`, unless a test makes more.
+    name: std::sync::Mutex<String>,
     server: EpiGraphMcpFull,
     /// Another application-role pool, for a second session.
     scoped: ScopedPool,
@@ -143,6 +145,7 @@ async fn cast(pool: PgPool) -> Cast {
     .expect("app-role ScopedPool");
     Cast {
         pool,
+        name: NAME.to_string().into(),
         server,
         scoped,
         team,
@@ -158,6 +161,10 @@ async fn cast(pool: PgPool) -> Cast {
 type Link = (Uuid, String, String, Uuid, Uuid, bool, bool);
 
 impl Cast {
+    fn name(&self) -> String {
+        self.name.lock().expect("name").clone()
+    }
+
     async fn add(&self, who: Option<Uuid>, text: &str) -> Result<CallToolResult, McpError> {
         self.add_at(who, text, None).await
     }
@@ -169,7 +176,7 @@ impl Cast {
         position: Option<u32>,
     ) -> Result<CallToolResult, McpError> {
         let params = AddStepParams {
-            canonical_name: NAME.to_string(),
+            canonical_name: self.name(),
             step_text: text.to_string(),
             position,
         };
@@ -835,7 +842,7 @@ async fn hand_over(
         &c.server,
         &c.admin_viewer,
         ImproveWorkflowHierarchyParams {
-            parent_canonical_name: NAME.to_string(),
+            parent_canonical_name: c.name(),
             extraction,
         },
         Some(&c.admin),
@@ -852,7 +859,7 @@ async fn hand_over(
           WHERE e.source_id = g.id AND e.source_type = 'workflow'",
     )
     .bind(team)
-    .bind(NAME)
+    .bind(c.name())
     .execute(&c.pool)
     .await
     .expect("the second team owns it")
@@ -880,7 +887,7 @@ impl Cast {
             &self.server,
             &viewer,
             ImproveWorkflowHierarchyParams {
-                parent_canonical_name: NAME.to_string(),
+                parent_canonical_name: self.name(),
                 extraction,
             },
             Some(auth),
@@ -1298,7 +1305,7 @@ impl Cast {
             &self.server,
             &viewer,
             tools::step_ops::DeleteStepParams {
-                canonical_name: NAME.to_string(),
+                canonical_name: self.name(),
                 step_lineage_id: lineage.to_string(),
             },
             Some(&token(agent)),
@@ -1334,16 +1341,20 @@ impl Cast {
     /// The steps of the newest generation `team` owns, as `get_workflow_plan`
     /// orders them for a member of the first team.
     async fn order(&self, team: Uuid) -> Vec<String> {
+        self.order_read_by(self.writer, team).await
+    }
+
+    async fn order_read_by(&self, reader: Uuid, team: Uuid) -> Vec<String> {
         let newest: Uuid = sqlx::query_scalar(
-            "SELECT id FROM workflows WHERE owner_group_id = $1 ORDER BY generation DESC LIMIT 1",
+            "SELECT id FROM workflows WHERE owner_group_id = $1 AND canonical_name = $2 \
+              ORDER BY generation DESC LIMIT 1",
         )
         .bind(team)
+        .bind(self.name())
         .fetch_one(&self.pool)
         .await
         .expect("the team's newest generation");
-        let viewer = Viewer::resolve(&self.pool, self.writer)
-            .await
-            .expect("viewer");
+        let viewer = Viewer::resolve(&self.pool, reader).await.expect("viewer");
         let answer = tools::workflow_plan::get_workflow_plan(
             &self.server,
             &viewer,
@@ -1821,6 +1832,9 @@ const STEPS: [&str; 3] = ["Step a", "Step b", "Step c"];
 enum Edit {
     Out(String),
     In(String, Option<usize>),
+    /// A step of the team's own, and its successor's text: the plan keeps the
+    /// step it froze, in its place.
+    Evolve(String, String),
 }
 
 /// The second team's plan, edited step by step, against the order it must read
@@ -1837,11 +1851,37 @@ struct Edited<'a> {
 
 impl<'a> Edited<'a> {
     async fn new(c: &'a Cast, plan: epigraph_ingest::workflow::WorkflowExtraction) -> Self {
-        c.improve(c.writer, plan.clone())
-            .await
-            .expect("PREMISE: the first team's plan");
+        let (team, writer, lead) = team_two(c).await;
+        Self::of(c, (team, writer, lead), plan).await
+    }
+
+    /// `plan`, published by the first team under its own name, and its newest
+    /// generation `(team, writer, lead)`'s: the first team's or another's.
+    async fn of(
+        c: &'a Cast,
+        (team, writer, lead): (Uuid, Uuid, Uuid),
+        plan: epigraph_ingest::workflow::WorkflowExtraction,
+    ) -> Self {
+        *c.name.lock().expect("name") = plan.source.canonical_name.clone();
+        let viewer = Viewer::resolve(&c.pool, c.writer).await.expect("viewer");
+        tools::workflow_ingest::ingest_workflow(
+            &c.server,
+            &viewer,
+            IngestWorkflowParams {
+                extraction: plan.clone(),
+                tenancy: Some(common::public_tenancy(c.team)),
+                embed: None,
+                force_new: None,
+            },
+            Some(&token(c.writer)),
+        )
+        .await
+        .expect("PREMISE: the first team's plan");
         let whole = c.order(c.team).await;
-        let (team, writer, lead) = second_team(c, plan).await;
+        assert_eq!(whole.len(), 4, "PREMISE: four steps");
+        if team != c.team {
+            hand_over(c, plan, team).await;
+        }
         let now = whole.clone();
         Self {
             c,
@@ -1856,19 +1896,25 @@ impl<'a> Edited<'a> {
     /// The order as `get_workflow_plan`, `add_step`, the step texts of a search
     /// and the outcome reports' step index give it.
     async fn read(&self, what: &str) -> Vec<String> {
-        let order = self.c.order(self.team).await;
+        let order = self.c.order_read_by(self.writer, self.team).await;
         let pool = &self.c.pool;
         let newest: Uuid = sqlx::query_scalar(
-            "SELECT id FROM workflows WHERE owner_group_id = $1 ORDER BY generation DESC LIMIT 1",
+            "SELECT id FROM workflows WHERE owner_group_id = $1 AND canonical_name = $2 \
+              ORDER BY generation DESC LIMIT 1",
         )
         .bind(self.team)
+        .bind(self.c.name())
         .fetch_one(pool)
         .await
         .expect("the newest generation");
-        let mut ids = Vec::new();
-        for step in &order {
-            ids.push(self.c.claim(step).await);
-        }
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id FROM unnest($1::text[]) WITH ORDINALITY t(step, k) \
+               JOIN claims c ON c.content = t.step ORDER BY k",
+        )
+        .bind(&order)
+        .fetch_all(pool)
+        .await
+        .expect("the steps");
         let viewer = Viewer::resolve(pool, self.writer).await.expect("viewer");
         let mut conn = pool.acquire().await.expect("acquire");
         let placed = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, newest)
@@ -1890,6 +1936,13 @@ impl<'a> Edited<'a> {
         .remove(&newest)
         .unwrap_or_default();
         assert_eq!(texts, order, "{what}: the step texts");
+        let heads = epigraph_db::WorkflowRepository::resolve_steps_to_heads_conn(
+            &mut conn, &viewer, newest,
+        )
+        .await
+        .expect("heads");
+        let heads: Vec<_> = heads.iter().map(|s| s.frozen_claim_id).collect();
+        assert_eq!(heads, ids, "{what}: the steps a finder lists");
         order
     }
 
@@ -1930,7 +1983,8 @@ impl<'a> Edited<'a> {
                 if let Err(refused) = &answer {
                     assert!(slot.is_some(), "{what}: {refused:?}");
                     assert!(
-                        refused.message.contains("cannot be put back at position"),
+                        refused.message.contains("cannot be put back at position")
+                            || refused.message.contains("cannot be added at position"),
                         "{what}: {refused:?}"
                     );
                     assert_eq!(self.c.rows().await, rows, "{what}: nothing written");
@@ -1940,22 +1994,44 @@ impl<'a> Edited<'a> {
                 assert_eq!(self.read(what).await, self.now, "{what}");
                 answer.is_ok()
             }
+            Edit::Evolve(step, text) => {
+                let answer = self.c.evolve(self.writer, &step, &text).await;
+                answer.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(self.read(what).await, self.now, "{what}");
+                true
+            }
         }
     }
 }
 
-fn plans() -> [epigraph_ingest::workflow::WorkflowExtraction; 2] {
-    [
-        with_phases(extraction(&STEPS, 0), &["Check"]),
-        with_phases(extraction(&STEPS[..2], 0), &["Check", "Close"]),
-    ]
+/// A plan of its own name and texts, in two phases or in three.
+fn plan_of(tag: &str, shape: usize) -> epigraph_ingest::workflow::WorkflowExtraction {
+    let steps = STEPS.map(|s| format!("{tag} {s}"));
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let (check, close) = (format!("{tag} Check"), format!("{tag} Close"));
+    let mut plan = if shape == 0 {
+        with_phases(extraction(&steps, 0), &[&check])
+    } else {
+        with_phases(extraction(&steps[..2], 0), &[&check, &close])
+    };
+    plan.source.canonical_name = format!("m523 {tag}");
+    plan
+}
+
+/// A second team, `(team, its writer, its admin)`.
+async fn team_two(c: &Cast) -> (Uuid, Uuid, Uuid) {
+    let (lead, _) = fixture::seed_human_operator(&c.pool, "m523-lead").await;
+    let (writer, _) = fixture::seed_human_operator(&c.pool, "m523-writer").await;
+    let team = fixture::verb_team_group(&c.pool, "m523 plan team", lead).await;
+    fixture::verb_team_group_add(&c.pool, team, writer, "writer").await;
+    (team, writer, lead)
 }
 
 /// Steps taken out and put back where they were, in any order: the plan keeps
 /// its order all the way, across its phases too, and no gap is left.
-async fn put_back_in_any_order(pool: PgPool, plan: usize) {
+async fn put_back_in_any_order(pool: PgPool, shape: usize) {
     let c = cast(pool).await;
-    let mut plan = Edited::new(&c, plans()[plan].clone()).await;
+    let mut plan = Edited::new(&c, plan_of("any", shape)).await;
     let [a, b, m, z] = <[String; 4]>::try_from(plan.whole.clone()).expect("four steps");
     let mut n = 0;
     for (one_by_one, then_out) in [
@@ -2011,53 +2087,309 @@ async fn steps_of_three_phases_are_put_back_in_any_order(pool: PgPool) {
     put_back_in_any_order(pool, 1).await;
 }
 
-/// A long run of edits, steps of the team's own and other slots among them: no
-/// answer hides a changed order.
-async fn no_edit_changes_the_order_unsaid(pool: PgPool, plan: usize) {
+/// A plan with one `executes` link that only its team may read: a step put back
+/// stands where the plan had it, or the call is refused with nothing written.
+/// Its own `executes` link is public and so names no place.
+async fn put_back_beside_a_private_step_link(pool: PgPool, shape: usize) {
     let c = cast(pool).await;
-    let mut plan = Edited::new(&c, plans()[plan].clone()).await;
-    let steps: Vec<String> = plan
-        .whole
-        .iter()
-        .cloned()
-        .chain(["Mine", "Mine too"].map(String::from))
-        .collect();
-    let mut seed = 0x9e37_79b9_u32;
-    let mut roll = |below: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed as usize % below
+    let mut plan = Edited::new(&c, plan_of("private", shape)).await;
+    let steps = plan.whole.clone();
+    let private: Vec<bool> = sqlx::query_scalar(
+        "UPDATE edges SET visibility = 'group' \
+          WHERE owner_group_id = $1 AND source_type = 'workflow' \
+            AND relationship = 'executes' AND target_id = $2 \
+         RETURNING visibility::text = 'group'",
+    )
+    .bind(plan.team)
+    .bind(c.claim(&steps[0]).await)
+    .fetch_all(&c.pool)
+    .await
+    .expect("one private link");
+    assert_eq!(private, [true], "PREMISE");
+    assert_eq!(plan.read("PREMISE").await, steps, "the same order");
+
+    let mut back = 0;
+    for step in &steps[1..] {
+        let what = format!("{step} out of {:?}", plan.now);
+        plan.edit(&what, Edit::Out(step.clone())).await;
+        let home = |s: &String| steps.iter().position(|w| w == s);
+        let at = plan.now.iter().filter(|s| home(s) < home(step)).count();
+        let what = format!("{step} into {:?} at {at}", plan.now);
+        if plan.edit(&what, Edit::In(step.clone(), Some(at))).await {
+            back += 1;
+        } else {
+            println!("refused: {what}");
+        }
+        let placed: Vec<bool> = sqlx::query_scalar(
+            "SELECT properties->>'plan_index' IS NOT NULL FROM edges \
+              WHERE owner_group_id = $1 AND source_type = 'workflow' \
+                AND relationship = 'executes' AND target_id = $2 AND valid_to IS NULL",
+        )
+        .bind(plan.team)
+        .bind(c.claim(step).await)
+        .fetch_all(&c.pool)
+        .await
+        .expect("its links");
+        assert!(placed.iter().all(|p| !p), "{what}: {placed:?}");
+    }
+    println!("{back} of {} put back", steps.len() - 1);
+    assert!(back > 0, "PREMISE: a step is put back");
+    assert_eq!(c.order(c.team).await, steps, "the first team's plan");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_of_two_phases_with_a_private_step_link_keeps_its_order(pool: PgPool) {
+    put_back_beside_a_private_step_link(pool, 0).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_of_three_phases_with_a_private_step_link_keeps_its_order(pool: PgPool) {
+    put_back_beside_a_private_step_link(pool, 1).await;
+}
+
+/// Runs of 40 edits, steps of the team's own and other slots among them, on a
+/// plan of `shape` each, by the first team alone or by a second one. No answer
+/// hides a changed order. A failure names its seed.
+async fn no_edit_changes_the_order_unsaid(
+    pool: PgPool,
+    shape: u32,
+    alone: bool,
+    evolves: bool,
+    runs: std::ops::Range<u32>,
+) {
+    let c = cast(pool).await;
+    let editors = if alone {
+        (c.team, c.writer, c.lead().await)
+    } else {
+        team_two(&c).await
     };
     let (mut kept, mut said) = (0, 0);
-    for n in 0..60 {
-        let step = steps[roll(steps.len())].clone();
-        let edit = if !plan.now.contains(&step) {
-            Edit::In(step.clone(), Some(roll(plan.now.len() + 1)))
-        } else if plan.now.len() > 2 {
-            Edit::Out(step.clone())
-        } else {
-            continue;
+    let started = std::time::Instant::now();
+    for i in runs {
+        let seed = 0x0123_4567_u32
+            .wrapping_mul(i + 1)
+            .wrapping_mul(shape + 3)
+            .wrapping_add(0x009e_3779);
+        let tag = format!("{seed:#x}");
+        let mut plan = Edited::of(&c, editors, plan_of(&tag, shape as usize)).await;
+        let mut steps = plan.whole.clone();
+        steps.extend(["Mine", "Mine too"].map(|s| format!("{tag} {s}")));
+        let mut evolved = [false; 6];
+        let mut state = seed;
+        let mut roll = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % below
         };
-        let what = format!("edit {n}: {step} in {:?}", plan.now);
-        if plan.edit(&what, edit).await {
-            kept += 1;
-        } else {
-            said += 1;
+        for n in 0..40 {
+            let at = roll(steps.len());
+            let step = steps[at].clone();
+            let edit = if !plan.now.contains(&step) {
+                Edit::In(step.clone(), Some(roll(plan.now.len() + 1)))
+            } else if evolves && at >= 4 && !evolved[at] {
+                evolved[at] = true;
+                Edit::Evolve(step.clone(), format!("{step}, evolved"))
+            } else if plan.now.len() > 2 {
+                Edit::Out(step.clone())
+            } else {
+                continue;
+            };
+            let what = format!("seed {tag}, edit {n}: {step} in {:?}", plan.now);
+            if plan.edit(&what, edit).await {
+                kept += 1;
+            } else {
+                said += 1;
+            }
+        }
+        if !alone {
+            let first = c.order(c.team).await;
+            assert_eq!(first, plan.whole, "seed {tag}: the first team's plan");
         }
     }
-    println!("{kept} kept the order, {said} said they could not");
-    assert!(kept > said && said > 0, "PREMISE: {kept} kept, {said} said");
+    println!(
+        "ORDER shape {shape} alone {alone} evolves {evolves}: {kept} kept, {said} said, {:?}",
+        started.elapsed()
+    );
+    assert!(kept > 2 * said, "most edits are taken: {kept} and {said}");
 }
 
+/// Short sequences, each on a plan of its own and by either team. `-b` takes a
+/// step out, `b@1` puts it in at slot 1; `m` and `n` are the team's own.
 #[sqlx::test(migrations = "../../migrations")]
-async fn no_edit_of_a_plan_of_two_phases_changes_its_order_unsaid(pool: PgPool) {
-    no_edit_changes_the_order_unsaid(pool, 0).await;
+async fn short_runs_of_edits_keep_their_order_or_say_so(pool: PgPool) {
+    let c = cast(pool).await;
+    let first = (c.team, c.writer, c.lead().await);
+    let second = team_two(&c).await;
+    for (i, (shape, edits)) in [
+        (0, "m@1 -b b@1"),
+        (0, "-z n@2 -a a@2"),
+        (1, "-a n@1 -y -z y@1 a@2"),
+        (1, "-z m@0 -y -b b@2 z@0 -m y@2 -a n@1 -n"),
+        (1, "-b b@0 -a"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (who, editors) in [("first", first), ("second", second)] {
+            let tag = format!("{who} {i}");
+            let mut plan = Edited::of(&c, editors, plan_of(&tag, shape)).await;
+            // Three steps then `z`, or two then `y` and `z`.
+            let names = if shape == 0 { "abcz" } else { "abyz" };
+            let mut steps: std::collections::HashMap<char, String> =
+                names.chars().zip(plan.whole.clone()).collect();
+            steps.extend(['m', 'n'].map(|s| (s, format!("{tag} {s}"))));
+            for (n, edit) in edits.split(' ').enumerate() {
+                let what = format!("{tag}, edit {n}: {edit} of {edits}, in {:?}", plan.now);
+                let edit = if let Some(step) = edit.strip_prefix('-') {
+                    Edit::Out(steps[&step.chars().next().expect("a step")].clone())
+                } else {
+                    let (step, at) = edit.split_once('@').expect("a slot");
+                    let step = &steps[&step.chars().next().expect("a step")];
+                    // After a refusal or a delete that said so, the rest of the
+                    // run still counts slots in the plan as it reads.
+                    if plan.now.contains(step) {
+                        continue;
+                    }
+                    let at = at.parse::<usize>().expect("a slot").min(plan.now.len());
+                    Edit::In(step.clone(), Some(at))
+                };
+                if matches!(&edit, Edit::Out(step) if !plan.now.contains(step)) {
+                    continue;
+                }
+                plan.edit(&what, edit).await;
+            }
+        }
+    }
 }
 
+macro_rules! edit_runs {
+    ($($test:ident: $shape:expr, $alone:expr, $evolves:expr, $runs:expr;)*) => {$(
+        #[sqlx::test(migrations = "../../migrations")]
+        async fn $test(pool: PgPool) {
+            no_edit_changes_the_order_unsaid(pool, $shape, $alone, $evolves, $runs).await;
+        }
+    )*};
+}
+
+edit_runs! {
+    no_edit_changes_the_order_unsaid_in_two_phases_a: 0, false, false, 0..8;
+    no_edit_changes_the_order_unsaid_in_two_phases_b: 0, false, false, 8..16;
+    no_edit_changes_the_order_unsaid_in_three_phases_a: 1, false, false, 0..8;
+    no_edit_changes_the_order_unsaid_in_three_phases_b: 1, false, false, 8..16;
+    no_edit_changes_the_order_unsaid_for_one_team_in_two_phases: 0, true, false, 0..4;
+    no_edit_changes_the_order_unsaid_for_one_team_in_three_phases: 1, true, false, 0..4;
+    no_edit_changes_the_order_unsaid_where_steps_evolve: 0, false, true, 16..20;
+    no_edit_changes_the_order_unsaid_where_one_team_evolves_steps: 1, true, true, 16..20;
+}
+
+/// Steps and phases without a `plan_index` are read by the age of their edge,
+/// not of their claim, and every edit counts slots in the order they are shown
+/// in: here each has an older claim on a newer edge than the one after it.
 #[sqlx::test(migrations = "../../migrations")]
-async fn no_edit_of_a_plan_of_three_phases_changes_its_order_unsaid(pool: PgPool) {
-    no_edit_changes_the_order_unsaid(pool, 1).await;
+async fn an_edit_sees_an_unindexed_plan_in_the_order_it_is_shown(pool: PgPool) {
+    let c = cast(pool).await;
+    let lead = c.lead().await;
+    let mut plan = Edited::of(&c, (c.team, c.writer, lead), plan_of("old", 0)).await;
+    sqlx::raw_sql(
+        "DELETE FROM edges WHERE relationship = 'step_follows'; \
+         WITH n AS (SELECT id, target_id, \
+                           row_number() OVER (ORDER BY (properties->>'plan_index')::int) AS k \
+                      FROM edges WHERE relationship = 'executes'), \
+              e AS (UPDATE edges SET properties = properties - 'plan_index', \
+                                     created_at = now() - n.k * interval '1 minute' \
+                      FROM n WHERE n.id = edges.id) \
+         UPDATE claims SET created_at = now() - interval '1 day' + n.k * interval '1 minute' \
+           FROM n WHERE n.target_id = claims.id",
+    )
+    .execute(&c.pool)
+    .await
+    .expect("a plan from before plan_index");
+    let mut shown = plan.whole.clone();
+    shown.reverse();
+    assert_eq!(
+        c.order(c.team).await,
+        shown,
+        "the order the plan is shown in"
+    );
+    plan.now = shown;
+    assert_eq!(plan.read("before any edit").await, plan.now);
+
+    let nested = c.nested().await;
+    let at = Edit::In("In the middle".into(), Some(2));
+    assert!(plan.edit("in the middle", at).await);
+    assert!(plan.edit("last", Edit::In("Last".into(), Some(5))).await);
+    let new: Vec<_> = c.nested().await;
+    let phases: Vec<_> = new
+        .iter()
+        .filter(|n| !nested.contains(n))
+        .map(|(phase, _)| phase.as_str())
+        .collect();
+    assert_eq!(phases, ["old Check"; 2], "under the phase shown first");
+}
+
+/// Two links lead out of one step: the plan has no chain to follow and reads by
+/// `plan_index`. An insert between two steps is refused, names that step and
+/// says what to do; an append is taken, and either way out the text names lets
+/// the insert through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_forked_plan_says_how_to_edit_it(pool: PgPool) {
+    let c = cast(pool).await;
+    let lead = c.lead().await;
+    let editors = (c.team, c.writer, lead);
+    for (tag, withdraw) in [("withdrawn", true), ("put back", false)] {
+        let mut plan = Edited::of(&c, editors, plan_of(tag, 1)).await;
+        let [a, b, check, _] = <[String; 4]>::try_from(plan.whole.clone()).expect("four steps");
+        let fork: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                visibility, owner_group_id) \
+             SELECT $1, 'claim', $2, 'claim', 'step_follows', visibility, owner_group_id \
+               FROM claims WHERE id = $1 RETURNING id",
+        )
+        .bind(c.claim(&a).await)
+        .bind(c.claim(&check).await)
+        .fetch_one(&c.pool)
+        .await
+        .expect("a second link out of the first step");
+        assert_eq!(plan.read("forked").await, plan.whole, "by plan_index");
+
+        let put_in = format!("{tag} put in");
+        let rows = c.rows().await;
+        let refused = c
+            .add_at(Some(c.writer), &put_in, Some(1))
+            .await
+            .expect_err("no one place for it");
+        assert_eq!(c.rows().await, rows, "nothing written");
+        for part in [
+            "cannot be added at position 1".to_string(),
+            format!(
+                "step {} would have two step_follows links after it",
+                c.claim(&a).await
+            ),
+            c.claim(&check).await.to_string(),
+            "Append the step instead".to_string(),
+            "(delete_edge)".to_string(),
+            "(delete_step) and put it back".to_string(),
+        ] {
+            assert!(refused.message.contains(&part), "{part}: {refused:?}");
+        }
+        let last = Edit::In(format!("{tag} last"), Some(4));
+        assert!(plan.edit("an append", last).await);
+
+        if withdraw {
+            sqlx::query("UPDATE edges SET valid_to = now() - interval '1 second' WHERE id = $1")
+                .bind(fork)
+                .execute(&c.pool)
+                .await
+                .expect("the wrong link withdrawn");
+        } else {
+            assert!(plan.edit("taken out", Edit::Out(check.clone())).await);
+            assert!(plan.edit("put back", Edit::In(check, None)).await);
+        }
+        let edit = Edit::In(put_in.clone(), Some(1));
+        assert!(plan.edit("the insert goes through", edit).await);
+        assert_eq!(plan.now[..3], [a, put_in, b]);
+    }
 }
 
 impl Cast {
