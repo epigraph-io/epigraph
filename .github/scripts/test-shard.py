@@ -342,8 +342,12 @@ WALKERS = {
     # Every member's manifest: crates/ and tests/engine-integration.
     "crates/epigraph-core/tests/workspace_layout.rs": ("crates/*/Cargo.toml", "tests/*/Cargo.toml"),
     "crates/epigraph-crypto/tests/entity_signing_sites.rs": ("crates/*/src/*",),
-    # Every read of agent identity columns in every crate's src.
-    "crates/epigraph-db/tests/agent_name_disclosure_lint.rs": ("crates/*/src/*",),
+    # Every read of agent identity columns in every crate's src, and every write
+    # of `agents.properties` there and in the migrations.
+    "crates/epigraph-db/tests/agent_name_disclosure_lint.rs": (
+        "crates/*/src/*",
+        "migrations/*",
+    ),
     # No crate's src may name the session setting migration 440 retired.
     "crates/epigraph-db/tests/borrow_is_only_the_record.rs": ("crates/*/src/*",),
     # Every older undo script, against the order 475-undo.sql states.

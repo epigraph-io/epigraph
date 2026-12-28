@@ -318,3 +318,89 @@ async fn a_seed_derived_declaration_needs_the_keys_own_proof(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "the holder's own proof: {body}");
     assert_eq!(stored(&pool, &key).await, ("seed-derived".to_string(), 0));
 }
+
+/// A key that is computed from the agent's own name or ORCID is registered as
+/// an identifier or not at all, and the refusal is the same whether or not an
+/// agent already holds it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_key_derived_from_the_agents_own_name_is_no_signers(pool: PgPool) {
+    use epigraph_crypto::did_key::{
+        did_key_for_author, group_author_key, group_organization_key, keypair_from_name,
+    };
+    let auth = caller(&pool).await;
+    let name = "Wren Halloway";
+    let orcid = "0000-0002-1825-0097";
+    let org_key = keypair_from_name("org:wren_halloway").public_key();
+    let refused = |key: [u8; 32], body: serde_json::Value| {
+        let (pool, auth) = (&pool, &auth);
+        let mut body = body;
+        body["public_key"] = hex::encode(key).into();
+        async move {
+            let (status, body) = post(pool, auth, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            body.to_string()
+        }
+    };
+    let named = serde_json::json!({ "display_name": name });
+    let mut answers = Vec::new();
+    for key in [
+        did_key_for_author(None, name).1,
+        group_author_key(None, name),
+        org_key,
+        group_organization_key(name),
+    ] {
+        answers.push(refused(key, named.clone()).await);
+    }
+    let signer = serde_json::json!({ "display_name": name, "key_kind": "ed25519", "login": true });
+    answers.push(refused(did_key_for_author(None, name).1, signer).await);
+    let by_orcid = serde_json::json!({ "display_name": "Someone Else", "orcid": orcid });
+    answers.push(refused(did_key_for_author(Some(orcid), "").1, by_orcid).await);
+    let agents: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE display_name = $1")
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(agents, 0, "a refused request inserted");
+
+    // Declared with its proof, the same key is stored as an identifier.
+    let (status, body) = post(&pool, &auth, declared("author:wren_halloway", name)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let key = did_key_for_author(None, name).1;
+    assert_eq!(
+        stored(&pool, &hex::encode(key)).await,
+        ("seed-derived".to_string(), 0)
+    );
+    answers.push(refused(key, named).await);
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "one answer for all: {answers:?}");
+}
+
+/// `POST /api/v1/agents` stores none of a caller's `properties`, on a new agent
+/// or a found one: the server reads its own record there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_callers_properties_are_not_stored(pool: PgPool) {
+    use epigraph_crypto::did_key::group_author_key;
+    let auth = caller(&pool).await;
+    let name = "Maud Ellery";
+    let properties = serde_json::json!({
+        epigraph_db::repos::agent::STANDS_FOR_KEY: hex::encode(group_author_key(None, name)),
+        "own": 1,
+    });
+    let signer = serde_json::json!({
+        "public_key": hex::encode(epigraph_crypto::AgentSigner::generate().public_key()),
+        "display_name": name,
+    });
+    let seeded = declared("author:maud_ellery", name);
+    for mut body in [signer.clone(), signer, seeded.clone(), seeded] {
+        body["properties"] = properties.clone();
+        let (status, answer) = post(&pool, &auth, body).await;
+        assert!(status.is_success(), "{status} {answer}");
+    }
+    let stored: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT properties FROM agents WHERE display_name = $1")
+            .bind(name)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, [serde_json::json!({}), serde_json::json!({})]);
+}

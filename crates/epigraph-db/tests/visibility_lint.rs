@@ -2711,6 +2711,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "require_submit_scopes",
+        "CHECK through migration 370's `epigraph_require_session_agent_scope` SECURITY DEFINER \
+         function: returns nothing, raises the row doors' own refusal for the stamped principal \
+         in the NAMED group. Reads no corpus row, so a Viewer has nothing to filter.",
+    ),
+    (
+        "agent.rs",
         "author_naming",
         "CHECK through migration 122's `epigraph_operator_binding_armed` / `_enforced` and \
          149's `epigraph_human_of` SECURITY DEFINER functions: the binding facts of the NAMED \
@@ -3621,6 +3628,37 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "insert_seed_derived_conn",
+        "WRITE. The INSERT of `create_seed_derived_conn`, with the `properties` of the row; the \
+         same policy decides it.",
+    ),
+    (
+        "agent.rs",
+        "public_identifier_conn",
+        "UNTENANTED. The id of the public `agents` row the server stored under, or for, a key \
+         nobody can prove: `agents` has no visibility column, and the read asks unscoped rows only. No name \
+         leaves it.",
+    ),
+    (
+        "agent.rs",
+        "create_public_identifier_conn",
+        "WRITE. `create_seed_derived_conn` in a savepoint, again under a fresh key when the first \
+         one is held. Reads nothing.",
+    ),
+    (
+        "agent.rs",
+        "find_or_create_public_organization_conn",
+        "WRITE, with the find around it: an organization's public node by \
+         `public_organization_conn`, or `create_public_identifier_conn` under the name lock.",
+    ),
+    (
+        "agent.rs",
+        "public_organization_conn",
+        "UNTENANTED. An organization's public `agents` row by its keys, unscoped rows only (as \
+         `public_identifier_conn`). The name is compared, never returned.",
+    ),
+    (
+        "agent.rs",
         "create_or_get_declaring_conn",
         "WRITE, with the find-by-key around it: the existing `agents` row holding the key, or \
          the INSERT of `create_conn` / `create_seed_derived_conn` in a savepoint. `agents` is \
@@ -4502,6 +4540,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_group_name_node_conn",
         "WRITE. `create_group_author_conn` under the key `group_name_node_conn` looks for \
          (backlog 34864fb5); row security on the stamped connection decides it.",
+    ),
+    (
+        "ingest_author.rs",
+        "public_name_node_conn",
+        "READ with a Viewer of its own: `Viewer::public_only()`, whoever asks, so every caller \
+         gets one answer. It returns an id; the stored name is compared and never returned.",
+    ),
+    (
+        "ingest_author.rs",
+        "create_public_name_node_conn",
+        "WRITE. `create_public_identifier_conn` under the key `public_name_node_conn` looks for.",
     ),
     (
         "ingest_author.rs",

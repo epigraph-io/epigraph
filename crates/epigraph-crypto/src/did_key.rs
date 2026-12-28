@@ -352,6 +352,10 @@ pub fn author_name_key_is_exact(name: &str) -> bool {
 /// (`agents.scoped_name_key`, migration 405): the ORCID's derived key, or for
 /// an author known by name only a hash of its [`author_name_identity`].
 ///
+/// It is also the `public_key` of the PUBLIC node a workflow credits for a name.
+/// Unlike [`did_key_for_author`]'s name key it tells every name apart, and it is
+/// a hash that no private key is known for: nobody can prove or sign with it.
+///
 /// A group node may instead be stored under the key derived from the name
 /// alone, when that key is exact ([`author_name_key_is_exact`]) and free in
 /// the group; `epigraph_db`'s `IngestAuthorRepository` holds that rule.
@@ -370,8 +374,9 @@ pub fn group_author_key(orcid: Option<&str>, name: &str) -> [u8; 32] {
 /// The key a GROUP's own node for an organization is stored under
 /// (`agents.scoped_name_key`), by the [`author_name_identity`] of its name. In
 /// a domain of its own: one group holds author and organization nodes under one
-/// unique index. (The public key of an organization is [`keypair_from_name`]'s,
-/// which is an author's key and drops every letter outside ASCII.)
+/// unique index. It is also the `public_key` of the organization's PUBLIC node;
+/// one stored before that has [`keypair_from_name`]'s of `org:<name>`, which is
+/// an author's key and drops every letter outside ASCII.
 #[must_use]
 pub fn group_organization_key(name: &str) -> [u8; 32] {
     let identity = author_name_identity(name);

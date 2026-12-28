@@ -1197,6 +1197,10 @@ fn author_tenancy_error(e: epigraph_db::DbError) -> ApiError {
                  usable; restoring it is an operator action. Nothing was written.",
         );
     }
+    // ROL01: the agent acts for a role no live human holds.
+    if matches!(e, epigraph_db::DbError::RoleHolderRequired { .. }) {
+        return ApiError::from(e);
+    }
     ApiError::DatabaseError {
         message: format!("submit/packet: Failed to resolve the author's tenancy: {e}"),
     }

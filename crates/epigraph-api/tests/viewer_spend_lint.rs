@@ -335,6 +335,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "agents.rs",
         "default_write",
         &[
+            "AgentRepository::require_submit_scopes",
             "AgentRepository::require_writer_authority",
             "ClaimRepository::resolve_write_decl",
             "ClaimRepository::session_may_own_in",
