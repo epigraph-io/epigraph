@@ -3602,6 +3602,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // unsealed and the words are stored with no error (fails OPEN, silently). The
     // owner is the control here.
     ("epigraph_match_candidate_sealed_words", 542),
+    // 555: which claims feeding others an act has yet to follow up. It reads the
+    // FORCEd `security_events`: under a non-member owner an application session's
+    // publicize or share is told only of its caller's own acts, with no error, and
+    // refolds from what the other claims gave before (fails OPEN, silently; a
+    // maintenance session still gets the whole answer). The owner is the control
+    // here. `widening_feeders_555.rs` runs it under such an owner.
+    ("epigraph_unfollowed_feeders", 555),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5774,6 +5781,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_event_log_bounds",
         "public.epigraph_event_log_bounds(xid8, bigint, uuid)",
+        true,
+    ),
+    // 555: publicize and share call it as the request DSN; without EXECUTE both
+    // acts fail (42501). It answers for holders the session writes, over rows it
+    // reads.
+    (
+        "epigraph_unfollowed_feeders",
+        "public.epigraph_unfollowed_feeders(uuid[], uuid[])",
         true,
     ),
 ];
