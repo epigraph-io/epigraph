@@ -25,7 +25,7 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_attach FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_attach_writer_owner()');
     IF v_attach IS NULL
-       OR v_attach NOT IN ('a277b29113cd93a4afbe8668564d1a18', '3a220e1e019cc18d4bdfff1202dd20e9') THEN
+       OR v_attach NOT IN ('e8bc908fc0f4a93dbea58efea0708705', '3a220e1e019cc18d4bdfff1202dd20e9') THEN
         RAISE EXCEPTION '554-undo: epigraph_attach_writer_owner (prosrc md5 %) is neither 554''s '
                         'body nor the one 554 replaced: a later migration re-stated it. Undo that '
                         'migration first; nothing was changed', COALESCE(v_attach, '(absent)')

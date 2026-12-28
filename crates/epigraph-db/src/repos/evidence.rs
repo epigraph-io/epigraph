@@ -498,13 +498,25 @@ impl EvidenceRepository {
     /// The database decides (`epigraph_attach_writer_owner`): the session must
     /// be able to add evidence for the group, and the claim must be public or
     /// the group's own. On another group's public claim the row is public and
-    /// stays the named group's while the claim is public.
+    /// stays the named group's while the claim is public. Evidence on a team's
+    /// claim is that team's: a session that can add evidence for the claim's
+    /// team cannot name another group there.
+    ///
+    /// One text on one claim is one row per named group. Two people who file
+    /// the same text for the same team are one observation of the team, and the
+    /// second is a duplicate; without a name, on another party's claim, they
+    /// are two observers. A body that says who observed keeps them apart.
     ///
     /// # Errors
     /// As [`Self::create`], and:
+    /// * `DbError::DuplicateKey` also when the writer filed the text before
+    ///   under another owner, its own group included. The stored row keeps the
+    ///   owner it has: the text is then NOT the named group's, and calling again
+    ///   does not make it so;
     /// * `DbError::QueryFailed` with SQLSTATE `42501` when the database refuses
-    ///   the owner. The text is one for every reason, a group or a claim that
-    ///   does not exist included;
+    ///   the name. The text is one for every reason, a group or a claim that
+    ///   does not exist included. Other guards on the table keep their own
+    ///   answers;
     /// * `DbError::InvalidData` when the stored row does not have the named
     ///   owner: the database is below migration 554, or the session is a
     ///   maintenance one, whose rows inherit from the claim.
@@ -917,11 +929,16 @@ impl EvidenceRepository {
     /// body can have another owner than the first: an outside writer
     /// that joined the team or left it, an agent and its human operator. Counted
     /// apart, the two would raise the belief as two observations. With
-    /// [`RepeatScope::Person`] a PUBLIC row is therefore compared with two sets
-    /// more:
+    /// [`RepeatScope::Person`] a PUBLIC row is therefore compared with three
+    /// sets more:
     ///
     /// * the public `writer_owned` rows of the session's writer group, which
     ///   for an operated agent is its operator's;
+    /// * the public rows whose edge to the claim that same group wrote
+    ///   (`edges.writer_group_id`). A row filed for a named group is that
+    ///   group's, and this edge is what says who filed it. The oldest edge
+    ///   counts, the one the filing itself wrote: somebody else can add an edge
+    ///   between the same two later;
     /// * the public rows a belief entry of the same person cites: the
     ///   session's principal, or an agent with the same human
     ///   (`epigraph_human_of`). `evidence.signer_id` does not say who filed a
@@ -1009,6 +1026,14 @@ impl EvidenceRepository {
         }
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM evidence ev \
+                             WHERE ev.content_hash = $1 AND ev.claim_id = $2 AND ev.id <> $3 \
+                               AND ev.visibility = 'public' \
+                               AND $4 = (SELECT x.writer_group_id FROM edges x \
+                                          WHERE x.source_id = ev.id AND x.source_type = 'evidence' \
+                                            AND x.target_id = ev.claim_id \
+                                            AND x.target_type = 'claim' \
+                                          ORDER BY x.created_at, x.id LIMIT 1)) \
+                 OR EXISTS (SELECT 1 FROM evidence ev \
                               JOIN mass_functions mf ON mf.evidence_id = ev.id \
                              WHERE ev.content_hash = $1 AND ev.claim_id = $2 AND ev.id <> $3 \
                                AND ev.visibility = 'public' \
@@ -1019,6 +1044,7 @@ impl EvidenceRepository {
         .bind(content_hash)
         .bind(claim_id)
         .bind(id)
+        .bind(attacher)
         .fetch_one(&mut *conn)
         .await?)
     }

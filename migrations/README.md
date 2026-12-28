@@ -8565,9 +8565,10 @@ the commit that closes it. No block is open.
   a public claim the team does not own. An INSERT into `evidence` with `owner_group_id` and without
   `visibility` NAMES the owner: `epigraph_attach_writer_owner()` (md5-guarded, 55000), re-stated from
   484, stores the row as the group's (`writer_owned`, public) on another group's public claim and
-  lets it inherit on a claim of the group. The group must be in the session's write set, or be a team
-  392 lets an operated agent add evidence for; it is judged before the claim is read. Every refusal
-  is one text (42501). A row that names nothing or gives the whole pair, the other attached tables
+  lets it inherit on a claim of the group. The session needs a principal, and the group must be in its
+  write set or be a team 392 lets an operated agent add evidence for; it is judged before the claim is
+  read. Evidence on a team's claim is the team's: a session that can add evidence for that team names
+  no other group there. Every refusal of a name is one text (42501). A row that names nothing or gives the whole pair, the other attached tables
   and a maintenance session are unchanged. `EvidenceRepository::create_for_owner` is the caller and
   reads the owner back. No row is changed. Pinned by
   `epigraph-db/tests/named_evidence_owner_554.rs`. **Deploy order:** after 484, before any client

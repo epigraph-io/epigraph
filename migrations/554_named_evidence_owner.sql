@@ -12,18 +12,21 @@
 -- An INSERT into `evidence` that gives `owner_group_id` and leaves `visibility`
 -- out now NAMES the owner. In `epigraph_attach_writer_owner()`:
 --
---   * the session must be able to add evidence for that group: the group is in
---     its stamped write set, or is a team 392 lets an operated agent add
---     evidence for (scope class `evidence_write`, once scopes are armed);
+--   * the session must have a principal and be able to add evidence for that
+--     group: the group is in its stamped write set, or is a team 392 lets an
+--     operated agent add evidence for (scope class `evidence_write`, once
+--     scopes are armed);
 --   * on a public claim of another group the row is the named group's: public,
 --     `writer_owned`, so it stays there when the claim's owner changes and goes
 --     to the claim when the claim narrows, as every such row does (114);
 --   * on a claim of the named group itself the row inherits, as without a name;
---   * anything else is refused (42501) and writes nothing: a group the session
---     cannot write for, a claim it cannot read, a private claim of another
---     group. One text for all of them, so the refusal does not tell a hidden
---     group or claim from one that does not exist. The group is judged before
---     the claim is read.
+--   * evidence on a team's claim is the team's: a session that can add evidence
+--     for the claim's team cannot name another group there, its own included;
+--   * any other name is refused (42501) and nothing is written: a group the
+--     session cannot write for, a claim it cannot read, a private claim of
+--     another group. Every refusal of a name has one text, so it does not tell
+--     a hidden group or claim from one that does not exist. The group is judged
+--     before the claim is read. Other guards on the table answer as before.
 --
 -- It is decided on the claim row 479 and 484 lock, taken as before.
 --
@@ -83,13 +86,14 @@ BEGIN
                to_regprocedure('public.epigraph_session_operator_teams(text[])'), 'EXECUTE'),
                false);
     -- (i) 554: an evidence row that gives an owner and no visibility NAMES its
-    -- owner. Asked before the claim is read: a group the session writes, or a
-    -- team 392 lets it add evidence for.
+    -- owner. Asked before the claim is read: a group the session's principal
+    -- writes, or a team 392 lets it add evidence for.
     IF TG_TABLE_NAME = 'evidence' AND NEW.visibility IS NULL
        AND NEW.owner_group_id IS NOT NULL THEN
         named := NEW.owner_group_id;
         NEW.owner_group_id := NULL;
-        IF named = ANY (public.epigraph_writable_groups()) THEN
+        IF public.epigraph_principal_id() IS NOT NULL
+           AND named = ANY (public.epigraph_writable_groups()) THEN
             NULL;
         ELSIF ops AND named = ANY (
                   public.epigraph_session_operator_teams(ARRAY['evidence_write'])) THEN
@@ -135,10 +139,16 @@ BEGIN
     END IF;
     -- (j) 554: the named owner, decided on the LOCKED claim row. The claim's own
     -- group: inherit. Another group: only on a public claim, where the row is
-    -- that group's and does not follow the claim's owner.
+    -- that group's and does not follow the claim's owner, and not on the claim
+    -- of a team the session adds evidence for: that evidence is the team's.
     IF named IS NOT NULL THEN
         IF named = g THEN RETURN NEW; END IF;
-        IF v IS DISTINCT FROM 'public' THEN
+        IF v IS DISTINCT FROM 'public'
+           OR (g = ANY (public.epigraph_writable_groups())
+               AND NOT EXISTS (SELECT 1 FROM public.groups gr
+                                WHERE gr.id = g AND gr.kind = 'personal'))
+           OR (ops AND g = ANY (
+                   public.epigraph_session_operator_teams(ARRAY['evidence_write']))) THEN
             RAISE EXCEPTION 'epigraph tenancy: evidence names an owner group, and this '
                         'session cannot store evidence for that group on that claim. '
                         'Nothing was written' USING ERRCODE = '42501';

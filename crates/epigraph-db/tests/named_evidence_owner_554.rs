@@ -2,8 +2,10 @@
 //! `EvidenceRepository::create_for_owner` is the way to do it.
 //!
 //! What these pin, on the application role with real stamps:
-//! * evidence recorded for a team is the team's on anybody's public claim, the
-//!   writer's own included, and inherits on a claim of the team;
+//! * evidence recorded for a team is the team's on another party's public claim
+//!   and on the writer's own, and inherits on a claim of the team;
+//! * evidence on a team's claim is that team's: who can add evidence for the
+//!   team names no other group there;
 //! * a row that names nothing, or gives the whole pair, gets the owner it got
 //!   before, and so does every other attached table;
 //! * the session must be able to add evidence for the group, directly or, for an
@@ -13,7 +15,8 @@
 //! * the claim is judged as it is once the attach holds its lock;
 //! * the row stays the team's while the claim is public, and is the claim's when
 //!   it narrows;
-//! * one person's text counts once, named owner or not;
+//! * one person's text counts once, whatever the order of the owners it was
+//!   filed under; two people's text for one team is one row of the team;
 //! * a database without 554, or a maintenance session, never stores the row
 //!   under another owner silently;
 //! * what the migration touches, its precondition and its undo.
@@ -27,7 +30,9 @@ mod fixture;
 
 use epigraph_core::{AgentId, ClaimId, Evidence, EvidenceType};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{DbError, EvidenceEdge, EvidenceRepository, MassFunctionRepository};
+use epigraph_db::{
+    DbError, EvidenceDirection, EvidenceEdge, EvidenceRepository, MassFunctionRepository,
+};
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
@@ -228,9 +233,8 @@ async fn cast(pool: &PgPool) -> Cast {
 /// The row this wave fixes: a writer records evidence for its team, and the
 /// public claim with those words is somebody else's, or the writer's own.
 #[sqlx::test(migrations = "../../migrations")]
-async fn evidence_named_for_a_team_is_the_teams_on_any_public_claim(pool: PgPool) {
+async fn evidence_named_for_a_team_is_the_teams_on_a_public_claim(pool: PgPool) {
     let c = cast(&pool).await;
-    let second = team_of(&pool, c.writer).await;
     let world = fixture::world_group(&pool).await;
     let mut conn = session(&pool, c.writer).await;
     for (whose, author, group, named, unnamed) in [
@@ -254,13 +258,6 @@ async fn evidence_named_for_a_team_is_the_teams_on_any_public_claim(pool: PgPool
             c.home,
             (c.team, true),
             (c.home, false),
-        ),
-        (
-            "another team's of the writer",
-            c.writer,
-            second,
-            (c.team, true),
-            (second, false),
         ),
         (
             "the team's",
@@ -287,6 +284,106 @@ async fn evidence_named_for_a_team_is_the_teams_on_any_public_claim(pool: PgPool
             );
         }
     }
+}
+
+/// Evidence on a team's claim is the team's, whoever of its writers records it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_on_a_teams_claim_is_that_teams(pool: PgPool) {
+    let c = cast(&pool).await;
+    let second = team_of(&pool, c.writer).await;
+    let claim = claim_of(&pool, c.outsider, c.team, "public").await;
+    let mut conn = session(&pool, c.writer).await;
+    for (what, group) in [("their own group", c.home), ("another team", second)] {
+        let e = attach(&mut conn, claim, Some(group), None)
+            .await
+            .expect_err(what);
+        assert_eq!(told(&e), refusal(), "{what}");
+        assert_eq!(evidence_on(&pool, claim).await, 0, "{what}");
+    }
+    for owner in [Some(c.team), None] {
+        let id = attach(&mut conn, claim, owner, None)
+            .await
+            .expect("the claim's team");
+        assert_eq!(tenancy(&pool, "evidence", id).await, public(c.team, false));
+    }
+
+    // A reader of the team is no writer of it: their own row, named or not.
+    let (reader, own) = fixture::seed_agent_with_group(&pool, "554-reader").await;
+    fixture::seed_membership(&pool, reader, c.team, "reader").await;
+    let mut conn = session(&pool, reader).await;
+    for owner in [Some(own), None] {
+        let id = attach(&mut conn, claim, owner, None)
+            .await
+            .expect("a reader's row");
+        assert_eq!(tenancy(&pool, "evidence", id).await, public(own, true));
+    }
+}
+
+/// The same for an operated agent on a claim of its operator's team, for which
+/// it can add evidence.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agents_evidence_on_a_teams_claim_is_that_teams(pool: PgPool) {
+    let (human, home) = fixture::seed_human_operator(&pool, "554-human").await;
+    let team = team_of(&pool, human).await;
+    let second = team_of(&pool, human).await;
+    let (agent, own) = fixture::seed_agent_with_group(&pool, "554-agent").await;
+    exec(
+        &pool,
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) \
+         VALUES ($1, $2, $3)",
+        &[agent, human, home],
+    )
+    .await;
+    let claim = claim_of(&pool, human, team, "public").await;
+    let mut conn = session(&pool, agent).await;
+    for (what, group) in [("its own group", own), ("another team", second)] {
+        let e = attach(&mut conn, claim, Some(group), None)
+            .await
+            .expect_err(what);
+        assert_eq!(told(&e), refusal(), "{what}");
+        assert_eq!(evidence_on(&pool, claim).await, 0, "{what}");
+    }
+    let id = attach(&mut conn, claim, Some(team), None)
+        .await
+        .expect("the claim's team");
+    assert_eq!(tenancy(&pool, "evidence", id).await, public(team, false));
+
+    // On a claim of its own personal group it names the team.
+    let personal = claim_of(&pool, agent, own, "public").await;
+    let id = attach(&mut conn, personal, Some(team), None)
+        .await
+        .expect("its own claim");
+    assert_eq!(tenancy(&pool, "evidence", id).await, public(team, true));
+
+    // Scopes armed, and evidence declared for the second team only: the claim's
+    // team is another party's.
+    exec(
+        &pool,
+        "UPDATE public.agent_scope_arming SET armed = true, changed_at = now(), \
+                changed_by = session_user, reason = '554 test'",
+        &[],
+    )
+    .await;
+    for (group, class) in [(second, "evidence_write"), (team, "edge_write")] {
+        fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            sqlx::query(
+                "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+            )
+            .bind(agent)
+            .bind(group)
+            .bind(class)
+            .execute(&mut *conn)
+            .await
+            .expect("grant a scope");
+            (conn, ())
+        })
+        .await;
+    }
+    let mut conn = session(&pool, agent).await;
+    let id = attach(&mut conn, claim, Some(second), None)
+        .await
+        .expect("evidence_write is declared for the second team");
+    assert_eq!(tenancy(&pool, "evidence", id).await, public(second, true));
 }
 
 /// On a private claim of the named group the row is as private as the claim.
@@ -501,6 +598,28 @@ async fn every_refusal_reads_the_same(pool: PgPool) {
     }
 }
 
+/// A name is a principal's: a session that has none names nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_session_without_a_principal_names_nothing(pool: PgPool) {
+    let c = cast(&pool).await;
+    let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
+    let own = claim_of(&pool, c.writer, c.home, "public").await;
+    let mut conn = session(&pool, c.writer).await;
+    conn.execute("SELECT set_config('epigraph.principal_id', '', false)")
+        .await
+        .expect("no principal");
+    for (on, group) in [(claim, c.team), (own, c.home)] {
+        let e = attach(&mut conn, on, Some(group), None)
+            .await
+            .expect_err("no principal");
+        assert_eq!(told(&e), refusal());
+    }
+    let id = attach(&mut conn, own, None, None)
+        .await
+        .expect("a row that names nothing is stored as before");
+    assert_eq!(tenancy(&pool, "evidence", id).await, public(c.home, false));
+}
+
 /// A group the session may not name is refused without waiting for the claim: a
 /// caller learns nothing from how long the answer takes.
 #[sqlx::test(migrations = "../../migrations")]
@@ -535,6 +654,7 @@ async fn a_group_is_judged_before_the_claim(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_claim_is_judged_once_locked(pool: PgPool) {
     let c = cast(&pool).await;
+    let second = team_of(&pool, c.writer).await;
     for (what, from, to, visibility, want) in [
         ("narrowed", c.outside, c.outside, "group", None),
         (
@@ -566,6 +686,13 @@ async fn the_claim_is_judged_once_locked(pool: PgPool) {
             None,
         ),
         ("the writer's own, narrowed", c.home, c.home, "group", None),
+        (
+            "given to another team of the writer",
+            c.outside,
+            second,
+            "public",
+            None,
+        ),
     ] {
         let claim = claim_of(&pool, c.outsider, from, "public").await;
         let mut change = pool.begin().await.expect("begin");
@@ -687,83 +814,169 @@ async fn the_repository_files_for_a_team(pool: PgPool) {
     );
 }
 
-/// One person's text on one claim is one observation, named owner or not: a
-/// retry, the same text filed without the name before, and the same text filed
-/// without it after the named row carries that person's belief entry.
-#[sqlx::test(migrations = "../../migrations")]
-async fn one_persons_text_counts_once(pool: PgPool) {
-    let c = cast(&pool).await;
-    let frame = fixture::seed_frame(&pool, "554-once").await;
-    let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
-    let mut conn = session(&pool, c.writer).await;
-
-    let named = file(&mut conn, c.writer, claim, "one", Some(c.team))
-        .await
-        .expect("named");
-    let retry = file(&mut conn, c.writer, claim, "one", Some(c.team)).await;
-    assert!(is_duplicate(&retry), "a retry: {retry:?}");
+/// A belief entry of `agent` that cites `evidence`.
+async fn believe(conn: &mut PgConnection, agent: Uuid, claim: Uuid, frame: Uuid, evidence: Uuid) {
     MassFunctionRepository::store_for_evidence(
-        &mut conn,
+        conn,
         claim,
         frame,
-        Some(c.writer),
-        Some(named),
+        Some(agent),
+        Some(evidence),
         &serde_json::json!({"0": 0.5, "0,1": 0.5}),
         None,
         Some("auto_wire"),
         Some(1.0),
         None,
         "unknown",
-        Some(named),
+        Some(evidence),
     )
     .await
     .expect("the writer's BBA");
-    let unnamed = file(&mut conn, c.writer, claim, "one", None).await;
-    assert!(is_duplicate(&unnamed), "named, then not: {unnamed:?}");
-
-    file(&mut conn, c.writer, claim, "two", None)
-        .await
-        .expect("unnamed");
-    let named = file(&mut conn, c.writer, claim, "two", Some(c.team)).await;
-    assert!(is_duplicate(&named), "unnamed, then named: {named:?}");
-    assert_eq!(evidence_on(&pool, claim).await, 2);
-
-    // Another person's row is another observation.
-    let mut other = session(&pool, c.outsider).await;
-    file(&mut other, c.outsider, claim, "one", None)
-        .await
-        .expect("somebody else's");
 }
 
-/// The same, at once: the second filing waits for the first.
+/// The owners one person can file one text under, first and second.
+fn orders(c: &Cast, second: Uuid) -> Vec<(&'static str, Option<Uuid>, Option<Uuid>)> {
+    vec![
+        ("nothing, then a team", None, Some(c.team)),
+        ("a team, then nothing", Some(c.team), None),
+        ("a team twice", Some(c.team), Some(c.team)),
+        ("a team, then another", Some(c.team), Some(second)),
+        ("a team, then their own group", Some(c.team), Some(c.home)),
+        ("their own group, then a team", Some(c.home), Some(c.team)),
+    ]
+}
+
+/// One person's text on one claim is one observation, whatever owners it is
+/// filed under and whether or not a belief entry cites the first row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_persons_text_counts_once(pool: PgPool) {
+    let c = cast(&pool).await;
+    let second = team_of(&pool, c.writer).await;
+    let frame = fixture::seed_frame(&pool, "554-once").await;
+    let mut conn = session(&pool, c.writer).await;
+    for (what, first, then) in orders(&c, second) {
+        for entry in [false, true] {
+            let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
+            let id = file(&mut conn, c.writer, claim, what, first)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            if entry {
+                believe(&mut conn, c.writer, claim, frame, id).await;
+            }
+            let again = file(&mut conn, c.writer, claim, what, then).await;
+            assert!(is_duplicate(&again), "{what}, entry {entry}: {again:?}");
+            assert_eq!(evidence_on(&pool, claim).await, 1, "{what}, entry {entry}");
+            // The stored row keeps the owner it has.
+            assert_eq!(
+                tenancy(&pool, "evidence", id).await,
+                public(first.unwrap_or(c.home), true),
+                "{what}, entry {entry}"
+            );
+        }
+    }
+}
+
+/// The same at once: the second filing waits for the first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn two_filings_at_once_store_one_row(pool: PgPool) {
     let c = cast(&pool).await;
-    for (first, second) in [(None, Some(c.team)), (Some(c.team), Some(c.team))] {
-        let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
-        let mut a = session(&pool, c.writer).await;
-        let mut b = session(&pool, c.writer).await;
-        let mut tx = a.begin().await.expect("begin");
-        file(&mut tx, c.writer, claim, "at once", first)
-            .await
-            .expect("the first");
-        let writer = c.writer;
-        let mut late =
-            tokio::spawn(async move { file(&mut b, writer, claim, "at once", second).await });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(700), &mut late)
+    let second = team_of(&pool, c.writer).await;
+    let frame = fixture::seed_frame(&pool, "554-at-once").await;
+    for (what, first, then) in orders(&c, second) {
+        for entry in [false, true] {
+            let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
+            let mut a = session(&pool, c.writer).await;
+            let mut b = session(&pool, c.writer).await;
+            let mut tx = a.begin().await.expect("begin");
+            let id = file(&mut tx, c.writer, claim, what, first)
                 .await
-                .is_err(),
-            "the second waits"
-        );
-        tx.commit().await.expect("commit");
-        let late = tokio::time::timeout(Duration::from_secs(20), late)
-            .await
-            .expect("the second ends")
-            .expect("join");
-        assert!(is_duplicate(&late), "{late:?}");
-        assert_eq!(evidence_on(&pool, claim).await, 1);
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            if entry {
+                believe(&mut tx, c.writer, claim, frame, id).await;
+            }
+            let writer = c.writer;
+            let mut late =
+                tokio::spawn(async move { file(&mut b, writer, claim, what, then).await });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(700), &mut late)
+                    .await
+                    .is_err(),
+                "{what}: the second waits"
+            );
+            tx.commit().await.expect("commit");
+            let late = tokio::time::timeout(Duration::from_secs(20), late)
+                .await
+                .expect("the second ends")
+                .expect("join");
+            assert!(is_duplicate(&late), "{what}, entry {entry}: {late:?}");
+            assert_eq!(evidence_on(&pool, claim).await, 1, "{what}, entry {entry}");
+        }
     }
+}
+
+/// Two people who file one text are two observers when each row is their own,
+/// and one row of the team when both file it for the team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_has_one_row_for_one_text(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (colleague, own) = fixture::seed_agent_with_group(&pool, "554-colleague").await;
+    fixture::seed_membership(&pool, colleague, c.team, "writer").await;
+    let mut a = session(&pool, c.writer).await;
+    let mut b = session(&pool, colleague).await;
+
+    let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
+    file(&mut a, c.writer, claim, "seen", None)
+        .await
+        .expect("the first observer");
+    let id = file(&mut b, colleague, claim, "seen", None)
+        .await
+        .expect("the second observer");
+    assert_eq!(tenancy(&pool, "evidence", id).await, public(own, true));
+
+    let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
+    file(&mut a, c.writer, claim, "seen", Some(c.team))
+        .await
+        .expect("the team's row");
+    let again = file(&mut b, colleague, claim, "seen", Some(c.team)).await;
+    assert!(is_duplicate(&again), "{again:?}");
+    file(&mut b, colleague, claim, "seen", None)
+        .await
+        .expect("the colleague's own observation");
+}
+
+/// Who filed a row is read from the edge the filing wrote, not from an edge
+/// somebody adds between the same two later.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_edge_does_not_make_its_writer_the_filer(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (other, own) = fixture::seed_agent_with_group(&pool, "554-linker").await;
+    let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
+    let mut conn = session(&pool, c.writer).await;
+    let id = file(&mut conn, c.writer, claim, "seen", Some(c.team))
+        .await
+        .expect("the team's row");
+    let mut conn = session(&pool, other).await;
+    let links = EvidenceRepository::link_to_claims_signed_conn(
+        &mut conn,
+        None,
+        id,
+        &[claim],
+        EvidenceDirection::Refutes,
+    )
+    .await
+    .expect("another reading of the row");
+    let (created, writer): (bool, Option<Uuid>) = (
+        links[0].created,
+        sqlx::query_scalar("SELECT writer_group_id FROM edges WHERE id = $1")
+            .bind(links[0].edge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the edge"),
+    );
+    assert_eq!((created, writer), (true, Some(own)), "PREMISE");
+    file(&mut conn, other, claim, "seen", None)
+        .await
+        .expect("the linker's own observation");
 }
 
 /// Where the database does not honour the name, the call refuses instead of

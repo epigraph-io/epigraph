@@ -23,6 +23,12 @@
 //!   migration order), whose body inserts into `evidence` must also insert
 //!   into `edges`.
 //!
+//! * **An owner without a visibility.** An evidence INSERT that lists
+//!   `owner_group_id` and not `visibility` NAMES the row's owner (migration
+//!   554). `EvidenceRepository::insert_with_edge` is the one statement that
+//!   does, because it reads the owner back; every other statement lists both
+//!   columns or neither.
+//!
 //! # What it does not see
 //!
 //! An INSERT assembled from pieces, or through `EXECUTE format(..)`, or a
@@ -243,6 +249,107 @@ fn every_sql_evidence_writer_writes_the_claim_edge() {
         "these SQL functions INSERT evidence without its evidence -> claim edge \
          (backlog 2d60f619): {missing:?}"
     );
+}
+
+/// The column lists of the evidence INSERTs in `code`, lower case.
+fn evidence_insert_columns(code: &str) -> Vec<Vec<String>> {
+    let code: String = code
+        .to_ascii_lowercase()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(|l| l.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('\\', " ");
+    let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut found = Vec::new();
+    for rest in words.split("insert into ").skip(1) {
+        let rest = rest.strip_prefix("public.").unwrap_or(rest);
+        let Some(rest) = rest.strip_prefix("evidence") else {
+            continue;
+        };
+        if !rest.starts_with([' ', '(']) {
+            continue;
+        }
+        // No column list, or none that ends: an empty list, which the caller
+        // refuses.
+        let list = rest
+            .trim_start()
+            .strip_prefix('(')
+            .and_then(|r| r.split_once(')'))
+            .map_or("", |(list, _)| list);
+        found.push(
+            list.split(',')
+                .map(|c| c.trim().trim_matches('"').to_string())
+                .filter(|c| !c.is_empty())
+                .collect(),
+        );
+    }
+    found
+}
+
+fn names_an_owner(columns: &[String]) -> bool {
+    let has = |c: &str| columns.iter().any(|x| x == c);
+    has("owner_group_id") && !has("visibility")
+}
+
+#[test]
+fn one_statement_names_an_evidence_owner() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files);
+    let mut inserts = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+        if !rel.contains("/src/") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&f).expect("read source");
+        let code = src.split("#[cfg(test)]").next().unwrap_or("");
+        for columns in evidence_insert_columns(code) {
+            inserts.push((rel.clone(), columns));
+        }
+    }
+    for (name, (_, body)) in sql_function_bodies(&root.join("migrations")) {
+        for columns in evidence_insert_columns(&body) {
+            inserts.push((name.clone(), columns));
+        }
+    }
+    assert!(
+        inserts.len() >= 5,
+        "the scanner has stopped seeing the known writers: {inserts:#?}"
+    );
+    assert!(
+        inserts.iter().all(|(_, columns)| !columns.is_empty()),
+        "an evidence INSERT without a readable column list: {inserts:#?}"
+    );
+    let naming: Vec<&str> = inserts
+        .iter()
+        .filter(|(_, columns)| names_an_owner(columns))
+        .map(|(at, _)| at.as_str())
+        .collect();
+    assert_eq!(
+        naming,
+        ["crates/epigraph-db/src/repos/evidence.rs"],
+        "an evidence INSERT with `owner_group_id` and without `visibility` names the row's owner \
+         (migration 554). Go through `EvidenceRepository::create_for_owner`, which reads the \
+         owner back, or give both columns"
+    );
+}
+
+#[test]
+fn the_scanner_reads_an_inserts_columns() {
+    let names: Vec<bool> = evidence_insert_columns(
+        "INSERT INTO evidence (id, \\\n  owner_group_id) VALUES ($1, $2)\n\
+         // INSERT INTO evidence (owner_group_id)\n\
+         insert into public.evidence(id, owner_group_id, -- the pair\n visibility) SELECT\n\
+         INSERT INTO evidence_encryption (owner_group_id)\n\
+         INSERT INTO evidence\n (id)",
+    )
+    .iter()
+    .map(|c| names_an_owner(c))
+    .collect();
+    assert_eq!(names, [true, false, false]);
 }
 
 #[test]
