@@ -6046,8 +6046,8 @@ the commit that closes it. No block is open.
   `epigraph_app`: INSERT and UPDATE on `source_digest` only (255's ratchet holds the role to INSERT
   on every column but `licence`; the ingest walk sets the digest through
   `PaperRepository::set_source_digest_if_null`, whose UPDATE is guarded on `IS NULL` and reports a
-  different stored value instead of meeting the trigger). First writer wins on a PUBLIC row, as for
-  the fill-only title (246's `papers_update` admits any session there). Operator correction: as the
+  different stored value instead of meeting the trigger). First writer wins, as for
+  the fill-only title; since 543 only a writer of the row's owner group records one. Operator correction: as the
   migration login, disable the trigger, UPDATE, re-enable, in one transaction. Pinned by
   `epigraph-db/tests/papers_source_digest_377.rs` (the application role sets a NULL digest on its
   own paper, the same value is a no-op, another is reported and kept; PSD01 for a move or a clear
@@ -8560,6 +8560,22 @@ the commit that closes it. No block is open.
   before the binaries built with it, and replace every older binary in the same window. Policy DDL
   under `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on
   throwaway databases only.**
+
+- **543**: `papers_update_owner_writes` (backlog 9491240b). 246's `papers_update` policy with its
+  `WITH CHECK` on the groups the session WRITES, the rule `papers_insert` and `papers_delete_owner`
+  already have. `USING` stays on the groups it reads, because row security applies it to
+  `SELECT ... FOR UPDATE` too: a second team's ingest of a public document must find and lock the
+  shared row, and changes nothing in it. `PaperRepository::get_or_create_stored` fills a missing
+  title or journal, and `set_source_digest_if_null` records a digest, only where the session writes
+  the owner group; elsewhere they return the row as it is, still locked. A paper owned by the world
+  group has no writer but a maintenance session. The definers that write papers (255, 376, 406, 517)
+  keep the maintenance arm. Refuses (55000) over any policy but 246's. Pinned by
+  `epigraph-db/tests/papers_update_policy_543.rs` (each kind of session against each kind of paper,
+  the lock, the list of SQL functions that write papers, the undo) and
+  `epigraph-mcp/tests/paper_tenancy_app_role.rs`. Undo: `docs/runbooks/543-undo.sql` (idempotent),
+  BEFORE `246-undo.sql`. **Deploy order:** the binaries first or together; an older one's public
+  ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
+  databases only.**
 
 ## `-- no-transaction` migrations
 

@@ -1729,6 +1729,7 @@ async fn ingest_document_walk_reporting<H: IngestHost>(
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
+        source_digest_not_recorded: walk.source_digest_not_recorded,
         refused_root_attach: walk.refused_root_attach,
         waiting_candidates: walk.waiting_candidates,
         refused_source_links: walk.refused_source_links,
@@ -1821,7 +1822,7 @@ struct DocumentWalk {
     /// The document's readable rows in other scopes, and their warning.
     other_scope_copies: Vec<DocumentCopy>,
     other_scope_warning: Option<String>,
-    stored_title: String,
+    stored_title: Option<String>,
     doi: String,
     author_responses: Vec<IngestAuthorReport>,
     agent_id: Uuid,
@@ -1857,6 +1858,8 @@ struct DocumentWalk {
     /// The paper already recorded another source digest
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// The paper has no source digest and this walk may not give it one.
+    source_digest_not_recorded: bool,
     /// Plan `decomposes_to` edges the database refused and the walk skipped
     /// ([`write_claim_link`]).
     refused_root_attach: Vec<RefusedRootAttach>,
@@ -1892,25 +1895,35 @@ fn source_digest_of(extraction: &DocumentExtraction) -> Option<String> {
 
 /// Record a Tier-1 ingest's [`source_digest_of`] on its paper row, on the
 /// walk's transaction, when the row has none
-/// (`PaperRepository::set_source_digest_if_null`). A row that already records
+/// (`PaperRepository::set_source_digest_if_null`) and the author writes its
+/// owner group. A row that already records
 /// ANOTHER digest keeps it (set once) and the ingest goes on: the answer is
 /// the mismatch, for the response, and a WARN for the detached walk whose
-/// response nobody reads.
+/// response nobody reads. The flag beside it says that the row has no digest
+/// and, belonging to a group the author does not write, got none.
 async fn record_source_digest(
     conn: &mut sqlx::PgConnection,
     extraction: &DocumentExtraction,
     paper_id: Uuid,
     tool_name: &str,
-) -> Result<Option<SourceDigestMismatch>, ServiceError> {
+) -> Result<(Option<SourceDigestMismatch>, bool), ServiceError> {
     let Some(computed) = source_digest_of(extraction) else {
-        return Ok(None);
+        return Ok((None, false));
     };
     match PaperRepository::set_source_digest_if_null(conn, paper_id, &computed)
         .await
         .map_err(internal_error)?
     {
         epigraph_db::repos::SourceDigestSet::Set
-        | epigraph_db::repos::SourceDigestSet::Unchanged => Ok(None),
+        | epigraph_db::repos::SourceDigestSet::Unchanged => Ok((None, false)),
+        epigraph_db::repos::SourceDigestSet::NotWritable => {
+            tracing::info!(
+                paper = %paper_id,
+                "{tool_name}: the paper records no source digest and belongs to another group; \
+                 none is recorded"
+            );
+            Ok((None, true))
+        }
         epigraph_db::repos::SourceDigestSet::Mismatch { stored } => {
             tracing::warn!(
                 paper = %paper_id,
@@ -1919,7 +1932,7 @@ async fn record_source_digest(
                 "{tool_name}: the paper records another source digest; it keeps the first, \
                  and this ingest's text is not the one its digest commits to"
             );
-            Ok(Some(SourceDigestMismatch { stored, computed }))
+            Ok((Some(SourceDigestMismatch { stored, computed }), false))
         }
     }
 }
@@ -2219,12 +2232,13 @@ async fn walk_document(
     let paper_id = paper.id;
     // The source digest (migration 377), on this transaction, so a walk that
     // fails records none.
-    let source_digest_mismatch =
+    let (source_digest_mismatch, source_digest_not_recorded) =
         record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
     // The title the row HOLDS, for the response only (backlog 288801f8): the
     // upsert is fill-only, so a re-ingest under another title keeps the stored
-    // one. Evidence text and provenance keep the extraction's.
-    let stored_title = paper.title.unwrap_or_else(|| paper_title.clone());
+    // one. Evidence text and provenance keep the extraction's. `None`: the row
+    // has no title and belongs to a group the author does not write.
+    let stored_title = paper.title;
     // The source's recorded licence decides whether evidence may keep the
     // verbatim passage (backlog 8709d128). Read once, from the row, never
     // from the extraction.
@@ -3000,6 +3014,7 @@ async fn walk_document(
         edges_missing_factor,
         converged_atoms_retired,
         source_digest_mismatch,
+        source_digest_not_recorded,
         refused_root_attach,
         waiting_candidates,
         refused_source_links,
@@ -3719,6 +3734,7 @@ pub async fn spine_walk<H: IngestHost>(
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
+        source_digest_not_recorded: walk.source_digest_not_recorded,
         refused_root_attach: walk.refused_root_attach,
         waiting_candidates: walk.waiting_candidates,
         refused_source_links: walk.refused_source_links,
@@ -3865,7 +3881,8 @@ pub struct AuthorCandidate {
 #[derive(Debug, Serialize)]
 pub struct IngestDocumentSpineResponse {
     pub paper_id: String,
-    pub paper_title: String,
+    /// See `IngestDocumentResponse::paper_title`.
+    pub paper_title: Option<String>,
     pub doi: String,
     /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
     /// document carries no DOI — it is this document's identity, not a real DOI
@@ -3908,6 +3925,9 @@ pub struct IngestDocumentSpineResponse {
     /// See `IngestDocumentResponse::source_digest_mismatch`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// See `IngestDocumentResponse::source_digest_not_recorded`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub source_digest_not_recorded: bool,
     /// See `IngestDocumentResponse::refused_root_attach`: a spine walk writes
     /// only structural edges, so this is empty unless a structural node it
     /// converged on is another group's root.
@@ -3942,7 +3962,10 @@ pub struct SourceDigestMismatch {
 #[derive(Debug, Serialize)]
 pub struct IngestDocumentResponse {
     pub paper_id: String,
-    pub paper_title: String,
+    /// The title the paper holds after this ingest, which can be an earlier
+    /// ingest's. `null` when it holds none and belongs to a group the ingesting
+    /// agent does not write: this ingest then gave it no title.
+    pub paper_title: Option<String>,
     pub doi: String,
     /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
     /// document carries no DOI — it is this document's identity, not a real DOI
@@ -4040,11 +4063,19 @@ pub struct IngestDocumentResponse {
     /// the BLAKE3 of this ingest's text: the paper keeps the first digest
     /// (set once) and the ingest completed as usual. Absent for a Tier-2
     /// ingest, for a paper this ingest gave its first digest, for one that
-    /// already recorded the same digest, and for a chunked ingest
-    /// (`source.metadata.chapter_index`), whose text is one chunk of the
+    /// already recorded the same digest, for one that records none and gets
+    /// none from this ingest (`source_digest_not_recorded`), and for a chunked
+    /// ingest (`source.metadata.chapter_index`), whose text is one chunk of the
     /// document and is not recorded. A `wait: false` walk logs it instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// `true` only for a Tier-1 ingest of a paper that records no
+    /// `source_digest` and belongs to a group the ingesting agent does not
+    /// write: the ingest completed, the paper's fields are its owner's, and it
+    /// still records no digest. Absent otherwise. A `wait: false` walk logs it
+    /// instead.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub source_digest_not_recorded: bool,
     /// Plan `decomposes_to` edges this ingest did NOT write because the
     /// database refused them (`DCR01`, migration 407): the target is a claim
     /// this ingest converged on that is the ROOT of a tree (no public parent)
