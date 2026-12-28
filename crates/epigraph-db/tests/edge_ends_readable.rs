@@ -338,6 +338,33 @@ async fn the_application_role_is_shown_the_same_edges(pool: PgPool) {
     check_every_type(&pool, &c, &mut read).await;
 }
 
+/// A page of edges is not JIT-compiled: its estimated cost counts every arm of
+/// the end checks and says nothing about the time it takes. A `ScopedPool`
+/// session keeps JIT off, also after its connection was released and reused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_scoped_pool_session_runs_with_jit_off(pool: PgPool) {
+    sqlx::query(
+        "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET jit = on', current_database()); END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("JIT on by default in this database");
+    let url = database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let c = cast(&pool).await;
+    for checkout in 0..2 {
+        let mut conn = scoped.read_as(&c.viewer).await.expect("read_as");
+        let jit: String = sqlx::query_scalar("SHOW jit")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("SHOW jit");
+        assert_eq!(jit, "off", "checkout {checkout}");
+    }
+}
+
 /// The types above are the ones the database gives a tenancy: every type
 /// `epigraph_node_tenancy` reads, and `trace`, whose table carries the columns.
 /// A type added there needs an arm in the edge reads and a row in `NODES`.
