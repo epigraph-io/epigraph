@@ -233,6 +233,7 @@ function | epigraph_experiment_result_inherit_tenancy() | owner=epigraph_mainten
 function | epigraph_experiment_results_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=78809ac7e87daa73a9bda17390968093 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_experiment_row_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=9d83f71f67982cfb3a4fbd7c057a3284 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_family_of_person_is_live(p_person uuid, p_client uuid, p_family uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=90bced1cca14ccb614658904bd5d23a1 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_follower_edges_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=11bcb6ad6f8cde005b53093e2911f820 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_foreign_aggregate_audit(p_claim uuid, p_owner uuid, p_action text, p_before jsonb, p_after jsonb) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=d2b678b8b0b26c24dba5764a74dbd1de | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_foreign_aggregate_target(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=74e09f0fe4898adc0b39835406e64e53 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_foreign_belief_cache(p_claim uuid, p_belief double precision, p_plausibility double precision, p_mass_on_empty double precision, p_pignistic_prob double precision, p_mass_on_missing double precision, p_belief_frame_id uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=8d0e45eec54fec8febdb909ad2cbddac | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -1450,6 +1451,7 @@ grant | function | epigraph_experiment_inherit_tenancy() | epigraph_maintenance 
 grant | function | epigraph_experiment_result_inherit_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_experiment_results_follow() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_family_of_person_is_live(p_person uuid, p_client uuid, p_family uuid) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_follower_edges_follow() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_foreign_aggregate_audit(p_claim uuid, p_owner uuid, p_action text, p_before jsonb, p_after jsonb) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_foreign_aggregate_target(p_claim uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_foreign_belief_cache(p_claim uuid, p_belief double precision, p_plausibility double precision, p_mass_on_empty double precision, p_pignistic_prob double precision, p_mass_on_missing double precision, p_belief_frame_id uuid) | epigraph_app | EXECUTE

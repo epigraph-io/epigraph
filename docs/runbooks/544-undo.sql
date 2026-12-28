@@ -1,6 +1,6 @@
 -- Undo migration 544 (link_ends_are_locked): restore 482's `epigraph_edges_tenancy()`
 -- byte for byte and the row lock of 237's `epigraph_workflow_lock_readable` and
--- `epigraph_workflow_record_outcome`, and drop the triggers and the three functions
+-- `epigraph_workflow_record_outcome`, and drop the triggers and the four functions
 -- 544 added.
 --
 -- ORDER: AFTER 545-undo.sql (this refuses while 545's lock functions stand), BEFORE
@@ -156,6 +156,10 @@ END $$;
 
 DROP TRIGGER IF EXISTS edges_tenancy_no_widening ON public.edges;
 DROP TRIGGER IF EXISTS edges_ends_exist ON public.edges;
+DROP TRIGGER IF EXISTS experiments_edges_follow ON public.experiments;
+DROP TRIGGER IF EXISTS experiment_results_edges_follow ON public.experiment_results;
+DROP TRIGGER IF EXISTS analyses_edges_follow ON public.analyses;
+DROP FUNCTION IF EXISTS public.epigraph_follower_edges_follow();
 DO $$
 DECLARE t text;
 BEGIN

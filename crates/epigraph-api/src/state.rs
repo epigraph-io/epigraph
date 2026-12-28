@@ -1631,6 +1631,9 @@ const TENANCY_TRIGGERS_544: &[(&str, &str)] = &[
     ("papers", "zz_waits_for_links"),
     ("perspectives", "zz_waits_for_links"),
     ("workflows", "zz_waits_for_links"),
+    ("experiments", "experiments_edges_follow"),
+    ("experiment_results", "experiment_results_edges_follow"),
+    ("analyses", "analyses_edges_follow"),
     ("edges", "edges_ends_exist"),
     ("edges", "edges_tenancy_no_widening"),
 ];
@@ -1642,6 +1645,7 @@ const MIGRATION_544_MARKERS: &[&str] = &[
     "epigraph_lock_edge_ends",
     "epigraph_audience_change_waits_for_links",
     "epigraph_edges_no_widening",
+    "epigraph_follower_edges_follow",
 ];
 
 /// The tenancy triggers **migration 426** (backlog 75d6dd3c) adds, as

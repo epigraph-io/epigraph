@@ -59,6 +59,10 @@
 --
 -- A re-point locks both ends the link has afterwards.
 --
+-- THE LINKS OF AN EXPERIMENT, A RESULT OR AN ANALYSIS. These follow a claim (426, 472),
+-- and a claim that is taken back met only its own links and its evidence's again. A
+-- trigger on the three tables now does it for theirs (`epigraph_follower_edges_follow`).
+--
 -- ===================================================================
 -- 2. TWO REFUSALS
 -- ===================================================================
@@ -372,7 +376,87 @@ CREATE TRIGGER edges_tenancy_no_widening
     EXECUTE FUNCTION public.epigraph_edges_no_widening();
 
 -- ===================================================================
--- D. OWNERSHIP AND GRANTS
+-- D. THE LINKS OF WHAT FOLLOWS A CLAIM
+-- ===================================================================
+-- An experiment, its results (426) and an analysis (472) read as their claim does and
+-- change with it. When one of them is made private, or changes its group, its links are
+-- met again, as those of a paper are (406, 475). Like those it only narrows.
+CREATE FUNCTION public.epigraph_follower_edges_follow()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NOT public.epigraph_definer_bypass() THEN
+        RAISE EXCEPTION 'epigraph tenancy: a follower''s edge re-meet requires a '
+                        'maintenance-role owner; refusing to run RLS-filtered'
+              USING ERRCODE = '42501';
+    END IF;
+    UPDATE public.edges e
+       SET owner_group_id    = m.g,
+           visibility        = m.v,
+           co_owner_group_id = m.co
+      FROM (
+        SELECT mm.id, d.g, mm.v, d.co
+          FROM (
+        SELECT DISTINCT e2.id, e2.dg, e2.dco,
+               CASE WHEN s.v = 'public' AND t.v = 'public'
+                         THEN '00000000-0000-0000-0000-000000000000'::uuid
+                    WHEN s.v = 'public' THEN t.g
+                    WHEN t.v = 'public' THEN s.g
+                    ELSE s.g END AS g,
+               CASE WHEN s.v = 'public' AND t.v = 'public'
+                         THEN 'public'::character varying(16)
+                    ELSE 'group'::character varying(16) END AS v,
+               CASE WHEN s.v = 'group' AND t.v = 'group' AND s.g <> t.g
+                         THEN t.g
+                    ELSE NULL END AS co
+          FROM (SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM public.edges x
+                 WHERE x.source_id = NEW.id AND x.source_type = TG_ARGV[0]
+                UNION
+                SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM public.edges x
+                 WHERE x.target_id = NEW.id AND x.target_type = TG_ARGV[0]) e2
+          -- LIMIT 1: each function is estimated at 1000 rows (470, section A).
+          CROSS JOIN LATERAL (
+            SELECT n.g, n.v
+              FROM public.epigraph_node_tenancy(e2.source_id, e2.source_type) n LIMIT 1) s
+          CROSS JOIN LATERAL (
+            SELECT n.g, n.v
+              FROM public.epigraph_node_tenancy(e2.target_id, e2.target_type) n LIMIT 1) t
+          ) mm
+          CROSS JOIN LATERAL (
+            SELECT k.g, k.co
+              FROM public.epigraph_edge_declared_meet(mm.dg, mm.dco, mm.v, mm.g, mm.co) k
+             LIMIT 1) d
+      ) m
+     WHERE e.id = m.id
+       AND m.g IS NOT NULL
+       AND m.v = 'group'
+       AND (e.owner_group_id, e.visibility, e.co_owner_group_id)
+           IS DISTINCT FROM (m.g, m.v, m.co);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER experiments_edges_follow
+    AFTER UPDATE OF owner_group_id, visibility ON public.experiments
+    FOR EACH ROW WHEN ((OLD.owner_group_id, OLD.visibility)
+                       IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
+    EXECUTE FUNCTION public.epigraph_follower_edges_follow('experiment');
+CREATE TRIGGER experiment_results_edges_follow
+    AFTER UPDATE OF owner_group_id, visibility ON public.experiment_results
+    FOR EACH ROW WHEN ((OLD.owner_group_id, OLD.visibility)
+                       IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
+    EXECUTE FUNCTION public.epigraph_follower_edges_follow('experiment_result');
+CREATE TRIGGER analyses_edges_follow
+    AFTER UPDATE OF owner_group_id, visibility ON public.analyses
+    FOR EACH ROW WHEN ((OLD.owner_group_id, OLD.visibility)
+                       IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility))
+    EXECUTE FUNCTION public.epigraph_follower_edges_follow('analysis');
+
+-- ===================================================================
+-- E. OWNERSHIP AND GRANTS
 -- ===================================================================
 DO $$
 DECLARE f text;
@@ -381,7 +465,8 @@ BEGIN
         FOREACH f IN ARRAY ARRAY[
         'public.epigraph_lock_edge_ends(uuid, text, uuid, text)',
         'public.epigraph_audience_change_waits_for_links()',
-        'public.epigraph_edges_no_widening()'] LOOP
+        'public.epigraph_edges_no_widening()',
+        'public.epigraph_follower_edges_follow()'] LOOP
             EXECUTE format('ALTER FUNCTION %s OWNER TO epigraph_maintenance', f);
         END LOOP;
     ELSE
@@ -391,7 +476,8 @@ BEGIN
     FOREACH f IN ARRAY ARRAY[
         'public.epigraph_lock_edge_ends(uuid, text, uuid, text)',
         'public.epigraph_audience_change_waits_for_links()',
-        'public.epigraph_edges_no_widening()'] LOOP
+        'public.epigraph_edges_no_widening()',
+        'public.epigraph_follower_edges_follow()'] LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
     END LOOP;
 END $$;

@@ -3596,6 +3596,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // privatization batch, as 237's lock does for a plan edit. Refuses an elevated
     // session (WFO01); returns nothing.
     ("epigraph_lock_workflows_for_audience_change", 545),
+    // 544: the links of an experiment, a result or an analysis re-met when it
+    // follows its claim (406's rule for a paper). Refuses (42501, loud) unless
+    // its owner reads every row.
+    ("epigraph_follower_edges_follow", 544),
     // 545: the links a take-back judges by, read before it waits. Refuses
     // (42501, loud) unless its owner reads every row.
     ("epigraph_links_before_take_back", 545),
@@ -7960,6 +7964,8 @@ mod definer_register_tests {
         "epigraph_community_member_clear_folds",
         // 544: the lock of a change of a row's audience against its links.
         "epigraph_audience_change_waits_for_links",
+        // 544: the links of what follows a claim, re-met on its re-tenant.
+        "epigraph_follower_edges_follow",
         // 542: no matcher words about a sealed claim.
         "epigraph_match_candidate_sealed_words",
     ];

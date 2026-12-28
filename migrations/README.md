@@ -8572,7 +8572,9 @@ the commit that closes it. No block is open.
   entry of the lock table for each). The lock adds about 0.3 ms to a link (2.6 ms without it) and no lock
   table entry. `edges_tenancy_no_widening` refuses an application session's UPDATE that makes a private link
   public (`TEN11`, 42501); `epigraph_edges_tenancy` refuses an INSERT of a link stated private between
-  public ends that names no group (`TEN12`, 23514). `edges_ends_exist` runs 530's check before
+  public ends that names no group (`TEN12`, 23514). `epigraph_follower_edges_follow` meets the links of an
+  experiment, a result or an analysis again when it follows its claim (426, 472) to a narrower audience, as
+  406 does for a paper. `edges_ends_exist` runs 530's check before
   `edges_tenancy`, so a hidden end is answered as a missing one before anything is locked. **Lock order of a
   link writer:** its advisory locks, then this lock (inside the INSERT: workflows, claims, other ends), then
   the claim rows it writes. A plan edit holds the plan's row while it waits for a step's lineage key, which
