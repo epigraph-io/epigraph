@@ -1952,6 +1952,8 @@ async fn run_batch(
 pub struct RunReport {
     /// Claims whose belief follows the batches, counted per batch.
     pub beliefs_refolded: usize,
+    /// What of that the maintenance replay has to do.
+    pub beliefs_left: super::BeliefsLeft,
     pub requested: usize,
     pub eligible: usize,
     pub already: usize,
@@ -2427,7 +2429,8 @@ pub async fn run(
                     b.claims_moved
                 )?;
                 if opts.apply {
-                    super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                    let left = super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                    report.beliefs_left.add(left);
                 }
             }
             Err(e) => {
@@ -2492,6 +2495,7 @@ pub async fn run(
         if opts.apply { "refolded" } else { "to refold" },
         report.beliefs_refolded
     )?;
+    report.beliefs_left.write(out)?;
     writeln!(
         out,
         "  co-owned edges: {} (an edge whose other end is not in the target)",
@@ -3406,7 +3410,8 @@ pub async fn reverse_manifest(
                 report.clustering_followed += o.clustering_followed;
                 report.beliefs_refolded += o.beliefs.to_refold;
                 if opts.apply {
-                    super::follow_beliefs(conn, rc.viewer, o.beliefs, out).await?;
+                    let left = super::follow_beliefs(conn, rc.viewer, o.beliefs, out).await?;
+                    report.beliefs_left.add(left);
                 }
                 for e in &o.settled_ids {
                     still_deferred.remove(e);

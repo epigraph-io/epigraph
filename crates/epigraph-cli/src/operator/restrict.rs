@@ -133,7 +133,8 @@
 //! count now is refolded in transactions of its own, which lock no table
 //! (`epigraph_engine::visibility_act`, "The operator commands"); a public claim
 //! stops counting a restricted one. The batch records which claims those are, so
-//! the maintenance replay does what a run cannot finish (`BELIEFS-LEFT`). The
+//! the maintenance replay does what a run cannot finish (`BELIEFS-LEFT`; with
+//! `BELIEFS-CHECK` all is refolded and only a second look is open). The
 //! reversal refolds them the other way, and claims it gives back to readers in
 //! its own transaction, where they show something those may not be served. The
 //! census does not cover these writes: they are made after it, and touch the
@@ -1604,6 +1605,8 @@ async fn run_batch(
 pub struct RunReport {
     /// Claims whose belief follows the batches, counted per batch.
     pub beliefs_refolded: usize,
+    /// What of that the maintenance replay has to do.
+    pub beliefs_left: super::BeliefsLeft,
     pub requested: usize,
     pub eligible: usize,
     pub already: usize,
@@ -1941,7 +1944,8 @@ pub async fn run(
                     b.claims_moved
                 )?;
                 if opts.apply {
-                    super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                    let left = super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                    report.beliefs_left.add(left);
                 }
             }
             Err(e) => {
@@ -1978,6 +1982,7 @@ pub async fn run(
         if opts.apply { "refolded" } else { "to refold" },
         report.beliefs_refolded
     )?;
+    report.beliefs_left.write(out)?;
     writeln!(out, "  manifest row records: {}", report.manifest_rows)?;
     writeln!(
         out,
@@ -2703,7 +2708,8 @@ pub async fn reverse_manifest(
                     o.edges_deferred
                 )?;
                 if opts.apply {
-                    super::follow_beliefs(conn, viewer, o.beliefs, out).await?;
+                    let left = super::follow_beliefs(conn, viewer, o.beliefs, out).await?;
+                    report.beliefs_left.add(left);
                 }
                 audited |= o.audit_written;
                 report.claims_restored += o.claims_restored;
