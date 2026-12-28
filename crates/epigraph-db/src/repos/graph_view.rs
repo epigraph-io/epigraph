@@ -1409,11 +1409,13 @@ impl GraphViewRepository {
     /// viewer cannot read is a cardinality oracle (`F-atom-count-cardinality`'s
     /// shape).
     ///
-    /// The compound endpoints are NOT claims-filtered here, and the predicates
-    /// on the member arm of `nbhd_compounds` are not observable through the
-    /// handler: it keeps only edges whose endpoints survived the node
-    /// projection. They are kept so this classification matches that
-    /// projection's without leaning on that filter.
+    /// The compounds are the readable ones of that projection's nodes, so every
+    /// link joins two served nodes.
+    ///
+    /// The links grow with the square of the compounds under one parent, so at
+    /// most `limit` are returned, those with the highest count first. Ask for
+    /// one more than the answer may hold to learn whether it was cut: only
+    /// readable compounds, atoms and ancestors enter the order and the cut.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1422,6 +1424,7 @@ impl GraphViewRepository {
         executor: E,
         viewer: &Viewer,
         neighborhood_id: Uuid,
+        limit: i64,
     ) -> Result<Vec<StructuralEdgeRow>, DbError> {
         let sql = viewer.splice(
             r#"
@@ -1432,13 +1435,14 @@ impl GraphViewRepository {
                 WHERE m.neighborhood_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:ac} */
             ),
             parent_of_atom AS (
-                -- For each atom in the neighborhood: its parent compounds
+                -- For each atom in the neighborhood: its readable parent compounds
                 SELECT d.source_id AS parent_id, d.target_id AS atom_id
                 FROM edges d
                 JOIN atoms a ON a.claim_id = d.target_id
+                JOIN claims pc ON pc.id = d.source_id
                 WHERE d.relationship = 'decomposes_to'
                   AND (d.valid_to IS NULL OR d.valid_to > now())
-                  /* {EDGE_VISIBILITY:d} */
+                  /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:pc} */
             ),
             nbhd_compounds AS (
                 SELECT parent_id AS id FROM parent_of_atom
@@ -1463,31 +1467,41 @@ impl GraphViewRepository {
                   ON p1.atom_id = p2.atom_id AND p1.parent_id < p2.parent_id
                 GROUP BY 1, 2, 3
             ),
+            ancestor_of AS MATERIALIZED (
+                -- Each compound's decomposes_to ancestors. Pairs are formed
+                -- within one ancestor, never over all compounds.
+                SELECT DISTINCT nc.id, pa.source_id AS ancestor_id
+                FROM nbhd_compounds nc
+                JOIN edges pa ON pa.target_id = nc.id AND pa.relationship = 'decomposes_to'
+                JOIN claims anc ON anc.id = pa.source_id
+                WHERE (pa.valid_to IS NULL OR pa.valid_to > now())
+                  /* {EDGE_VISIBILITY:pa} */ /* {VISIBILITY:anc} */
+            ),
             shared_ancestor_pairs AS (
-                -- Compounds A,B in the neighborhood with a common decomposes_to ancestor
+                -- Compounds A,B in the neighborhood with a common ancestor
                 SELECT
-                    LEAST(c1.id, c2.id)    AS source,
-                    GREATEST(c1.id, c2.id) AS target,
+                    a1.id                   AS source,
+                    a2.id                   AS target,
                     'shared_ancestor'::text AS kind,
-                    COUNT(DISTINCT pa1.source_id)::bigint AS atom_count
-                FROM nbhd_compounds c1
-                JOIN nbhd_compounds c2 ON c1.id < c2.id
-                JOIN edges pa1 ON pa1.target_id = c1.id AND pa1.relationship = 'decomposes_to'
-                JOIN edges pa2 ON pa2.target_id = c2.id AND pa2.relationship = 'decomposes_to'
-                              AND pa1.source_id = pa2.source_id
-                JOIN claims anc ON anc.id = pa1.source_id
-                WHERE (pa1.valid_to IS NULL OR pa1.valid_to > now())
-                  AND (pa2.valid_to IS NULL OR pa2.valid_to > now())
-                  /* {EDGE_VISIBILITY:pa1} */ /* {EDGE_VISIBILITY:pa2} */ /* {VISIBILITY:anc} */
+                    COUNT(*)::bigint        AS atom_count
+                FROM ancestor_of a1
+                JOIN ancestor_of a2
+                  ON a2.ancestor_id = a1.ancestor_id AND a1.id < a2.id
                 GROUP BY 1, 2, 3
             )
-            SELECT * FROM shared_atom_pairs
-            UNION ALL
-            SELECT * FROM shared_ancestor_pairs
+            SELECT * FROM (
+                SELECT * FROM shared_atom_pairs
+                UNION ALL
+                SELECT * FROM shared_ancestor_pairs
+            ) links
+            ORDER BY atom_count DESC, kind DESC, source, target
+            LIMIT $2
             "#,
-            2,
+            3,
         );
-        let mut q = sqlx::query_as::<_, StructuralEdgeRow>(&sql).bind(neighborhood_id);
+        let mut q = sqlx::query_as::<_, StructuralEdgeRow>(&sql)
+            .bind(neighborhood_id)
+            .bind(limit);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

@@ -478,6 +478,90 @@ async fn a_frame_id_is_served_only_to_a_viewer_who_can_read_the_frame(pool: PgPo
     }
 }
 
+// ── structural links ──
+
+type Link = (Uuid, Uuid, String, i64);
+
+async fn links(pool: &PgPool, c: &Cast, run: &Run, limit: i64) -> Vec<Link> {
+    GraphViewRepository::neighborhood_structural_edges(pool, &c.viewer, run.neighborhood_id, limit)
+        .await
+        .expect("neighborhood_structural_edges")
+        .into_iter()
+        .map(|l| (l.source, l.target, l.kind, l.atom_count))
+        .collect()
+}
+
+fn link(a: Uuid, b: Uuid, kind: &str, count: i64) -> Link {
+    (a.min(b), a.max(b), kind.to_string(), count)
+}
+
+/// Links are cut at `limit`, highest count first, atoms before ancestors at the
+/// same count; each distinct common ancestor counts once however many edges
+/// store it. A compound or an ancestor the viewer cannot read makes no link, so
+/// it neither takes a place under the limit nor raises a count.
+#[sqlx::test(migrations = "../../migrations")]
+async fn structural_links_are_cut_by_count_over_readable_claims(pool: PgPool) {
+    let c = cast(&pool, "ev-links").await;
+    let run = seed_run(&pool).await;
+    // Compounds p, q, r, each with an atom of its own. p and q have two common
+    // readable parents, one of them stored twice, and one the viewer cannot
+    // read; q and r have one common parent, and share an atom.
+    let mut compounds = Vec::new();
+    let mut atoms = Vec::new();
+    for name in ["p", "q", "r"] {
+        let compound = claim(&pool, &c, &format!("ev links compound {name}")).await;
+        let atom = claim(&pool, &c, &format!("ev links atom {name}")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        join_neighborhood(&pool, &run, atom).await;
+        compounds.push(compound);
+        atoms.push(atom);
+    }
+    let [p, q, r] = compounds[..] else {
+        unreachable!("three compounds")
+    };
+    public_edge(&pool, r, atoms[1], "decomposes_to").await;
+    let private = seed_group_claim(
+        &pool,
+        c.stranger,
+        c.stranger_group,
+        "ev links hidden parent",
+    )
+    .await;
+    for (parent, children) in [
+        (claim(&pool, &c, "ev links parent 1").await, vec![p, q, q]),
+        (claim(&pool, &c, "ev links parent 2").await, vec![p, q]),
+        (claim(&pool, &c, "ev links parent 3").await, vec![q, r]),
+        (private, vec![p, q, r]),
+    ] {
+        for child in children {
+            public_edge(&pool, parent, child, "decomposes_to").await;
+        }
+    }
+    // A compound the viewer cannot read, over all three atoms and beside p.
+    let unread = seed_group_claim(&pool, c.stranger, c.stranger_group, "ev links hidden").await;
+    for atom in &atoms {
+        public_edge(&pool, unread, *atom, "decomposes_to").await;
+        public_edge(&pool, compounds[0], *atom, "decomposes_to").await;
+    }
+
+    let all = [
+        link(p, q, "shared_ancestor", 2),
+        link(p, r, "shared_atom", 2),
+        link(q, r, "shared_atom", 1),
+        link(p, q, "shared_atom", 1),
+        link(q, r, "shared_ancestor", 1),
+    ];
+    let mut want = all.to_vec();
+    want.sort_by(|a, b| (-a.3, &b.2, a.0, a.1).cmp(&(-b.3, &a.2, b.0, b.1)));
+    for limit in [1usize, 3, 5, 100] {
+        assert_eq!(
+            links(&pool, &c, &run, limit as i64).await,
+            want[..limit.min(want.len())],
+            "limit {limit}"
+        );
+    }
+}
+
 // ── neighborhood_compound_nodes ──
 
 /// A compound whose only `decomposes_to` edge is hidden is not a compound to
