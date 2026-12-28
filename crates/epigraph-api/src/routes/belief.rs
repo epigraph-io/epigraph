@@ -2032,6 +2032,16 @@ pub async fn submit_evidence(
         }
     }
 
+    // 5a'''. A sealed claim takes no words of the caller's own: 409
+    //         `claim_sealed` for a type outside the calibration's list.
+    epigraph_engine::sealed_bba::refuse_unlisted_words_on_sealed_claim(
+        &mut tx,
+        request.claim_id,
+        stored_evidence_type.as_deref(),
+        "unknown",
+    )
+    .await?;
+
     // 5b. Store the individual BBA (with optional perspective).
     //     The masses are the reliability-discounted ones (step 4), which the
     //     REST readers of `'discount'` rows (`get_pignistic`, 18b's velocity

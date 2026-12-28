@@ -14,7 +14,9 @@
 //!   repeated, and is kept in no table; a seal that commits while the call
 //!   waits is seen;
 //! * the BBA is retracted like any other;
-//! * an open claim still needs `evidence_data`.
+//! * an open claim still needs `evidence_data`;
+//! * `submit_ds_evidence` on a sealed claim takes an `evidence_type` and a
+//!   `locality_tag` from their fixed lists only.
 //!
 //! # Verified to fail
 //!
@@ -37,7 +39,8 @@ use epigraph_db::Viewer;
 use epigraph_mcp::errors::McpError;
 use epigraph_mcp::tools::bba_retract::{retract_bba, RetractBbaParams};
 use epigraph_mcp::tools::claims::update_with_evidence;
-use epigraph_mcp::types::UpdateWithEvidenceParams;
+use epigraph_mcp::tools::ds::submit_ds_evidence;
+use epigraph_mcp::types::{SubmitDsEvidenceParams, UpdateWithEvidenceParams};
 use epigraph_mcp::EpiGraphMcpFull;
 use rmcp::model::ErrorCode;
 use serde_json::{json, Value};
@@ -592,6 +595,66 @@ async fn evidence_without_text_is_retracted_by_its_bba(pool: PgPool) {
         (back.3.expect("betp") - first.3.expect("betp")).abs() < 1e-9,
         "{back:?} against {first:?}"
     );
+}
+
+/// `submit_ds_evidence` stores both strings readable beside the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submitted_bba_on_a_sealed_claim_carries_no_word(pool: PgPool) {
+    let w = world(&pool).await;
+    let auth = token(w.human, WRITES);
+    let viewer = Viewer::resolve(&pool, w.human).await.expect("viewer");
+    let frame: Uuid = sqlx::query_scalar("SELECT id FROM frames WHERE name = 'binary_truth'")
+        .fetch_optional(&pool)
+        .await
+        .expect("frames")
+        .unwrap_or_else(Uuid::new_v4);
+    sqlx::query(
+        "INSERT INTO frames (id, name, hypotheses) \
+         VALUES ($1, 'binary_truth', ARRAY['TRUE','FALSE']::text[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(frame)
+    .execute(&pool)
+    .await
+    .expect("the binary frame");
+    let submit = |claim: Uuid, kind: &str, tag: &str| {
+        let params: SubmitDsEvidenceParams = serde_json::from_value(json!({
+            "claim_id": claim.to_string(),
+            "frame_id": frame.to_string(),
+            "hypothesis_index": 0,
+            "masses": { "0": 0.6, "0,1": 0.4 },
+            "evidence_type": kind,
+            "locality_tag": tag,
+        }))
+        .expect("params");
+        submit_ds_evidence(&w.server, &viewer, params, Some(&auth))
+    };
+    let before = rows(&pool, w.sealed).await;
+    for (kind, tag, field) in [
+        (WORD, "cross", "evidence_type"),
+        ("empirical", WORD, "locality_tag"),
+        ("empirical", "intra tribromide", "locality_tag"),
+    ] {
+        let err = submit(w.sealed, kind, tag)
+            .await
+            .expect_err("a word of the caller's own");
+        assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+        assert_eq!(err.data.as_ref().expect("data")["code"], "claim_sealed");
+        assert!(
+            err.message
+                .contains(&format!("{field} must be a listed value")),
+            "{err:?}"
+        );
+        assert!(!err.message.contains(WORD), "{err:?}");
+        assert_eq!(rows(&pool, w.sealed).await, before);
+        assert_eq!(tables_with_word(&pool).await, Vec::<String>::new());
+    }
+    submit(w.sealed, "empirical", "intra_self_cite")
+        .await
+        .expect("listed values");
+    submit(w.open, WORD, WORD)
+        .await
+        .expect("CONTROL: an open claim keeps any key");
+    assert_eq!(tables_with_word(&pool).await, vec!["mass_functions"]);
 }
 
 /// Text stays required where there is no seal.

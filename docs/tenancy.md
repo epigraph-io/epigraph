@@ -2993,6 +2993,12 @@ plaintext is one `pg_dump` away.
   moves the claim's truth value and belief as on an open claim, for the same
   callers. It writes a BBA and no evidence row. With `evidence_data`,
   `source_url` or `labels` it is refused (`EVS01`) and writes nothing.
+- **A belief input on a sealed claim carries no words of the caller's own.** MCP
+  `submit_ds_evidence`, `POST /api/v1/frames/:id/evidence` and
+  `POST /api/v1/claims/:id/assess` take, on a sealed claim, only an
+  `evidence_type` the calibration lists (or an alias of one) and, where the call
+  has one, a `locality_tag` of the fixed vocabulary. Any other value is refused
+  with `claim_sealed` and writes nothing. An open claim keeps any key.
 - **The audit record of an earlier admin edit is not scrubbed.** An edit on the
   audited `claims:admin` path writes a `claims.admin_write` row to
   `security_events` with the claim's labels and properties before and after it. A

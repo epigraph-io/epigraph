@@ -1353,6 +1353,13 @@ write and recomputable, and truth_value is never moved by a non-owner.
 
 ## submit_ds_evidence
 
+**A sealed claim.** `evidence_type` and `locality_tag` are stored readable, so
+on a sealed claim each must be a listed value (a key or alias of the
+calibration's evidence type weights; `cross`, `intra`,
+`intra_methodological_overlap`, `intra_self_cite` or `unknown`). Any other value
+is refused: `INVALID_REQUEST`, `data.code="claim_sealed"`, nothing written. The
+call moves the claim's cached belief and not its `truth_value`, as on any claim.
+
 **The replaced BBA.** `list_claim_bbas` (HTTP: `GET /api/v1/claims/:id/bbas`)
 lists the BBAs you may read on a claim and frame with the key each one holds,
 so read it before you choose a `perspective_id`. When `write_outcome` is
