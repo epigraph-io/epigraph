@@ -5078,8 +5078,8 @@ restart.
   body field) first refuses an author the caller may not name, with the claims trigger's own
   codes (`AgentRepository::author_naming`; `OPL02` for another human's agent, before any team is
   read), so the refusals cannot list another human's agent's teams on an armed database. Not
-  changed: 081's privatization triggers still count raw admin rows (the API and job checks now
-  refuse a lapsed admin first). Pinned by `epigraph-db/tests/membership_definers_bound.rs` (the
+  changed: 081's privatization triggers (the API and job checks
+  refuse a lapsed admin first; 541 moves the triggers onto the same roster). Pinned by `epigraph-db/tests/membership_definers_bound.rs` (the
   operator arm, 209 on the app role, the viewer resolve and the visibility resolution on the
   app role, the lapsed admin's predicate, re-key mark and privatization checks, the undo and
   the precondition), `live_memberships_principal_bound.rs` (the flipped residual test, the
@@ -8491,6 +8491,17 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`, which compares the locks both sides take.
   Undo: `docs/runbooks/527-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
   order:** after 272; none against the binaries. **Validated on throwaway databases only.**
+
+- **541**: `privatization_guards_count_live_admins` (follow-up audit row 4). 081's two guards on
+  `privatization_plans` (`epigraph_privatization_plan_guard`, `epigraph_privatization_approver_guard`)
+  read 273's `epigraph_group_live_roster(target_group_id)`, the roster the API route and the dispatch
+  check read, so an admin row that is still stored but has lapsed counts for neither the two other
+  admins nor the approver. The roster is a subset of the rows read before, so nobody gains a right.
+  Every other check, its order, the texts, the codes, the owners and the grants are unchanged; the
+  `search_path` is `pg_catalog, pg_temp`. Refuses (55000) over any bodies but 081's. Pinned by
+  `epigraph-db/tests/privatization_live_admins.rs`. Undo: `docs/runbooks/541-undo.sql` (md5-guarded,
+  idempotent), BEFORE `273-undo.sql` and `271-undo.sql`. **Deploy order:** after 271 and 273; none
+  against the binaries. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

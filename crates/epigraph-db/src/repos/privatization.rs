@@ -2021,7 +2021,8 @@ impl PrivatizationRepository {
     /// How many distinct authors would lose read access to their OWN claims.
     ///
     /// An author loses access when a claim they wrote moves into a group they
-    /// are not a live member of. This drives the dual-control acknowledgement
+    /// are not a live member of, by migration 273's roster: a stored membership
+    /// that has lapsed reads nothing. This drives the dual-control acknowledgement
     /// (`privatization_plans.acknowledge_author_loss`), so it must count every
     /// affected author and not merely the ones the actor can see.
     ///
@@ -2047,10 +2048,8 @@ impl PrivatizationRepository {
               FROM public.claims c
              WHERE c.id = ANY($1)
                AND NOT EXISTS (
-                     SELECT 1 FROM public.group_memberships m
-                      WHERE m.group_id = $2
-                        AND m.agent_id = c.agent_id
-                        AND m.revoked_at IS NULL)
+                     SELECT 1 FROM public.epigraph_group_live_roster($2) r
+                      WHERE r.agent_id = c.agent_id)
                /* {VISIBILITY:c} */
             "#,
             3,
