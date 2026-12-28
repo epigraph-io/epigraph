@@ -7956,6 +7956,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_one",
+            "sqlx::query_scalar(dynamic).fetch_optional",
         ],
     ),
     // write: classifies an `{WRITABLE}` update that matched no row (the claim is

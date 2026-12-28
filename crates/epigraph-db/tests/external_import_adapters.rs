@@ -32,7 +32,7 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     ClaimImport, ClaimRepository, DbError, EdgeImport, ExternalEdgeImport,
     ExternalIdentityRepository, ExternalImport, ExternalPaperImport, ExternalRef, PaperImport,
-    ScopedPool, ScopedTx, SessionGucMode, SupersedeActor, SupersedeTool,
+    RefusalKind, ScopedPool, ScopedTx, SessionGucMode, SupersedeActor, SupersedeTool,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -1079,6 +1079,39 @@ async fn an_identity_is_not_declared_on_a_claim_being_retired(pool: PgPool) {
             .await
             .expect("count");
     assert_eq!(held, 0, "the refused identity is on no record");
+}
+
+/// Two sources declare one claim and both change at once. The one that waited
+/// is told that a repeat can succeed, and it does: it replaces what the first
+/// one left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lost_race_between_two_identities_says_that_a_repeat_can_succeed(pool: PgPool) {
+    let to = Importer::new(&pool, "k9race").await;
+    let (one, two) = (ext("nanopub", "RA1", None), ext("nanopub", "RA2", None));
+    for id in [&one, &two] {
+        to.claim(id, "a shared statement").await.expect("insert");
+    }
+    let (open, first) = to.claim_open(&one, "one changed").await.expect("first");
+    let ExternalImport::Superseded { new, .. } = first else {
+        panic!("changed content supersedes");
+    };
+    let lost = to.while_open(open, to.claim(&two, "two changed")).await;
+    let Err(DbError::Refused {
+        kind: RefusalKind::State,
+        message,
+    }) = &lost
+    else {
+        panic!("the second import finds the claim replaced: {lost:?}");
+    };
+    assert!(message.contains("import it again"), "{message}");
+    assert_eq!(to.current(&two).await, new, "the lost import wrote nothing");
+    assert!(
+        matches!(
+            to.claim(&two, "two changed").await,
+            Ok(ExternalImport::Superseded { old, .. }) if old == new
+        ),
+        "the repeat replaces what the first import left"
+    );
 }
 
 /// The second of two imports of one identity starts from what the first one

@@ -63,7 +63,7 @@ use serde::Serialize;
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::errors::DbError;
+use crate::errors::{DbError, RefusalKind};
 use crate::repos::candidate_state::write_sees_sql;
 use crate::repos::claim::{
     not_sealed_sql, refuse_sealed_edit_conn, ClaimRepository, SupersedeActor,
@@ -391,6 +391,10 @@ impl ExternalIdentityRepository {
     ///   record is not revived by a re-import), or when the claim's content
     ///   already exists from the same agent in another owner group (the
     ///   identity would be keyed where the caller did not ask);
+    /// * [`DbError::Refused`] of kind `State` when the identity's record was
+    ///   retired while this import waited for it, as when a second identity of
+    ///   the same claim is imported at the same time. A repeat starts from what
+    ///   the other write left and can succeed;
     /// * whatever the claim writes return (a refused write, a unique
     ///   violation from 423 when the owner group's holder is hidden from the
     ///   caller).
@@ -454,7 +458,7 @@ impl ExternalIdentityRepository {
         }
         match holder {
             Some((_, old, _)) => {
-                let (new, old) = ClaimRepository::supersede_act_conn(
+                let done = ClaimRepository::supersede_act_conn(
                     &mut *conn,
                     key,
                     ClaimId::from_uuid(old),
@@ -463,7 +467,28 @@ impl ExternalIdentityRepository {
                     import.reason,
                     import.actor,
                 )
-                .await?;
+                .await;
+                let (new, old) = match done {
+                    Ok(ids) => ids,
+                    Err(refusal @ DbError::Refused { .. }) => {
+                        // The holder was current when it was read above, so a
+                        // retired one lost a race. Its own refusal is final for
+                        // that claim, not for this identity. When this read
+                        // fails, the refusal is still the answer.
+                        let still_current: Result<Option<bool>, _> = sqlx::query_scalar(
+                            r#"-- VISIBILITY-EXEMPT: WRITE path. Classifies the refusal of the import's own supersession, on the caller's stamped transaction.
+                             SELECT is_current FROM claims WHERE id = $1"#,
+                        )
+                        .bind(old)
+                        .fetch_optional(&mut *conn)
+                        .await;
+                        return Err(match still_current {
+                            Ok(Some(false)) => replaced_meanwhile(ext),
+                            _ => refusal,
+                        });
+                    }
+                    Err(other) => return Err(other),
+                };
                 Self::declare_conn(&mut *conn, viewer, new, old, ext, &entry).await?;
                 Ok(ExternalImport::Superseded { old, new })
             }
@@ -1067,6 +1092,18 @@ fn held_by_another_kind(ext: &ExternalRef, held: &str, wanted: &str) -> DbError 
         reason: format!(
             "external identity {}:{} names a record of kind {held} in this owner group, not \
              {wanted}",
+            ext.scheme, ext.id
+        ),
+    }
+}
+
+fn replaced_meanwhile(ext: &ExternalRef) -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: format!(
+            "the claim that held {}:{} was replaced or withdrawn by another write while this \
+             import waited for it; nothing was written. Roll back and import it again: a repeat \
+             starts from what that write left",
             ext.scheme, ext.id
         ),
     }
