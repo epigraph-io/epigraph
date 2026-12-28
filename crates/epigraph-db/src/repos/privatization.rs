@@ -3977,13 +3977,17 @@ impl PrivatizationRepository {
     /// * no publicize, share or narrow has named the row since that record
     ///   (`security_events`, which migration 396 lets only those acts write).
     ///
-    /// # Why the record's time is its transaction's start
+    /// # Which of two decisions came last
     ///
-    /// An act stamps its event with the start of ITS transaction. One that
-    /// waited for the batch's row lock decided after the move, and may carry
-    /// an earlier time than the moment the move was recorded. Against the
-    /// batch's own start it still counts as later, so an act that overlaps the
-    /// batch keeps the row where it is.
+    /// Not a question for the clock: an act's event carries the start of ITS
+    /// transaction, and one that opened before the batch may have decided after
+    /// it. So the event carries a number, `details.audit_order` (migration
+    /// 547), from the sequence that numbers `privatization_audit`. The act and
+    /// the batch each draw theirs while they hold the claim's row lock, so the
+    /// later decision about a claim has the larger number.
+    ///
+    /// An event written before 547 has no number. It is compared by time, and an
+    /// act that opened at or after the batch's own start counts as later.
     ///
     /// A row with no record of a move by this plan is not revertible. A change
     /// of tenancy that leaves neither record (an operator's own SQL) is seen
@@ -4028,12 +4032,14 @@ impl PrivatizationRepository {
                          WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team',
                                                 'claim.narrowed')
                            AND e.success
-                           AND e.created_at >= newest.created_at
+                           AND CASE WHEN e.details ? 'audit_order'
+                                    THEN (e.details ->> 'audit_order')::bigint > newest.id
+                                    ELSE e.created_at >= newest.created_at END
                            AND (e.details -> 'claim_ids') @> jsonb_build_array(u.id))
                FROM unnest($3::uuid[]) AS u(id)
                LEFT JOIN public.claims c ON c.id = u.id
                LEFT JOIN LATERAL (
-                    SELECT a.plan_id, a.created_at
+                    SELECT a.plan_id, a.id, a.created_at
                       FROM public.privatization_audit a
                      WHERE a.entity_id = u.id AND a.kind = 'claim'
                        AND ((a.action IN ('item.apply', 'item.reassign')

@@ -8526,6 +8526,17 @@ the commit that closes it. No block is open.
   idempotent), BEFORE `491-undo.sql`, `482-undo.sql`, `472-undo.sql` (which refuses until then) and
   `426-undo.sql`. **Deploy order:** after 472, 482 and 491; none against the binaries. No row is changed. **Validated on throwaway databases only.**
 
+- **547**: `revert_order_and_sealed_refusal` (follow-up audit rows 66 and 73). A BEFORE INSERT trigger
+  on `security_events` numbers the event of a publish, share or take back (`details.audit_order`) from
+  `privatization_audit`'s own sequence, and a plan's revert compares the numbers instead of
+  transaction start times; an event with no number is compared by time. 238's refusal to make a sealed
+  claim public opens with `PRV02` (still 42501), which the binaries answer as a state refusal, so the
+  plan's job ends as `failed` and the plan can be reverted again. Refuses (55000) over a body but 238's.
+  Pinned by `epigraph-db/tests/revert_order_and_sealed_refusal_547.rs` and
+  `epigraph-api/tests/privatization_revert.rs`. Undo: `docs/runbooks/547-undo.sql` (md5-guarded,
+  idempotent), BEFORE `238-undo.sql`. **Deploy order:** after 238 and 396; none against the binaries.
+  **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

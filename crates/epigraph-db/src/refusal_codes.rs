@@ -207,6 +207,12 @@ pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
 /// a batch writer that leaves out the one link and goes on.
 pub const SOURCE_CLAIM_LINK_REFUSED: &str = "LNK01";
 
+/// `PRV02: ` as `42501` (migration 547, `epigraph_claims_block_widening`): an
+/// UPDATE would make a claim public that carries ciphertext. Raised by a trigger
+/// any write of a claim can reach, and about the claim's state rather than the
+/// caller's authority ([`Answer::Guard`]).
+pub const SEALED_CLAIM_WIDENING_REFUSED: &str = "PRV02";
+
 /// Whether an `LNK01` text is migration 523's about a protected plan: a live one
 /// of the source claim's team, or of another team under the plan's name, runs
 /// both claims, and the link is not an order or a nesting it already has (or it
@@ -490,6 +496,8 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 477: a sealed claim moved to a group that holds plaintext on it.
     // Only as 42501.
     in_42501(SEALED_CLAIM_OWNER_REFUSED, Answer::Guard(RefusalKind::State)),
+    // Migration 547 (restating 238): a sealed claim is not made public.
+    in_42501(SEALED_CLAIM_WIDENING_REFUSED, Answer::Guard(RefusalKind::State)),
     // Migration 438: the same for a CORROBORATED edge. Only as 42501.
     in_42501(CORROBORATED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
     // Migration 482: a link from a public claim of a group the session does
@@ -851,7 +859,11 @@ mod tests {
 
     #[test]
     fn a_guard_code_is_read_from_either_form_of_the_error() {
-        for code in [EVIDENCE_UNDER_SEAL_REFUSED, SEALED_CLAIM_OWNER_REFUSED] {
+        for code in [
+            EVIDENCE_UNDER_SEAL_REFUSED,
+            SEALED_CLAIM_OWNER_REFUSED,
+            SEALED_CLAIM_WIDENING_REFUSED,
+        ] {
             let message = format!("{code}: x");
             let kept = DbError::QueryFailed {
                 source: error("42501", &message),

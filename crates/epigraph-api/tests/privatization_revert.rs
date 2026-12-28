@@ -649,6 +649,163 @@ async fn an_act_that_overlaps_the_apply_counts_as_later(pool: PgPool) {
     );
 }
 
+/// Two acts whose transactions were both open before the plan ran, and that
+/// decided and committed after it. The owner publishes the claim in one and
+/// takes it back in the other. Their events carry times older than the plan's
+/// move, and they are the newer decisions all the same.
+///
+/// The control was published before the plan ran: the plan's move is the newest
+/// decision about it, so it goes back to public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn acts_opened_before_the_plan_and_decided_after_it_count_as_later(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "opened before").await;
+    let control =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "before").await;
+    fx::publicize(&pool, &world, control).await;
+
+    let open = || async {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT set_config('epigraph.principal_id', $1, true), \
+                    set_config('epigraph.group_ids', $2, true), \
+                    set_config('epigraph.writable_group_ids', $2, true)",
+        )
+        .bind(world.actor.to_string())
+        .bind(world.target_group.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("stamp the session");
+        tx
+    };
+    let mut publish = open().await;
+    let mut take_back = open().await;
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim, control]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+
+    for (tx, act, expected) in [
+        (
+            &mut publish,
+            "epigraph_publicize_claims($1::uuid[], 'test')",
+            "publicized",
+        ),
+        (
+            &mut take_back,
+            "epigraph_narrow_claims($1::uuid[], 'group', 'test')",
+            "narrowed",
+        ),
+    ] {
+        let outcome: String = sqlx::query_scalar(&format!("SELECT outcome FROM public.{act}"))
+            .bind(vec![claim])
+            .fetch_one(&mut **tx)
+            .await
+            .expect("the act");
+        assert_eq!(outcome, expected, "CALIBRATION");
+        sqlx::query("COMMIT")
+            .execute(&mut **tx)
+            .await
+            .expect("commit the act");
+    }
+    let older: bool = sqlx::query_scalar(
+        "SELECT bool_and(e.created_at < a.created_at) \
+           FROM security_events e, privatization_audit a \
+          WHERE a.plan_id = $1 AND a.entity_id = $2 AND a.action = 'item.apply' \
+            AND e.event_type IN ('claim.publicized', 'claim.narrowed') \
+            AND e.details -> 'claim_ids' @> jsonb_build_array($2::uuid)",
+    )
+    .bind(plan)
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("read the times");
+    assert!(older, "CALIBRATION: both events are dated before the move");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, claim).await,
+        ("group".to_string(), world.target_group),
+        "the claim its owner took back stays private"
+    );
+    assert_eq!(fx::tenancy(&pool, control).await.0, "public");
+}
+
+/// An event written before migration 547 has no number. It is compared by time:
+/// an act before the plan leaves the claim revertible, one after it does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_event_without_a_number_is_compared_by_time(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let later = viewer_fixture::seed_public_claim(&pool, world.actor, "act after").await;
+    let earlier =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "before").await;
+    sqlx::query("ALTER TABLE security_events DISABLE TRIGGER security_events_visibility_act_order")
+        .execute(&pool)
+        .await
+        .expect("write events as before 547");
+    fx::publicize(&pool, &world, earlier).await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[later, earlier]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    fx::publicize(&pool, &world, later).await;
+    let narrow = "SELECT outcome FROM public.epigraph_narrow_claims($1::uuid[], 'group', 'test')";
+    assert_eq!(
+        fx::visibility_act(&pool, &world, narrow, later).await,
+        "narrowed",
+        "CALIBRATION"
+    );
+    let numbered: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM security_events WHERE details ? 'audit_order'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(numbered, 0, "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(fx::tenancy(&pool, later).await.0, "group");
+    assert_eq!(fx::tenancy(&pool, earlier).await.0, "public");
+}
+
+/// A `restrict` revert that would publish a claim encrypted since the apply is
+/// refused by the database, and the plan ends with the reason instead of being
+/// tried again. Once the claim is unsealed the same plan reverts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_that_meets_a_sealed_claim_ends_and_can_run_again(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "sealed since").await;
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    fx::encrypt_claim(&pool, claim, world.target_group).await;
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    let refused = fx::run_revert(
+        &scoped,
+        &fx::revert_job(plan, world.actor, &correlation),
+        50,
+    )
+    .await
+    .expect_err("the sealed claim is not published");
+    assert!(
+        matches!(&refused, epigraph_jobs::JobError::PermanentFailure { message }
+                 if message.contains("PRV02")),
+        "{refused:?}"
+    );
+    assert_eq!(fx::plan_state(&pool, plan).await, "failed");
+    assert_eq!(fx::tenancy(&pool, claim).await.0, "group");
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(fx::plan_state(&pool, plan).await, "reverted");
+    assert_eq!(fx::tenancy(&pool, claim).await.0, "public");
+}
+
 /// A revert gives back the links of an analysis that concludes on a moved claim,
 /// also the one to a conclusion the plan never touched.
 #[sqlx::test(migrations = "../../migrations")]

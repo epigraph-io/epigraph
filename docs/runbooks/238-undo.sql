@@ -13,7 +13,8 @@
 --     owned it below 238 (run this as that role). The ACL follows the owner:
 --     EXECUTE stays revoked from PUBLIC.
 --   * refuses (55000) unless the live body is 238's or already 074's, so it
---     never reverts a later migration's re-statement of the function.
+--     never reverts a later migration's re-statement of the function. 547 is
+--     one: run `docs/runbooks/547-undo.sql` first.
 --
 -- WHAT IT LEAVES:
 --   * every claim and `claim_encryption` row as it stands;
