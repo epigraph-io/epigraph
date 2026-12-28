@@ -83,6 +83,27 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
 Resume the writers only after the last check, and after deciding whether to
 undo. Keep the review and the apply manifest of every run.
 
+## Links that miss a factor or a belief entry
+
+Take the ids from the header of a current dry run, one per line, and look at
+what the repair would do. Without `--apply` it writes nothing:
+
+    backfill_factors --phase missing-factors --edges-from links.txt
+    backfill_factors --phase missing-factors --edges-from links.txt --apply
+
+It connects as the other phases of `backfill_factors` do, not with this
+command's DSN. For each link it prints the factor and the belief entry apart:
+present, written, or none due and why. Then it prints each target claim whose
+belief changes, before and after. A withdrawn entry counts as present and is
+not stored again.
+
+- The whole list is one transaction, in the dry run too. It holds locks on the
+  target claims until it ends and gives up after ten seconds on a lock another
+  writer holds, so keep a list to a few hundred links.
+- Any failure names its link and writes nothing of the list.
+- It keeps no undo record. Keep its output, and take a dry run of step 4
+  before and after.
+
 ## Undo
 
     epigraph-operator factor-audit-reverse --manifest <apply manifest> --operator <person> --reason <text> [--apply]

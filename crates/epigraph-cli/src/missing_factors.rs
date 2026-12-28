@@ -1,0 +1,358 @@
+//! `backfill_factors --phase missing-factors`: give the links on a list the
+//! factor and the belief entry they miss, and nothing else.
+//!
+//! The other phases select for themselves: `edges` takes every link into a
+//! claim that holds no belief entry at all, and `rewire-edges` the links that
+//! already hold one. A link that misses its own beside a claim that has others
+//! is in neither. `epigraph-operator factor-audit` names such links in its
+//! manifest's header: `uncoupled_edge_ids` (no factor on the link's type and
+//! pair) and `edge_entry_missing_ids` (no belief entry of its own).
+//!
+//! For each link the two halves are decided apart, each by the code that
+//! writes it for a new link:
+//!
+//! * the **factor** (a `factors` row):
+//!   `ClaimRepository::regenerate_superseded_edge_factors_conn`, the edge
+//!   INSERT trigger's body. A link whose type and pair hold a factor in any
+//!   frame is left alone, as `uncoupled_edge_ids` counts it;
+//! * the **belief entry** (`mass_functions`, the link's edge slot):
+//!   `epigraph_engine::edge_factor::auto_wire_ds_for_edge`, under the source
+//!   claim's author, as the `edges` phase does. It refolds the target's cached
+//!   belief. A link that holds an entry, a withdrawn one included, is left
+//!   alone, and so is one marked `"moves_belief": false`.
+//!
+//! # A dry run is the run, rolled back
+//!
+//! Both modes do the same work in ONE transaction, in the same order (by
+//! target claim, then by age), and print the same report; only `--apply`
+//! commits. So the report shows what the run does, including a second link on
+//! one pair that finds the first one's factor there. It holds while the graph
+//! does not change between the two. The transaction locks the targets and the
+//! links until it ends, in a dry run too, and gives up after
+//! [`LOCK_TIMEOUT`] on a lock another writer holds: keep a list to a few
+//! hundred links. Any failure rolls the whole list back.
+//!
+//! A link reads its source's belief as it is at its turn. When a list holds
+//! two links in a row (A to B, B to C) and C comes first, C is folded from B's
+//! older belief: `--phase rewire-edges` refreshes it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use anyhow::{anyhow, Context};
+use epigraph_db::repos::factor::mints_factor_sql;
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ClaimRepository, EdgeRepository, MassFunctionRepository};
+use epigraph_engine::edge_factor::{auto_wire_ds_for_edge, EdgeFactorOutcome};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::belief_cache::{read_cache_columns, CacheColumns};
+
+/// How long the run waits for a row another writer holds.
+pub const LOCK_TIMEOUT: &str = "10s";
+
+/// What was done for one half of a link, or why nothing was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Half {
+    /// Written (a dry run: written and rolled back).
+    Written(String),
+    /// Already there: not touched.
+    Present,
+    /// Nothing to write, and why.
+    NotDue(&'static str),
+}
+
+/// What happened to one link of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOutcome {
+    /// Neither half was looked at, and why.
+    Skipped(&'static str),
+    Checked {
+        factor: Half,
+        entry: Half,
+    },
+}
+
+/// The result of a run, in the order the links were taken.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub links: Vec<(Uuid, LinkOutcome)>,
+    /// The targets whose cached belief changed: before and after.
+    pub beliefs: BTreeMap<Uuid, (CacheColumns, CacheColumns)>,
+    pub applied: bool,
+}
+
+impl Report {
+    fn written(&self, half: impl Fn(&LinkOutcome) -> Option<&Half>) -> usize {
+        self.links
+            .iter()
+            .filter(|(_, o)| matches!(half(o), Some(Half::Written(_))))
+            .count()
+    }
+
+    /// How many factors were minted.
+    #[must_use]
+    pub fn factors(&self) -> usize {
+        self.written(|o| match o {
+            LinkOutcome::Checked { factor, .. } => Some(factor),
+            LinkOutcome::Skipped(_) => None,
+        })
+    }
+
+    /// How many belief entries were stored.
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.written(|o| match o {
+            LinkOutcome::Checked { entry, .. } => Some(entry),
+            LinkOutcome::Skipped(_) => None,
+        })
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let verb = if self.applied { "wrote" } else { "would write" };
+        let half = |h: &Half| match h {
+            Half::Written(what) => format!("{verb} {what}"),
+            Half::Present => "present".to_string(),
+            Half::NotDue(why) => format!("none due ({why})"),
+        };
+        for (link, outcome) in &self.links {
+            match outcome {
+                LinkOutcome::Skipped(why) => writeln!(f, "link={link} skipped: {why}")?,
+                LinkOutcome::Checked { factor, entry } => writeln!(
+                    f,
+                    "link={link} factor: {}; belief entry: {}",
+                    half(factor),
+                    half(entry)
+                )?,
+            }
+        }
+        for (claim, (before, after)) in &self.beliefs {
+            writeln!(
+                f,
+                "claim={claim} belief {} -> {}",
+                interval(before),
+                interval(after)
+            )?;
+        }
+        write!(
+            f,
+            "missing-factors phase{}: links={} factors={} belief_entries={} beliefs_changed={}",
+            if self.applied {
+                ""
+            } else {
+                " (DRY RUN, nothing written; --apply writes)"
+            },
+            self.links.len(),
+            self.factors(),
+            self.entries(),
+            self.beliefs.len()
+        )
+    }
+}
+
+/// `[Bel, Pl]`, or `none`.
+fn interval(c: &CacheColumns) -> String {
+    match (c.belief, c.plausibility) {
+        (Some(bel), Some(pl)) => format!("[{bel:.4}, {pl:.4}]"),
+        _ => "none".to_string(),
+    }
+}
+
+/// One link as it is at its turn.
+#[derive(sqlx::FromRow)]
+struct Link {
+    source_id: Uuid,
+    target_id: Uuid,
+    /// The source claim's author, under whom the entry is stored.
+    author: Uuid,
+    relationship: String,
+    committed: bool,
+    current: bool,
+    moves_belief: bool,
+    /// The factor type the link mints, `None` for one that mints none.
+    factor_type: Option<String>,
+    /// A factor holds the link's type and pair, in any frame.
+    factor_held: bool,
+}
+
+async fn read_link(conn: &mut PgConnection, link: Uuid) -> anyhow::Result<Option<Link>> {
+    Ok(sqlx::query_as(&format!(
+        "-- VISIBILITY-EXEMPT: maintenance read of the links an operator listed.
+         SELECT e.source_id, e.target_id, s.agent_id AS author,
+                e.relationship::text AS relationship,
+                (e.candidate_state = 'committed' AND s.candidate_state = 'committed'
+                 AND t.candidate_state = 'committed') AS committed,
+                (COALESCE(s.is_current, true) AND COALESCE(t.is_current, true)) AS current,
+                {moves_belief} AS moves_belief,
+                m.factor_type,
+                EXISTS (SELECT 1 FROM factors k
+                         WHERE k.factor_type = m.factor_type
+                           AND k.variable_ids = ARRAY[LEAST(e.source_id, e.target_id),
+                                                      GREATEST(e.source_id, e.target_id)])
+                  AS factor_held
+           FROM edges e
+           JOIN claims s ON s.id = e.source_id
+           JOIN claims t ON t.id = e.target_id
+           LEFT JOIN LATERAL (
+                SELECT ft.factor_type FROM edge_to_factor_type(e.relationship) ft
+                 WHERE {mints} AND NOT (e.relationship = 'same_as' AND e.properties ? 'dedup')
+                ) m ON true
+          WHERE e.id = $1 AND e.source_type = 'claim' AND e.target_type = 'claim'",
+        moves_belief = epigraph_db::EDGE_MOVES_BELIEF_SQL,
+        mints = mints_factor_sql("e"),
+    ))
+    .bind(link)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// The listed links between claims, by target and then by age, and those that
+/// are none (no such link, or an end that is no claim).
+async fn in_order(
+    conn: &mut PgConnection,
+    listed: &BTreeSet<Uuid>,
+) -> anyhow::Result<(Vec<(Uuid, Uuid)>, Vec<Uuid>)> {
+    let ids: Vec<Uuid> = listed.iter().copied().collect();
+    let found: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT e.id, e.target_id FROM edges e \
+          WHERE e.id = ANY($1) AND e.source_type = 'claim' AND e.target_type = 'claim' \
+          ORDER BY e.target_id, e.created_at, e.id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let known: BTreeSet<Uuid> = found.iter().map(|(link, _)| *link).collect();
+    Ok((found, listed.difference(&known).copied().collect()))
+}
+
+/// Repair the links in `listed` on one transaction, committed only when
+/// `apply` is set. See the module documentation.
+///
+/// # Errors
+/// Any failure, named with the link it was at; nothing is written then.
+pub async fn run_missing_factors(
+    pool: &PgPool,
+    viewer: &Viewer,
+    listed: &BTreeSet<Uuid>,
+    apply: bool,
+) -> anyhow::Result<Report> {
+    let mut tx = pool.begin().await.context("begin")?;
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(LOCK_TIMEOUT)
+        .execute(&mut *tx)
+        .await?;
+    let (links, unknown) = in_order(&mut tx, listed).await?;
+    let targets: Vec<Uuid> = links
+        .iter()
+        .map(|(_, target)| *target)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // The targets first, in id order, then each link's row: the wire's order.
+    for target in &targets {
+        MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, *target)
+            .await
+            .with_context(|| format!("locking claim {target}"))?;
+    }
+    let before = read_cache_columns(&mut *tx, &targets).await?;
+    let mut report = Report {
+        applied: apply,
+        links: unknown
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    LinkOutcome::Skipped("no link between two claims has this id"),
+                )
+            })
+            .collect(),
+        ..Report::default()
+    };
+    for (link, _) in links {
+        let outcome = repair(&mut tx, viewer, link)
+            .await
+            .with_context(|| format!("link {link}; nothing was written"))?;
+        report.links.push((link, outcome));
+    }
+    let mut after = read_cache_columns(&mut *tx, &targets).await?;
+    for (claim, old) in before {
+        if let Some(new) = after.remove(&claim) {
+            if new != old {
+                report.beliefs.insert(claim, (old, new));
+            }
+        }
+    }
+    if apply {
+        tx.commit()
+            .await
+            .context("commit: whether the list was repaired is unknown; run it again")?;
+    } else {
+        tx.rollback().await.context("rollback")?;
+    }
+    Ok(report)
+}
+
+async fn repair(conn: &mut PgConnection, viewer: &Viewer, id: Uuid) -> anyhow::Result<LinkOutcome> {
+    if !EdgeRepository::lock_in_force(&mut *conn, id).await? {
+        return Ok(LinkOutcome::Skipped("not in force"));
+    }
+    let Some(link) = read_link(conn, id).await? else {
+        return Ok(LinkOutcome::Skipped("gone since the list was read"));
+    };
+    if !link.committed {
+        return Ok(LinkOutcome::Skipped(
+            "the link or one of its claims is not committed",
+        ));
+    }
+    if !link.current {
+        return Ok(LinkOutcome::Skipped("one of its claims is not current"));
+    }
+    let factor = if link.factor_type.is_none() {
+        Half::NotDue("its relationship has none")
+    } else if link.factor_held {
+        Half::Present
+    } else {
+        let minted = ClaimRepository::regenerate_superseded_edge_factors_conn(
+            &mut *conn,
+            link.target_id,
+            &[id],
+        )
+        .await?;
+        match minted.into_iter().next() {
+            Some(slot) => Half::Written(slot),
+            // Another writer's factor took the slot since the read.
+            None => Half::Present,
+        }
+    };
+    let entry = if MassFunctionRepository::exists_for_edge(&mut *conn, viewer, id).await? {
+        Half::Present
+    } else if !link.moves_belief {
+        Half::NotDue("the link is marked as moving no belief")
+    } else {
+        let wired = auto_wire_ds_for_edge(
+            &mut *conn,
+            viewer,
+            id,
+            link.author,
+            link.source_id,
+            link.target_id,
+            &link.relationship,
+        )
+        .await
+        .map_err(|e| anyhow!(e))?;
+        match wired {
+            EdgeFactorOutcome::Wired => Half::Written(format!("{} entry", link.relationship)),
+            EdgeFactorOutcome::NonEpistemic => Half::NotDue("its relationship carries no belief"),
+            EdgeFactorOutcome::SourceFactorless => Half::NotDue("its source has no belief"),
+            EdgeFactorOutcome::Vacuous => {
+                Half::NotDue("its source has too little belief to pass on")
+            }
+            EdgeFactorOutcome::Candidate => Half::NotDue("its source is not committed"),
+            EdgeFactorOutcome::NotInForce => Half::NotDue("not in force"),
+        }
+    };
+    Ok(LinkOutcome::Checked { factor, entry })
+}
