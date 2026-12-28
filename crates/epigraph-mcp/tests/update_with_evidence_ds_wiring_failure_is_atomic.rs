@@ -86,6 +86,7 @@ fn json_of(out: rmcp::model::CallToolResult) -> serde_json::Value {
 
 fn params(claim_id: uuid::Uuid, data: &str, labels: &[&str]) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         canonical_name: None,
         step_index: None,
         claim_id: claim_id.to_string(),

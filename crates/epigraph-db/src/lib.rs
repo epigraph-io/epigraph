@@ -143,11 +143,11 @@ pub use repos::{
     DecidedEdge, LiveTwin, UncommittedRows,
 };
 pub use repos::{
-    carries_dedup_identity_key, claim_sealed_code, either_sealed_conn, is_telemetry_shaped,
-    reserved_edge_property_refusal, unreadable_parts_left_out, workflow_refusal,
-    workflow_source_edge_refusal, workflow_undo_needs_own_sign_in, ActivityRepository,
-    AdminClaimAction, AdminClaimWrite, AdminToken, AgentKeyRepository, AgentKeyRow,
-    AgentPublicProfile, AgentRepository, AlternativePairRow, AlternativeSetRepository,
+    carries_dedup_identity_key, claim_is_sealed_conn, claim_sealed_code, either_sealed_conn,
+    is_telemetry_shaped, reserved_edge_property_refusal, unreadable_parts_left_out,
+    workflow_refusal, workflow_source_edge_refusal, workflow_undo_needs_own_sign_in,
+    ActivityRepository, AdminClaimAction, AdminClaimWrite, AdminToken, AgentKeyRepository,
+    AgentKeyRow, AgentPublicProfile, AgentRepository, AlternativePairRow, AlternativeSetRepository,
     AnalysisRecord, AnalysisRepository, AssertionNonceRepository, AttestedKeyRow, AuthorOperator,
     BehavioralExecutionRepository, BehavioralExecutionRow, BeliefBoundedClaimHit, BeliefSort,
     BetaTrackInput, ChallengeRepository, ChallengeRow, ClaimBeliefColumns, ClaimDispute,

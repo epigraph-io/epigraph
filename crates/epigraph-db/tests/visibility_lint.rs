@@ -1493,6 +1493,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `corroborate`, read the claim through the caller's viewer on the same transaction.",
     ),
     (
+        "foreign_attach.rs",
+        "may_add_own_evidence",
+        "WRITE path, an authority check: one boolean, whether the stamped session may add \
+         evidence to this claim as its owner's side does, for evidence that writes no `evidence` \
+         row whose policy would answer it. Read under the session's own row security, so a claim \
+         it cannot see answers false. Its caller, `update_with_evidence`, read the claim through \
+         the caller's viewer on the same transaction.",
+    ),
+    (
         "claim.rs",
         "supersede_conn",
         "WRITE. The body of `supersede`, moved onto a caller-owned connection so the HTTP route \
@@ -3760,6 +3769,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          the act's own transaction after it locked the claim it retires: is either sealed. It \
          decides whether the act's record keeps the caller's reason. Read under the caller's row \
          security; it projects no row content.",
+    ),
+    (
+        "claim.rs",
+        "claim_is_sealed_conn",
+        "WRITE path: `either_sealed_conn` above, asked of one claim: one boolean, on the \
+         transaction of a write of evidence or a belief input (`update_with_evidence`, \
+         `refuse_unlisted_words_on_sealed_claim`), after it took the claim's lock. Read under \
+         the caller's row security; it projects no row content.",
     ),
     (
         "claim.rs",

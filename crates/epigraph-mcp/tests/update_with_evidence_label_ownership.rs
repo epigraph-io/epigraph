@@ -170,6 +170,7 @@ async fn truth_of(pool: &PgPool, claim_id: Uuid) -> f64 {
 
 fn params(claim: Uuid, evidence: &str, labels: &[&str]) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         claim_id: claim.to_string(),
         canonical_name: None,
         step_index: None,

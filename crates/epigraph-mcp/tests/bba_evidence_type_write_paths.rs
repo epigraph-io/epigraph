@@ -189,6 +189,7 @@ async fn update_with_evidence_weights_its_strength_as_an_agent_assessment(pool: 
         &server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),
