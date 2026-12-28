@@ -23,7 +23,7 @@
 //! `claims_missing_bba` (an edge left without its factor is not counted).
 //! `/ingest/document/spine` has no such step.
 //!
-//! [`LINK_ROUTES`] write a link, or retire a claim in favour of another. The
+//! [`LINK_ROUTES`] write a link, or retire a claim in favour of another or undo that. The
 //! database locks what such a write names (migration 544), so it can lose the
 //! same conflict. Each answers a failure only for what it does before its one
 //! commit; the belief wiring of `/edges` and the cascade of a retirement come
@@ -66,11 +66,12 @@ pub const ATTACH_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/api/v1/submit/packet"),
 ];
 
-/// Every route that writes a link, or retires a claim in favour of another, by
-/// method and route pattern.
+/// Every route that writes a link, or retires a claim in favour of another or
+/// undoes that, by method and route pattern.
 pub const LINK_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/api/v1/claims/:id/dedup"),
     (Method::POST, "/api/v1/claims/:id/supersede"),
+    (Method::POST, "/api/v1/claims/:id/undedup"),
     (Method::POST, "/api/v1/edges"),
     (Method::POST, "/api/v1/edges/hierarchical"),
 ];

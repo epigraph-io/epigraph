@@ -61,6 +61,11 @@ const ATTACHED: [&str; 5] = [
 
 /// The router on the application role, with a signing key.
 async fn app(pool: &PgPool) -> Router {
+    app_with(pool, false).await
+}
+
+/// [`app`], with the administrative connection an un-mark commits on when `admin`.
+async fn app_with(pool: &PgPool, admin: bool) -> Router {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -75,6 +80,11 @@ async fn app(pool: &PgPool) -> Router {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("app-role ScopedPool");
+    let scoped = if admin {
+        scoped.with_maintenance_pool(fixture::downgraded_pool(pool, "epigraph_maintenance").await)
+    } else {
+        scoped
+    };
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
     let key = AgentSigner::from_bytes(&[0x63u8; 32]).expect("API key");
     let (owner, _) = fixture::seed_agent_with_group(pool, "alc-api-signer").await;
@@ -95,6 +105,7 @@ async fn app(pool: &PgPool) -> Router {
         .with_edge_signer(Some(Arc::new(ApiEdgeSigner::new(key, signer))))
         .with_embedding_service(Arc::new(MockProvider::new(EmbeddingConfig::openai(1536))));
     state.scoped = Some(scoped);
+    state.admin_cascade = admin;
     state
         .load_entity_type_cache()
         .await
@@ -627,17 +638,17 @@ async fn link_fault(pool: &PgPool, sqlstate: &str, message: &str) {
 }
 
 /// Every route of `LINK_ROUTES` answers a lost lock conflict in the same way, and with
-/// nothing written: a link, a mark and a supersession, the last two of a claim that has
-/// a link to move.
+/// nothing written: a link, a mark, an un-mark and a supersession, the last three of a
+/// claim that has a link to move.
 #[sqlx::test(migrations = "../../migrations")]
 async fn every_link_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
-    let app = app(&pool).await;
+    let app = app_with(&pool, true).await;
     let (agent, group) = fixture::seed_agent_with_group(&pool, "alc-links").await;
     let mut c = Vec::new();
-    for n in 0..8 {
+    for n in 0..10 {
         c.push(fixture::seed_group_claim(&pool, agent, group, &format!("link end {n}")).await);
     }
-    for (from, to) in [(c[0], c[7]), (c[2], c[7])] {
+    for (from, to) in [(c[0], c[7]), (c[2], c[7]), (c[8], c[7])] {
         sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
              VALUES ($1, 'claim', $2, 'claim', 'supports')",
@@ -649,6 +660,15 @@ async fn every_link_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) 
         .expect("a link to move");
     }
     let post = Method::POST;
+    let (status, got) = send(
+        &app,
+        agent,
+        &post,
+        &format!("/api/v1/claims/{}/dedup", c[8]),
+        &json!({ "canonical_id": c[9], "reason": "the same claim" }),
+    )
+    .await;
+    assert_eq!(status, 200, "a mark to undo: {got}");
     let calls: Vec<Call> = vec![
         (
             post.clone(),
@@ -661,6 +681,12 @@ async fn every_link_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) 
             "/api/v1/claims/:id/supersede",
             format!("/api/v1/claims/{}/supersede", c[2]),
             json!({ "content": "a better link end", "truth_value": 0.6, "reason": "wording" }),
+        ),
+        (
+            post.clone(),
+            "/api/v1/claims/:id/undedup",
+            format!("/api/v1/claims/{}/undedup", c[8]),
+            json!({}),
         ),
         (
             post.clone(),

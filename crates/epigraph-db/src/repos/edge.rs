@@ -660,7 +660,7 @@ impl EdgeRepository {
         claims: &[Uuid],
     ) -> Result<(), DbError> {
         Self::lock_plans_of_links_conn(&mut *conn, claims).await?;
-        Self::lock_claims_of_links_around_conn(conn, claims, None).await
+        Self::lock_claims_of_links_between_conn(conn, claims, None, None).await
     }
 
     /// The workflows `claims`' links in force name at either end, locked `FOR KEY
@@ -704,25 +704,65 @@ impl EdgeRepository {
         retired: Uuid,
         onto: Uuid,
     ) -> Result<(), DbError> {
-        let claims = [retired, onto];
-        Self::lock_plans_of_links_conn(&mut *conn, &claims).await?;
-        Self::lock_claims_of_links_around_conn(&mut *conn, &claims, Some((retired, true))).await?;
-        sqlx::query(
-            "-- VISIBILITY-EXEMPT: WRITE path (a lock); it returns nothing about a row.\n\
-             SELECT 1 FROM claims c WHERE c.id = $1 FOR UPDATE",
-        )
-        .bind(retired)
-        .execute(&mut *conn)
-        .await?;
-        Self::lock_claims_of_links_around_conn(conn, &claims, Some((retired, false))).await
+        Self::lock_claims_of_links_around_conn(conn, &[retired, onto], retired, &[]).await
     }
 
-    /// The claims of [`Self::lock_claims_of_links_conn`]: all of them, or with
-    /// `part` those before (`true`) or after (`false`) one id.
+    /// The locks an un-mark of `dup` needs before it writes anything, as
+    /// [`Self::lock_claims_of_retirement_conn`] for the mark: `dup`'s row `FOR
+    /// UPDATE` and each claim of `chain` (its canonical, then what replaced it) `FOR
+    /// SHARE`, each at its place in the one id order. The links of `chain` name every
+    /// other duplicate of the same canonical, so two un-marks of one canonical need
+    /// each other's row.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_claims_of_unmark_conn(
+        conn: &mut sqlx::PgConnection,
+        dup: Uuid,
+        chain: &[Uuid],
+    ) -> Result<(), DbError> {
+        let claims = [chain, &[dup]].concat();
+        Self::lock_claims_of_links_around_conn(conn, &claims, dup, chain).await
+    }
+
+    /// The workflows of `claims`' links, then their claims and `claims` in id order:
+    /// `whole` `FOR UPDATE`, `kept` `FOR SHARE`, every other one `FOR KEY SHARE`. A
+    /// statement has one lock strength, so there is one for each of the two and one
+    /// for the claims between them.
     async fn lock_claims_of_links_around_conn(
         conn: &mut sqlx::PgConnection,
         claims: &[Uuid],
-        part: Option<(Uuid, bool)>,
+        whole: Uuid,
+        kept: &[Uuid],
+    ) -> Result<(), DbError> {
+        Self::lock_plans_of_links_conn(&mut *conn, claims).await?;
+        let mut named: Vec<Uuid> = kept.iter().copied().filter(|id| *id != whole).collect();
+        named.push(whole);
+        named.sort_unstable();
+        named.dedup();
+        let mut after = None;
+        for id in named {
+            Self::lock_claims_of_links_between_conn(&mut *conn, claims, after, Some(id)).await?;
+            let sql = if id == whole {
+                "-- VISIBILITY-EXEMPT: WRITE path (a lock); it returns nothing about a row.\n\
+                 SELECT 1 FROM claims c WHERE c.id = $1 FOR UPDATE"
+            } else {
+                "-- VISIBILITY-EXEMPT: WRITE path (a lock); it returns nothing about a row.\n\
+                 SELECT 1 FROM claims c WHERE c.id = $1 FOR SHARE"
+            };
+            sqlx::query(sql).bind(id).execute(&mut *conn).await?;
+            after = Some(id);
+        }
+        Self::lock_claims_of_links_between_conn(conn, claims, after, None).await
+    }
+
+    /// `claims` and the claims their links in force name at either end, `FOR KEY
+    /// SHARE` in id order: those with an id above `after` and below `before`.
+    async fn lock_claims_of_links_between_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+        after: Option<Uuid>,
+        before: Option<Uuid>,
     ) -> Result<(), DbError> {
         sqlx::query(
             r#"-- VISIBILITY-EXEMPT: WRITE path (locks); it returns nothing about a row.
@@ -739,12 +779,12 @@ impl EdgeRepository {
                        UNION
                        SELECT v.claim_id FROM far f JOIN evidence v ON v.id = f.id
                         WHERE f.kind = 'evidence'))
-               AND ($2::uuid IS NULL OR ($3 AND c.id < $2) OR (NOT $3 AND c.id > $2))
+               AND ($2::uuid IS NULL OR c.id > $2) AND ($3::uuid IS NULL OR c.id < $3)
              ORDER BY c.id FOR KEY SHARE"#,
         )
         .bind(claims)
-        .bind(part.map(|(id, _)| id))
-        .bind(part.is_some_and(|(_, before)| before))
+        .bind(after)
+        .bind(before)
         .execute(&mut *conn)
         .await?;
         Ok(())

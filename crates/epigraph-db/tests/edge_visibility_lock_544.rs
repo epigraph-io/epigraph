@@ -515,11 +515,15 @@ async fn what_was_allowed_stays_allowed(pool: PgPool) {
 // ===========================================================================
 
 /// The words of a failed act.
-fn words(r: Result<Vec<String>, sqlx::Error>) -> Result<Vec<String>, String> {
-    r.map_err(|e| match e.as_database_error() {
+fn say(e: &sqlx::Error) -> String {
+    match e.as_database_error() {
         Some(d) => format!("{} {}", d.code().unwrap_or_default(), d.message()),
         None => e.to_string(),
-    })
+    }
+}
+
+fn words(r: Result<Vec<String>, sqlx::Error>) -> Result<Vec<String>, String> {
+    r.map_err(|e| say(&e))
 }
 
 fn touch(claim: Uuid) -> Act {
@@ -1726,6 +1730,79 @@ async fn marks_of_linked_claims_at_once_do_not_deadlock(pool: PgPool) {
             if let Err(e) = t.await.expect("join") {
                 wrong.push(e.to_string());
             }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Un-marks of one canonical at once, with and without links, and marks onto it beside
+/// them: the canonical's links name every other duplicate of it, so each needs the
+/// others' rows, and takes them in one id order with its own. None is ended by a
+/// deadlock, and every duplicate is current again with its link back. Mutation: lock
+/// the duplicate's row before the claims of the links.
+#[sqlx::test(migrations = "../../migrations")]
+async fn un_marks_of_one_canonical_at_once_do_not_deadlock(pool: PgPool) {
+    const N: usize = 4;
+    let p = person(&pool, "544-unmarks").await;
+    let mut wrong = Vec::new();
+    for round in 0..12 {
+        let (linked, beside) = (round % 2 == 0, round % 3 == 0);
+        let onto = an_end(&pool, &p, "public").await;
+        let mut marked = Vec::new();
+        for _ in 0..N {
+            let dup = an_end(&pool, &p, "public").await;
+            if linked {
+                let far = an_end(&pool, &p, "public").await;
+                edge(&pool, (dup, "claim"), (far, "claim"), "supports").await;
+            }
+            let record = move_links(&pool, "mark", dup, onto, &DedupRevert::default())
+                .await
+                .expect("the mark");
+            marked.push((dup, record));
+        }
+        let mut acts: Vec<(&str, Uuid, DedupRevert)> = marked
+            .iter()
+            .map(|(dup, record)| ("unmark", *dup, record.clone()))
+            .collect();
+        if beside {
+            // Each linked to a claim that is being un-marked.
+            for (to, _) in marked.iter().take(2) {
+                let dup = an_end(&pool, &p, "public").await;
+                edge(&pool, (dup, "claim"), (*to, "claim"), "supports").await;
+                edge(&pool, (dup, "claim"), (onto, "claim"), "refines").await;
+                acts.push(("mark", dup, DedupRevert::default()));
+            }
+        }
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(acts.len()));
+        let mut tasks = Vec::new();
+        for (what, dup, record) in acts {
+            let (pool, start) = (pool.clone(), start.clone());
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                move_links(&pool, what, dup, onto, &record)
+                    .await
+                    .map_err(|e| format!("round {round} {what}: {e}"))
+            }));
+        }
+        for t in tasks {
+            if let Err(e) = t.await.expect("join") {
+                wrong.push(e);
+            }
+        }
+        let back: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM claims c \
+              WHERE c.id = ANY($1) AND c.is_current AND c.supersedes IS NULL \
+                AND (NOT $2 OR EXISTS (SELECT 1 FROM edges e \
+                      WHERE e.source_id = c.id AND e.relationship = 'supports' \
+                        AND e.valid_to IS NULL))",
+        )
+        .bind(marked.iter().map(|(dup, _)| *dup).collect::<Vec<_>>())
+        .bind(linked)
+        .fetch_one(&pool)
+        .await
+        .expect("the restored claims");
+        if back != N as i64 {
+            wrong.push(format!("round {round}: {back} of {N} restored"));
         }
     }
     assert_eq!(wrong, Vec::<String>::new());

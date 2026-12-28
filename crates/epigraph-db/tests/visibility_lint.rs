@@ -3225,8 +3225,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "edge.rs",
         "lock_claims_of_links_around_conn",
-        "WRITE-PATH LOCK (backlog wave e9): the one statement of `lock_claims_of_links_conn` and \
-         `lock_claims_of_retirement_conn`. It returns nothing.",
+        "WRITE-PATH LOCK (backlog wave e9): the locks of `lock_claims_of_retirement_conn` and \
+         `lock_claims_of_unmark_conn`, in one id order. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_between_conn",
+        "WRITE-PATH LOCK (backlog wave e9): the `FOR KEY SHARE` statement of \
+         `lock_claims_of_links_conn` and `lock_claims_of_links_around_conn`. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_unmark_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the un-mark: the duplicate's row \
+         `FOR UPDATE` and the canonical's chain `FOR SHARE`, each at its place among the claims \
+         of `lock_claims_of_links_conn`, in one id order. It returns nothing.",
     ),
     (
         "edge.rs",
@@ -7758,12 +7771,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "graph_expand_seeds_since_conn",
         &["EdgeRepository::db_now"],
     ),
-    // write: `FOR KEY SHARE` on the workflows at the ends of the links the un-mark may move, of
-    // claims the viewer's spliced reads named; it returns nothing.
+    // write: the un-mark's locks on the workflows and claims at the ends of the links it may
+    // move, of claims the viewer's spliced reads named; it returns nothing.
     (
         "claim.rs",
-        "lock_plans_of_the_mark",
-        &["EdgeRepository::lock_plans_of_links_conn"],
+        "lock_rows_of_the_mark",
+        &["EdgeRepository::lock_claims_of_unmark_conn"],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;

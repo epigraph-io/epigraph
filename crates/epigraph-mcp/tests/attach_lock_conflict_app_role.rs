@@ -48,6 +48,11 @@ const ATTACHED: [&str; 5] = [
 /// A client of an app-role server over the stdio transport, the server's own
 /// agent and that agent's personal group.
 async fn connect(pool: &PgPool) -> (Client, Uuid, Uuid) {
+    connect_with(pool, false).await
+}
+
+/// [`connect`], with the administrative connection an un-mark commits on when `admin`.
+async fn connect_with(pool: &PgPool, admin: bool) -> (Client, Uuid, Uuid) {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -63,6 +68,11 @@ async fn connect(pool: &PgPool) -> (Client, Uuid, Uuid) {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("app-role ScopedPool");
+    let scoped = if admin {
+        scoped.with_maintenance_pool(fixture::downgraded_pool(pool, "epigraph_maintenance").await)
+    } else {
+        scoped
+    };
     let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
     let server: EpiGraphMcpFull = build_scoped_test_server(plain, scoped);
     let agent = server.server_agent_id().await.expect("server agent");
@@ -479,16 +489,16 @@ async fn an_attach_tool_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPoo
 }
 
 /// Every tool of `LINK_TOOLS` answers a lost lock conflict in the same way, and with
-/// nothing written: a link, a mark and a supersession, the last two of a claim that has
-/// a link to move. A batch that writes entry by entry says it in the entry's row.
+/// nothing written: a link, a mark, an un-mark and a supersession, the last three of a
+/// claim that has a link to move. A batch that writes entry by entry says it in the entry's row.
 #[sqlx::test(migrations = "../../migrations")]
 async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
-    let (client, agent, group) = connect(&pool).await;
+    let (client, agent, group) = connect_with(&pool, true).await;
     let mut c = Vec::new();
-    for n in 0..15 {
+    for n in 0..17 {
         c.push(own_claim(&pool, agent, group, &format!("link end {n}")).await);
     }
-    for (from, to) in [(c[0], c[14]), (c[2], c[14])] {
+    for (from, to) in [(c[0], c[14]), (c[2], c[14]), (c[15], c[14])] {
         sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
              VALUES ($1, 'claim', $2, 'claim', 'supports')",
@@ -499,6 +509,13 @@ async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
         .await
         .expect("a link to move");
     }
+    call(
+        &client,
+        "mark_duplicate",
+        &json!({ "claim_id": c[15], "canonical_id": c[16], "reason": "the same claim" }),
+    )
+    .await
+    .expect("a mark to undo");
     let batch = |a: Uuid, b: Uuid, mode: &str| {
         json!({ "mode": mode, "edges": [{ "source_claim_id": a, "target_claim_id": b,
                                           "relationship": "supports" }] })
@@ -527,6 +544,7 @@ async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
             json!({ "claim_id": c[2], "content": "a better link end", "truth_value": 0.6,
                     "reason": "wording" }),
         ),
+        ("unmark_duplicate", json!({ "claim_id": c[15] })),
     ];
     assert_eq!(
         calls.iter().map(|c| c.0).collect::<Vec<_>>(),

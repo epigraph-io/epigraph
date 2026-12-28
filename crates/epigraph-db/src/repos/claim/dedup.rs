@@ -813,7 +813,7 @@ impl ClaimRepository {
         use sqlx::Acquire;
         let dup_uuid: Uuid = dup.into();
         let mut tx = conn.begin().await?;
-        lock_plans_of_the_mark(&mut tx, viewer, dup_uuid).await?;
+        lock_rows_of_the_mark(&mut tx, viewer, dup_uuid).await?;
         // Every read below is filtered by the viewer, like the writes: a claim
         // or edge it cannot read is "not marked", never an existence oracle.
         let sql = viewer.splice(
@@ -1306,17 +1306,19 @@ impl ClaimRepository {
     }
 }
 
-/// The workflows at the ends of the links an un-mark of `dup` may move back, locked
-/// before the un-mark's first claim row. Nothing is decided here: the act reads the
-/// mark and the chain again under its own locks, and a link that came between gets its
-/// lock in [`reverse_marked_duplicate`].
-async fn lock_plans_of_the_mark(
+/// Everything an un-mark of `dup` locks on `workflows` and `claims`, before its first
+/// write: the workflows and the claims at the ends of the links it may move back, its
+/// own row and the canonical's chain, in the order a mark takes them. Nothing is
+/// decided here: the act reads the mark and the chain again under these locks, and a
+/// link that came between gets its lock in [`reverse_marked_duplicate`].
+async fn lock_rows_of_the_mark(
     conn: &mut sqlx::PgConnection,
     viewer: &crate::visibility::Viewer,
     dup: Uuid,
 ) -> Result<(), DbError> {
     let sql = viewer.splice(
-        "SELECT c.supersedes FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */",
+        "SELECT c.supersedes FROM claims c \
+          WHERE c.id = $1 AND c.is_current = false /* {VISIBILITY:c} */",
         2,
     );
     let mut q = sqlx::query_scalar::<_, Option<Uuid>>(&sql).bind(dup);
@@ -1326,12 +1328,10 @@ async fn lock_plans_of_the_mark(
     let Some(canonical) = q.fetch_optional(&mut *conn).await?.flatten() else {
         return Ok(());
     };
-    let Ok(mut claims) = canonical_chain(&mut *conn, viewer, canonical, ChainLock::None).await?
-    else {
+    let Ok(chain) = canonical_chain(&mut *conn, viewer, canonical, ChainLock::None).await? else {
         return Ok(());
     };
-    claims.push(dup);
-    crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(conn, &claims).await
+    crate::repos::edge::EdgeRepository::lock_claims_of_unmark_conn(conn, dup, &chain).await
 }
 
 /// Why the un-mark refuses `dup`, retired with no in-force dedup identity edge

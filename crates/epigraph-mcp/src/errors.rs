@@ -470,11 +470,11 @@ pub const ATTACH_TOOLS: &[&str] = &[
     "update_with_evidence",
 ];
 
-/// The tools that write a link, or retire a claim in favour of another: the
+/// The tools that write a link, or retire a claim in favour of another or undo that: the
 /// database locks the claims, and a workflow, such a write names (migration
 /// 544), so an act on one of them can end it. Each answers a failure only for
 /// what it does before its one commit. What follows (the cascade of
-/// `mark_duplicate` and `supersede_claim`) never ends the call, and a belief that
+/// `mark_duplicate`, `unmark_duplicate` and `supersede_claim`) never ends the call, and a belief that
 /// is not wired is said in the answer, not here. An entry of
 /// `batch_link_epistemic` in mode `per_edge` is answered in its own row, in the
 /// same words.
@@ -485,6 +485,7 @@ pub const LINK_TOOLS: &[&str] = &[
     "link_hierarchical",
     "mark_duplicate",
     "supersede_claim",
+    "unmark_duplicate",
 ];
 
 /// `e` as `tool` answers it when its cause was a lost lock conflict: the
