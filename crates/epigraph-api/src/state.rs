@@ -1631,6 +1631,7 @@ const TENANCY_TRIGGERS_544: &[(&str, &str)] = &[
     ("papers", "zz_waits_for_links"),
     ("perspectives", "zz_waits_for_links"),
     ("workflows", "zz_waits_for_links"),
+    ("edges", "edges_ends_exist"),
     ("edges", "edges_tenancy_no_widening"),
 ];
 
@@ -2717,6 +2718,7 @@ impl AppState {
                                      'challenges_resolution_withdrawn', \
                                      'claim_encryption_scrubs_resolutions', \
                                      'zz_waits_for_links', \
+                                     'edges_ends_exist', \
                                      'edges_tenancy_no_widening')) \
               ORDER BY c.relname, t.tgname",
         )

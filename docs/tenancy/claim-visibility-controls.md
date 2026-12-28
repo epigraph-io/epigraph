@@ -377,6 +377,7 @@ The claims it may act on (the group-visible rows the session reads) are locked f
 UPDATE` in id order (545; `FOR NO KEY UPDATE` before). A row another session is changing, or is
 writing a link to, is waited for, and the classification then reads what that session committed,
 so an owner or visibility change, or a link, cannot slip in between the decision and the write.
+The `workflows` rows of the plans that run the claims are locked before them, in the same way.
 The wait is in short turns that hold nothing in between, so a link writer that goes on to write
 the claim is never ended for it; after 5 seconds, or the session's `lock_timeout` when shorter,
 the act answers `VIS04`, retry (409 `lock_conflict`), and nothing was changed.

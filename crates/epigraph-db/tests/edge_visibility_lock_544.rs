@@ -208,8 +208,9 @@ struct Raced {
     waited: bool,
 }
 
-/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or is
-/// done; true if it was seen blocked.
+/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, asks again
+/// and again for a lock (an act never waits inside `FOR UPDATE`), or is done; true if
+/// it was seen waiting.
 async fn blocked<T>(
     pool: &PgPool,
     task: &tokio::task::JoinHandle<T>,
@@ -218,12 +219,16 @@ async fn blocked<T>(
 ) -> bool {
     let mut waited = false;
     while !task.is_finished() && !waited {
-        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
-            .bind(holder)
-            .bind(waiter)
-            .fetch_one(pool)
-            .await
-            .expect("blocking pids");
+        waited = sqlx::query_scalar(
+            "SELECT $1 = ANY (pg_blocking_pids($2)) \
+                 OR EXISTS (SELECT 1 FROM pg_stat_activity a \
+                             WHERE a.pid = $2 AND a.wait_event = 'PgSleep')",
+        )
+        .bind(holder)
+        .bind(waiter)
+        .fetch_one(pool)
+        .await
+        .expect("blocking pids");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     waited
@@ -718,8 +723,9 @@ async fn a_re_point_and_an_act_on_the_new_end(pool: PgPool) {
 
 /// The writer of an `executes` link holds the step's lineage key when its INSERT locks
 /// the step. An evolve that waits for that key holds the step's row no longer, so the
-/// link is written, and the evolve goes on after it. Mutation: let
-/// `lock_step_lineage_for_evolve` wait for the key inside its turn.
+/// link is written, and the evolve goes on after it. The evolve has locked the plan
+/// before, as the product does. Mutation: let `lock_step_lineage_for_evolve` wait for
+/// the key inside its turn, or 237's plan lock be `FOR UPDATE`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_evolve_that_waits_for_the_lineage_does_not_hold_the_step(pool: PgPool) {
     let p = person(&pool, "544-evolve").await;
@@ -733,7 +739,11 @@ async fn an_evolve_that_waits_for_the_lineage_does_not_hold_the_step(pool: PgPoo
     let mut evolve = pool.begin().await.expect("begin");
     let (pid_w, pid_e) = (backend(&mut writer).await, backend(&mut evolve).await);
     let task = tokio::spawn(async move {
-        let out = WorkflowRepository::lock_step_lineage_for_evolve(&mut evolve, step).await;
+        let out = async {
+            WorkflowRepository::lock_plans_for_evolve(&mut evolve, &[plan]).await?;
+            WorkflowRepository::lock_step_lineage_for_evolve(&mut evolve, step).await
+        }
+        .await;
         let holds: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks \
               WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted",
@@ -764,7 +774,7 @@ async fn an_evolve_that_waits_for_the_lineage_does_not_hold_the_step(pool: PgPoo
     writer.commit().await.expect("commit");
     let (out, holds) = task.await.expect("join");
     assert_eq!(out, Ok(true), "the evolve goes on");
-    assert_eq!(holds, 1, "with the lineage's key");
+    assert_eq!(holds, 2, "with the plan's key and the lineage's");
 }
 
 /// What moves a claim's links onto another claim waits for the claims at their other
@@ -855,7 +865,7 @@ async fn move_links(
     let (_scoped, bypass) = fixture::bypass(pool).await;
     let mut conn = pool.acquire().await?;
     match what {
-        "mark" => ClaimRepository::mark_duplicate_with_repair(pool, dup, canonical)
+        "mark" => ClaimRepository::mark_duplicate_with_repair_conn(&mut conn, dup, canonical)
             .await
             .map(|r| r.revert),
         "unmark" => {
@@ -984,8 +994,9 @@ async fn the_lock_covers_every_end_a_link_can_have(pool: PgPool) {
         }
     };
     let read = named(src("epigraph_node_tenancy").await, "p_type = '");
-    let mut locked = named(src("epigraph_lock_edge_ends").await, "WHEN '");
-    locked.insert("claim".into());
+    let body = src("epigraph_lock_edge_ends").await;
+    let mut locked = named(body.clone(), "WHEN '");
+    locked.extend(named(body, "v_types[i] = '"));
     assert_eq!(read, locked);
     assert_eq!(read, ENDS.iter().map(|(t, _)| (*t).to_string()).collect());
     let last: Vec<String> = sqlx::query_scalar(
@@ -1197,7 +1208,531 @@ async fn a_change_of_audience_gives_up_on_a_long_writer_of_links(pool: PgPool) {
 }
 
 // ===========================================================================
-// 5. The migrations and their undo
+// 5. Limits, hidden ends, and plans
+// ===========================================================================
+
+/// Locks row `id` of `table` as a link does, in three sessions whose holds overlap,
+/// so that it is never free, until the value is dropped.
+struct Crowd(Vec<tokio::task::JoinHandle<()>>);
+impl Crowd {
+    async fn on(pool: &PgPool, table: &'static str, id: Uuid) -> Self {
+        let mut tasks = Vec::new();
+        for n in 0..3_u64 {
+            let mut conn = pool.acquire().await.expect("acquire").detach();
+            tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300 * n)).await;
+                loop {
+                    conn.execute("BEGIN").await.expect("begin");
+                    conn.execute(
+                        format!("SELECT 1 FROM {table} WHERE id = '{id}' FOR KEY SHARE").as_str(),
+                    )
+                    .await
+                    .expect("what a link holds");
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    conn.execute("COMMIT").await.expect("commit");
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        Self(tasks)
+    }
+}
+impl Drop for Crowd {
+    fn drop(&mut self) {
+        self.0.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+}
+
+/// Writers of links that follow one another without a gap do not hold a change of
+/// audience up for longer than its limit: it is refused, and says to retry. Mutation:
+/// let either function wait inside `FOR UPDATE`, which no `lock_timeout` ends here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_that_is_never_free_does_not_hold_an_act_for_ever(pool: PgPool) {
+    let p = person(&pool, "545-crowd").await;
+    let to = person(&pool, "545-crowd-to").await.team;
+    let ends = one_of_each(&pool, &p).await;
+    let of = |ty: &str| ends.iter().find(|e| e.0 == ty).expect("an end").2;
+    let public = an_end(&pool, &p, "public").await;
+    let (paper, plan) = (of("paper"), of("workflow"));
+    let acts = [
+        ("claims", public, "40001", Act::Narrow(vec![public], "group")),
+        (
+            "workflows",
+            plan,
+            "40001",
+            Act::Sql(
+                format!(
+                    "SELECT public.epigraph_lock_workflows_for_audience_change(ARRAY['{plan}'::uuid])"
+                )
+                .leak(),
+            ),
+        ),
+        (
+            "papers",
+            paper,
+            "55P03",
+            Act::Sql(
+                format!("UPDATE papers SET owner_group_id = '{to}' WHERE id = '{paper}'").leak(),
+            ),
+        ),
+    ];
+    for (table, id, want, act) in acts {
+        let crowd = Crowd::on(&pool, table, id).await;
+        let mut conn = if table == "papers" {
+            pool.acquire().await.expect("acquire").detach()
+        } else {
+            session(&pool, p.agent).await
+        };
+        let from = std::time::Instant::now();
+        let out = tokio::time::timeout(Duration::from_secs(20), run(&mut conn, &act))
+            .await
+            .unwrap_or_else(|_| panic!("{table}: still waiting after 20 s"));
+        drop(crowd);
+        let e = out.expect_err("it is never free");
+        assert_eq!(code(&e), format!("{want} VIS04"), "{table}: {e}");
+        let took = from.elapsed().as_secs_f32();
+        assert!((4.5..9.0).contains(&took), "{table}: {took}");
+    }
+}
+
+/// The same for the evolve, which asks for the step's row `FOR UPDATE` and for the
+/// lineage's key: after ten seconds it is refused as a lost lock conflict, and the
+/// session's own `statement_timeout` is as it was. Mutation: leave the limit out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_that_is_never_free_does_not_hold_an_evolve_for_ever(pool: PgPool) {
+    let p = person(&pool, "544-evolve-crowd").await;
+    let step = an_end(&pool, &p, "public").await;
+    let crowd = Crowd::on(&pool, "claims", step).await;
+    let mut evolve = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL statement_timeout = '50s'")
+        .execute(&mut *evolve)
+        .await
+        .expect("statement_timeout");
+    let from = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(25),
+        WorkflowRepository::lock_step_lineage_for_evolve(&mut evolve, step),
+    )
+    .await
+    .expect("it gives up");
+    drop(crowd);
+    let e = out.expect_err("the step is never free").to_string();
+    assert_eq!(e, epigraph_db::lock_conflict_refusal().to_string());
+    let took = from.elapsed().as_secs_f32();
+    assert!((9.0..14.0).contains(&took), "{took}");
+    assert_eq!(
+        WorkflowRepository::lock_step_lineage_for_evolve(&mut evolve, step)
+            .await
+            .map_err(|e| e.to_string()),
+        Ok(true),
+        "the same transaction may ask again"
+    );
+    let own: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')")
+        .fetch_one(&mut *evolve)
+        .await
+        .expect("statement_timeout");
+    assert_eq!(own, "50s");
+}
+
+/// A link to an end the writer does not see is refused in the words, and as fast, as
+/// one to an end that is not there: idle or while someone changes the hidden row,
+/// whatever the link says of its own visibility. Mutation: leave out `edges_ends_exist`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hidden_end_answers_as_a_missing_one(pool: PgPool) {
+    let p = person(&pool, "544-hidden").await;
+    let q = person(&pool, "544-hidden-q").await;
+    let ends = one_of_each(&pool, &p).await;
+    let seen = an_end(&pool, &q, "public").await;
+    let mut conn = session(&pool, q.agent).await;
+    conn.execute("SET statement_timeout = '4s'")
+        .await
+        .expect("statement_timeout");
+    for (ty, table, hidden) in ends {
+        if !["claim", "evidence", "workflow", "analysis"].contains(&ty) {
+            continue;
+        }
+        for (held, is_source, private) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut change = pool.begin().await.expect("begin");
+            if held {
+                sqlx::query(&format!("SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE"))
+                    .bind(hidden)
+                    .execute(&mut *change)
+                    .await
+                    .expect("what a change of the row holds");
+            }
+            let mut said = Vec::new();
+            for id in [hidden, Uuid::new_v4()] {
+                let (one, other) = ((id, ty), (seen, "claim"));
+                let (src, tgt) = if is_source {
+                    (one, other)
+                } else {
+                    (other, one)
+                };
+                let e = sqlx::query(
+                    "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                        relationship, visibility) \
+                     VALUES ($1, $2, $3, $4, 'supports', $5)",
+                )
+                .bind(src.0)
+                .bind(src.1)
+                .bind(tgt.0)
+                .bind(tgt.1)
+                .bind(if private { "group" } else { "public" })
+                .execute(&mut conn)
+                .await
+                .expect_err("neither is an end for this session");
+                let db = e.as_database_error().expect("a database error");
+                said.push(format!(
+                    "{} {}",
+                    db.code().unwrap_or_default(),
+                    db.message().replace(&id.to_string(), "<id>")
+                ));
+            }
+            change.rollback().await.expect("rollback");
+            assert_eq!(said[0], said[1], "{ty}, held {held}, private {private}");
+            assert!(said[0].starts_with("23503 "), "{ty}: {}", said[0]);
+        }
+    }
+}
+
+/// The INSERT of a link takes the workflows before the claims, and two workflows in id
+/// order, whichever end they are: stopped at the later row, it holds the earlier one
+/// and nothing after. Mutation: lock the claims first, or the ends as they come.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_locks_its_workflows_first_and_in_id_order(pool: PgPool) {
+    let p = person(&pool, "544-order").await;
+    let q = person(&pool, "544-order-q").await;
+    let plan = |ends: Vec<(&'static str, &'static str, Uuid)>| {
+        ends.iter().find(|e| e.0 == "workflow").expect("a plan").2
+    };
+    let (a, b) = (
+        plan(one_of_each(&pool, &p).await),
+        plan(one_of_each(&pool, &q).await),
+    );
+    let (low, high) = (a.min(b), a.max(b));
+    let claim = an_end(&pool, &p, "public").await;
+    for (src, tgt, stop, free, held) in [
+        ((low, "workflow"), (high, "workflow"), high, None, Some(low)),
+        ((high, "workflow"), (low, "workflow"), high, None, Some(low)),
+        ((claim, "claim"), (low, "workflow"), low, Some(claim), None),
+        ((low, "workflow"), (claim, "claim"), low, Some(claim), None),
+    ] {
+        let mut act = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+            .bind(stop)
+            .execute(&mut *act)
+            .await
+            .expect("what an act holds");
+        let mut link = pool.acquire().await.expect("acquire").detach();
+        let (pid_a, pid_l) = (backend(&mut act).await, backend(&mut link).await);
+        let task = tokio::spawn(async move { words(run(&mut link, &Act::Link(src, tgt)).await) });
+        assert!(blocked(&pool, &task, pid_l, pid_a).await, "it waits");
+        let takes = |table: &'static str, id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(&format!(
+                    "SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE NOWAIT"
+                ))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .is_ok()
+            }
+        };
+        if let Some(claim) = free {
+            assert!(takes("claims", claim).await, "it holds a claim already");
+        }
+        if let Some(low) = held {
+            assert!(!takes("workflows", low).await, "it holds the lower id");
+        }
+        act.rollback().await.expect("rollback");
+        task.await.expect("join").expect("the link");
+    }
+}
+
+/// What moves a claim's links locks the plans at their ends before any claim: stopped
+/// at the plan, it holds neither claim. Mutation: leave `lock_plans_of_links_conn` out
+/// of any of the three.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_of_links_locks_the_plans_at_their_ends_first(pool: PgPool) {
+    let p = person(&pool, "544-move-plan").await;
+    let ends = one_of_each(&pool, &p).await;
+    let plan = ends.iter().find(|e| e.0 == "workflow").expect("a plan").2;
+    for what in ["mark", "unmark", "supersession"] {
+        let (from, onto) = (
+            an_end(&pool, &p, "public").await,
+            an_end(&pool, &p, "public").await,
+        );
+        let link = edge(&pool, (from, "claim"), (plan, "workflow"), "supports").await;
+        let mut record = DedupRevert::default();
+        if what == "unmark" {
+            record = move_links(&pool, "mark", from, onto, &record)
+                .await
+                .expect("the mark");
+        } else if what == "supersession" {
+            sqlx::query(
+                "WITH o AS (UPDATE claims SET is_current = false, embedding = NULL WHERE id = $1) \
+                 UPDATE claims SET supersedes = $1 WHERE id = $2",
+            )
+            .bind(from)
+            .bind(onto)
+            .execute(&pool)
+            .await
+            .expect("the supersession");
+        }
+        let mut act = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+            .bind(plan)
+            .execute(&mut *act)
+            .await
+            .expect("what an act holds");
+        let pid = backend(&mut act).await;
+        let task = {
+            let pool = pool.clone();
+            tokio::spawn(async move { move_links(&pool, what, from, onto, &record).await })
+        };
+        while !task.is_finished() && !someone_waits_for(&pool, pid).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!task.is_finished(), "{what}: did not wait");
+        sqlx::query("SELECT 1 FROM claims WHERE id = ANY ($1) ORDER BY id FOR UPDATE NOWAIT")
+            .bind(vec![from, onto])
+            .execute(&mut *act)
+            .await
+            .unwrap_or_else(|e| panic!("{what} holds a claim already: {e}"));
+        act.rollback().await.expect("rollback");
+        task.await.expect("join").expect("the move goes through");
+        let source: Uuid = sqlx::query_scalar("SELECT source_id FROM edges WHERE id = $1")
+            .bind(link)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        assert_eq!(source, if what == "unmark" { from } else { onto }, "{what}");
+    }
+}
+
+/// The share of a plan's claims with its rows, as the product runs it.
+async fn share_plan(conn: &mut PgConnection, plan: Uuid, claim: Uuid, team: Uuid) -> String {
+    let out = async {
+        conn.execute("BEGIN").await?;
+        WorkflowRepository::lock_lineages_for_audience_change(&mut *conn, &[plan])
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        run(&mut *conn, &Act::Share(vec![claim], team, false)).await?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT outcome FROM public.epigraph_share_workflow_rows($1, $2, 'test')",
+        )
+        .bind(vec![plan])
+        .bind(team)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok::<_, sqlx::Error>(rows.join(","))
+    }
+    .await;
+    match out {
+        Ok(said) => said,
+        Err(e) => format!("{e}"),
+    }
+}
+
+/// A share of a plan and a link from the plan to its claim, whichever is first: the
+/// share waits for the link, or the link for the share, and both go through. Mutation:
+/// lock the claims before the workflows in the trigger, or let 524 look once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_of_a_plan_and_a_link_from_it_in_either_order(pool: PgPool) {
+    let p = person(&pool, "545-plan").await;
+    for link_first in [true, false] {
+        let claim = an_end(&pool, &p, "home").await;
+        let plan: Uuid = sqlx::query_scalar(
+            "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, \
+                                    owner_group_id, visibility) \
+             VALUES (gen_random_uuid(), $1, 'a plan', 0, '{}', $2, 'group') RETURNING id",
+        )
+        .bind(format!("545-plan-{link_first}"))
+        .bind(p.home)
+        .fetch_one(&pool)
+        .await
+        .expect("a plan");
+        let first = edge(&pool, (plan, "workflow"), (claim, "claim"), "executes").await;
+        let mut link = session(&pool, p.agent).await;
+        let mut share = session(&pool, p.agent).await;
+        let (pid_l, pid_s) = (backend(&mut link).await, backend(&mut share).await);
+        let act = Act::Link((plan, "workflow"), (claim, "claim"));
+        let team = p.team;
+        if link_first {
+            link.execute("BEGIN").await.expect("begin");
+            run(&mut link, &act).await.expect("the link");
+            let task = tokio::spawn(async move {
+                let said = share_plan(&mut share, plan, claim, team).await;
+                share.execute("COMMIT").await.expect("commit the share");
+                said
+            });
+            assert!(blocked(&pool, &task, pid_s, pid_l).await, "the share waits");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            link.execute("COMMIT").await.expect("commit the link");
+            assert_eq!(task.await.expect("join"), "shared");
+        } else {
+            assert_eq!(share_plan(&mut share, plan, claim, team).await, "shared");
+            let task = tokio::spawn(async move { words(run(&mut link, &act).await) });
+            assert!(blocked(&pool, &task, pid_l, pid_s).await, "the link waits");
+            share.execute("COMMIT").await.expect("commit the share");
+            task.await.expect("join").expect("the link goes through");
+        }
+        let (is, meet) = edge_and_meet(&pool, first).await;
+        assert_eq!(is, meet, "link first: {link_first}");
+    }
+}
+
+/// 524's functions, without the lock of the rows before them, look for a row a link
+/// holds for a moment more than once; one that stays held is still a refusal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_of_plan_rows_waits_a_moment_for_a_link(pool: PgPool) {
+    let p = person(&pool, "545-rows").await;
+    for (held, want) in [(400, "shared"), (3000, "VIS04")] {
+        let claim = an_end(&pool, &p, "home").await;
+        let plan: Uuid = sqlx::query_scalar(
+            "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, \
+                                    owner_group_id, visibility) \
+             VALUES (gen_random_uuid(), $1, 'a plan', 0, '{}', $2, 'group') RETURNING id",
+        )
+        .bind(format!("545-rows-{held}"))
+        .bind(p.home)
+        .fetch_one(&pool)
+        .await
+        .expect("a plan");
+        edge(&pool, (plan, "workflow"), (claim, "claim"), "executes").await;
+        alone(&pool, p.agent, Act::Share(vec![claim], p.team, false)).await;
+        // Open before the row is held: the time it takes is not part of the hold.
+        let mut share = session(&pool, p.agent).await;
+        let mut link = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR KEY SHARE")
+            .bind(plan)
+            .execute(&mut *link)
+            .await
+            .expect("what a link holds");
+        let holder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(held)).await;
+            link.commit().await.expect("commit");
+        });
+        let from = std::time::Instant::now();
+        let out = sqlx::query_scalar::<_, String>(
+            "SELECT outcome FROM public.epigraph_share_workflow_rows($1, $2, 'test')",
+        )
+        .bind(vec![plan])
+        .bind(p.team)
+        .fetch_all(&mut share)
+        .await;
+        let took = from.elapsed();
+        let said = match out {
+            Ok(rows) => rows.join(","),
+            Err(e) => e.to_string(),
+        };
+        assert!(said.contains(want), "held {held} ms: {said}");
+        assert!(
+            took > Duration::from_millis(200),
+            "held {held} ms: the row was free after {took:?}"
+        );
+        assert!(
+            took < Duration::from_millis(2500),
+            "held {held} ms: {took:?}"
+        );
+        holder.await.expect("join");
+    }
+}
+
+/// The lock of an act's plans: a row the session reads is locked although it may not
+/// write it; one it does not read is passed over, and a held one not waited for.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_locks_the_plans_it_reads_and_no_other(pool: PgPool) {
+    let p = person(&pool, "545-reads").await;
+    let q = person(&pool, "545-reads-q").await;
+    let mut plans = Vec::new();
+    for visibility in ["public", "group"] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, \
+                                    owner_group_id, visibility) \
+             VALUES (gen_random_uuid(), '545-' || $2, 'a plan', 0, '{}', $1, $2) RETURNING id",
+        )
+        .bind(p.team)
+        .bind(visibility)
+        .fetch_one(&pool)
+        .await
+        .expect("a plan");
+        plans.push(id);
+    }
+    let mut conn = session(&pool, q.agent).await;
+    let mut hold = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+        .bind(plans[1])
+        .execute(&mut *hold)
+        .await
+        .expect("a change of the hidden plan");
+    conn.execute("BEGIN").await.expect("begin");
+    let from = std::time::Instant::now();
+    WorkflowRepository::lock_lineages_for_audience_change(&mut conn, &plans)
+        .await
+        .expect("the hidden plan is not waited for");
+    sqlx::query("SELECT public.epigraph_lock_workflows_for_audience_change($1)")
+        .bind(&plans)
+        .execute(&mut conn)
+        .await
+        .expect("nor when its id is known");
+    assert!(from.elapsed() < Duration::from_secs(1));
+    let free: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 FOR KEY SHARE SKIP LOCKED")
+            .bind(plans[0])
+            .fetch_optional(&pool)
+            .await
+            .expect("probe");
+    assert_eq!(free, None, "the public plan is locked against links");
+}
+
+/// Marks of claims that are linked with each other, at once: each takes the claims in
+/// one id order, the retired one included, and none is ended by a deadlock. Mutation:
+/// lock the retired claim before the others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn marks_of_linked_claims_at_once_do_not_deadlock(pool: PgPool) {
+    const N: usize = 8;
+    let p = person(&pool, "544-marks").await;
+    let mut wrong = Vec::new();
+    for _ in 0..4 {
+        let (mut from, mut onto) = (Vec::new(), Vec::new());
+        for _ in 0..N {
+            from.push(an_end(&pool, &p, "public").await);
+            onto.push(an_end(&pool, &p, "public").await);
+        }
+        for i in 0..N {
+            for j in 0..N {
+                if i != j {
+                    edge(&pool, (from[i], "claim"), (from[j], "claim"), "supports").await;
+                }
+            }
+        }
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(N));
+        let mut tasks = Vec::new();
+        for (from, onto) in from.into_iter().zip(onto) {
+            let (pool, start) = (pool.clone(), start.clone());
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                move_links(&pool, "mark", from, onto, &DedupRevert::default()).await
+            }));
+        }
+        for t in tasks {
+            if let Err(e) = t.await.expect("join") {
+                wrong.push(e.to_string());
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+// ===========================================================================
+// 6. The migrations and their undo
 // ===========================================================================
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -1287,6 +1822,26 @@ async fn both_migrations_refuse_over_another_body(pool: PgPool) {
     migrate(&pool, 543).await.expect("migrate below 544");
     for (version, name, signature) in [
         (544, "544-undo.sql", "public.epigraph_edges_tenancy()"),
+        (
+            544,
+            "544-undo.sql",
+            "public.epigraph_workflow_lock_readable(uuid)",
+        ),
+        (
+            544,
+            "544-undo.sql",
+            "public.epigraph_workflow_record_outcome(uuid, boolean, double precision)",
+        ),
+        (
+            545,
+            "545-undo.sql",
+            "public.epigraph_share_workflow_rows(uuid[], uuid, text)",
+        ),
+        (
+            545,
+            "545-undo.sql",
+            "public.epigraph_return_workflow_rows(uuid[], text)",
+        ),
         (
             545,
             "545-undo.sql",

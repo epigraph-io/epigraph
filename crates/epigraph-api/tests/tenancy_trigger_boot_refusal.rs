@@ -1038,11 +1038,12 @@ async fn a_database_with_494_undone_still_boots(pool: PgPool) {
 async fn a_dropped_544_trigger_is_refused(pool: PgPool) {
     sqlx::raw_sql(
         "DROP TRIGGER zz_waits_for_links ON public.papers; \
+         DROP TRIGGER edges_ends_exist ON public.edges; \
          DROP TRIGGER edges_tenancy_no_widening ON public.edges;",
     )
     .execute(&pool)
     .await
-    .expect("drop two of 544's triggers");
+    .expect("drop three of 544's triggers");
     let state = AppState::with_db(pool, ApiConfig::default());
     let msg = state
         .assert_tenancy_triggers_armed()
@@ -1051,6 +1052,7 @@ async fn a_dropped_544_trigger_is_refused(pool: PgPool) {
         .to_string();
     for name in [
         "papers.zz_waits_for_links",
+        "edges.edges_ends_exist",
         "edges.edges_tenancy_no_widening",
     ] {
         assert!(msg.contains(name), "{name} is not named; got: {msg}");

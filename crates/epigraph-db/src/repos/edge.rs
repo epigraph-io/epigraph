@@ -649,13 +649,80 @@ impl EdgeRepository {
     /// trigger locks the ends of each link after the link's own row (544), and an
     /// act that changes who reads one of the claims holds the claim before it
     /// writes its links. Taken here first, the two wait for each other instead of
-    /// deadlocking.
+    /// deadlocking. The workflows those links name come before the claims, as the
+    /// trigger and every act take them; a writer that locks a claim before it calls
+    /// this has called [`Self::lock_plans_of_links_conn`] before that.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
     pub(crate) async fn lock_claims_of_links_conn(
         conn: &mut sqlx::PgConnection,
         claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        Self::lock_plans_of_links_conn(&mut *conn, claims).await?;
+        Self::lock_claims_of_links_around_conn(conn, claims, None).await
+    }
+
+    /// The workflows `claims`' links in force name at either end, locked `FOR KEY
+    /// SHARE` in id order: a writer that will re-point such a link takes them
+    /// before its first claim row.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_plans_of_links_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT 1 FROM workflows w \
+              WHERE w.id = ANY(ARRAY( \
+                    SELECT e.source_id FROM edges e \
+                     WHERE e.target_id = ANY($1) AND e.target_type = 'claim' \
+                       AND e.source_type = 'workflow' AND e.valid_to IS NULL \
+                    UNION \
+                    SELECT e.target_id FROM edges e \
+                     WHERE e.source_id = ANY($1) AND e.source_type = 'claim' \
+                       AND e.target_type = 'workflow' AND e.valid_to IS NULL)) \
+              ORDER BY w.id FOR KEY SHARE",
+        )
+        .bind(claims)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// The locks a writer that retires `retired` onto `onto` needs, before it
+    /// writes anything: the workflows and the claims of
+    /// [`Self::lock_claims_of_links_conn`], with `retired`'s own row `FOR UPDATE` at
+    /// its place in the one id order. Two retirements of claims that are linked to
+    /// each other then wait for each other instead of deadlocking.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_claims_of_retirement_conn(
+        conn: &mut sqlx::PgConnection,
+        retired: Uuid,
+        onto: Uuid,
+    ) -> Result<(), DbError> {
+        let claims = [retired, onto];
+        Self::lock_plans_of_links_conn(&mut *conn, &claims).await?;
+        Self::lock_claims_of_links_around_conn(&mut *conn, &claims, Some((retired, true))).await?;
+        sqlx::query(
+            "-- VISIBILITY-EXEMPT: WRITE path (a lock); it returns nothing about a row.\n\
+             SELECT 1 FROM claims c WHERE c.id = $1 FOR UPDATE",
+        )
+        .bind(retired)
+        .execute(&mut *conn)
+        .await?;
+        Self::lock_claims_of_links_around_conn(conn, &claims, Some((retired, false))).await
+    }
+
+    /// The claims of [`Self::lock_claims_of_links_conn`]: all of them, or with
+    /// `part` those before (`true`) or after (`false`) one id.
+    async fn lock_claims_of_links_around_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+        part: Option<(Uuid, bool)>,
     ) -> Result<(), DbError> {
         sqlx::query(
             r#"-- VISIBILITY-EXEMPT: WRITE path (locks); it returns nothing about a row.
@@ -672,9 +739,12 @@ impl EdgeRepository {
                        UNION
                        SELECT v.claim_id FROM far f JOIN evidence v ON v.id = f.id
                         WHERE f.kind = 'evidence'))
+               AND ($2::uuid IS NULL OR ($3 AND c.id < $2) OR (NOT $3 AND c.id > $2))
              ORDER BY c.id FOR KEY SHARE"#,
         )
         .bind(claims)
+        .bind(part.map(|(id, _)| id))
+        .bind(part.is_some_and(|(_, before)| before))
         .execute(&mut *conn)
         .await?;
         Ok(())

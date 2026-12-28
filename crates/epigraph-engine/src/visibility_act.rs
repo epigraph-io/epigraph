@@ -301,7 +301,8 @@
 //! 2. the rows of every workflow it concerns, all generations, in id order and
 //!    in one pass: the named workflow's, and those whose plans hold a claim it
 //!    takes. Every plan edit, and an ingest that adds a generation, takes them
-//!    before its claims too;
+//!    before its claims too, and so does a writer of a link to or from a workflow
+//!    (544). The act asks for them in short turns, for at most 5 s (545);
 //! 3. the claims, in id order (for a share, 479's one statement);
 //! 4. their edges.
 //!
@@ -635,7 +636,7 @@ async fn lock_plans(
     plans: &[Uuid],
 ) -> Result<(), VisibilityActError> {
     if !plans.is_empty() {
-        WorkflowRepository::lock_lineages_for_deprecation(&mut *conn, plans).await?;
+        WorkflowRepository::lock_lineages_for_audience_change(&mut *conn, plans).await?;
     }
     Ok(())
 }

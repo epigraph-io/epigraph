@@ -1,8 +1,10 @@
 -- Undo migration 544 (link_ends_are_locked): restore 482's `epigraph_edges_tenancy()`
--- byte for byte, and drop the triggers and the three functions 544 added.
+-- byte for byte and the row lock of 237's `epigraph_workflow_lock_readable` and
+-- `epigraph_workflow_record_outcome`, and drop the triggers and the three functions
+-- 544 added.
 --
 -- ORDER: AFTER 545-undo.sql (this refuses while 545's lock functions stand), BEFORE
--- 482-undo.sql, which refuses 544's body. None against the binaries.
+-- 482-undo.sql, which refuses 544's body, and 237-undo.sql. None against the binaries.
 --
 -- WHAT IT LEAVES: every row, and 544's `_sqlx_migrations` row (re-introducing the rule
 -- is a NEW migration). From here a link written while the audience of one of its ends
@@ -10,7 +12,8 @@
 -- counts such links.
 --
 -- Run on the migration (superuser) DSN. One transaction, idempotent. PRECONDITION: the
--- live body is 544's or 482's, else it refuses (55000) and changes nothing.
+-- live bodies are 544's or the ones it edited, else it refuses (55000) and changes
+-- nothing.
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 
@@ -32,6 +35,37 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 END $$;
+
+DO $do$
+DECLARE
+    r record;
+    v_md5 text;
+BEGIN
+    FOR r IN SELECT * FROM (VALUES
+        ('public.epigraph_workflow_lock_readable(uuid)',
+         '8bcb714cdc158cf2a7103fe24be57947', '415e6b8e6452faa072144f2f7cba64fb'),
+        ('public.epigraph_workflow_record_outcome(uuid, boolean, double precision)',
+         '66269c7bd39485eec7575dea31f7536d', '36c3a3aaccebd979f64d5d24d75526c9')) x(fn, was, becomes)
+    LOOP
+        SELECT md5(p.prosrc) INTO v_md5 FROM pg_catalog.pg_proc p
+         WHERE p.oid = to_regprocedure(r.fn);
+        IF v_md5 IS NOT DISTINCT FROM r.becomes THEN
+            CONTINUE;
+        ELSIF v_md5 IS DISTINCT FROM r.was THEN
+            RAISE EXCEPTION '544-undo: % (prosrc md5 %) is neither 544''s body nor 237''s: a later '
+                            'migration re-stated it. Undo that one first; nothing was changed',
+                r.fn, COALESCE(v_md5, '(absent)')
+                USING ERRCODE = '55000';
+        END IF;
+        EXECUTE replace(pg_catalog.pg_get_functiondef(to_regprocedure(r.fn)),
+                        'FOR NO KEY UPDATE OF w;', 'FOR UPDATE OF w;');
+        IF (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p
+             WHERE p.oid = to_regprocedure(r.fn)) IS DISTINCT FROM r.becomes THEN
+            RAISE EXCEPTION '544-undo: the restored % is not the expected one; nothing was changed',
+                r.fn USING ERRCODE = '55000';
+        END IF;
+    END LOOP;
+END $do$;
 
 -- 482's body.
 CREATE OR REPLACE FUNCTION public.epigraph_edges_tenancy() RETURNS trigger
@@ -121,6 +155,7 @@ BEGIN
 END $$;
 
 DROP TRIGGER IF EXISTS edges_tenancy_no_widening ON public.edges;
+DROP TRIGGER IF EXISTS edges_ends_exist ON public.edges;
 DO $$
 DECLARE t text;
 BEGIN

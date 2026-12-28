@@ -760,6 +760,11 @@ impl ClaimRepository {
         // between gets its lock in `migrate_superseded_edges`.
         if let Ok(chain) = canonical_chain(&mut tx, viewer, new_id, ChainLock::None).await? {
             if let Some(&head) = chain.last() {
+                crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(
+                    &mut tx,
+                    &[old_id, head],
+                )
+                .await?;
                 lock_repoint_destination(&mut tx, head).await?;
                 crate::repos::edge::EdgeRepository::lock_link_endpoint_for_repoint(&mut tx, head)
                     .await?;
@@ -1244,6 +1249,9 @@ async fn migrate_superseded_edges(
     };
     // The incoming re-point below can move a workflow's `executes` edge onto
     // `onto`'s step lineage: serialize with an `evolve_step` of that lineage.
+    // The workflows of the links it moves come before any claim row.
+    crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(&mut *conn, &[old_uuid, onto])
+        .await?;
     lock_repoint_destination(&mut *conn, onto).await?;
     // Then with every link writer that names `onto` (row, lineage key, link
     // key: the row first, so a cascade queued behind an `evolve_step` of

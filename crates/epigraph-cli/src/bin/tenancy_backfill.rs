@@ -3592,6 +3592,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // from it by row security: it locks nothing and raises nothing (fails OPEN,
     // silently: such a link can keep the audience its end had before).
     ("epigraph_audience_change_waits_for_links", 544),
+    // 545: locks the plan rows the session reads for a share, a take-back or a
+    // privatization batch, as 237's lock does for a plan edit. Refuses an elevated
+    // session (WFO01); returns nothing.
+    ("epigraph_lock_workflows_for_audience_change", 545),
     // 538: the two answers about the whole FORCEd event log. Under a non-member
     // owner both read only the rows about no private claim or edge, with no
     // error: the latest version comes out too low, so the snapshot route refuses
@@ -5587,6 +5591,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_narrow_claims",
         "public.epigraph_narrow_claims(uuid[], text, text)",
+        true,
+    ),
+    // 545: share_claims_with_team and narrow_claims (MCP and REST) lock the plans
+    // that run their claims through it.
+    (
+        "epigraph_lock_workflows_for_audience_change",
+        "public.epigraph_lock_workflows_for_audience_change(uuid[])",
         true,
     ),
     // 524: share_claims_with_team and narrow_claims (MCP and REST) call the two

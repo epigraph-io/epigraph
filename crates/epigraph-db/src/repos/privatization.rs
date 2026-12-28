@@ -3225,28 +3225,30 @@ impl PrivatizationRepository {
     /// batch writes both too: the claims, then the rows
     /// [`Self::restrict_plan_workflows_conn`] moves. Taking the rows here first
     /// gives every one of them the same order, so a plan edit and a batch wait
-    /// for each other and neither is ended as a deadlock. Only a public row can
+    /// for each other and neither is ended as a deadlock. As a share locks them
+    /// (migration 545), against the links being written to them too, and for no
+    /// longer than it asks for the claims. Only a public row can
     /// be moved by the batch, so only those are locked; the later statement
     /// still decides, on the state after the claims moved, which of them move.
     async fn lock_public_plans_of_claims_conn(
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "SELECT 1 FROM public.workflows w \
+        let plans: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT w.id FROM public.workflows w \
               WHERE w.visibility = 'public' \
                 AND EXISTS (SELECT 1 FROM public.edges e \
                              WHERE e.source_id = w.id \
                                AND e.source_type = 'workflow' AND e.target_type = 'claim' \
                                AND e.relationship = 'executes' \
                                AND e.target_id = ANY($1)) \
-              ORDER BY w.id FOR UPDATE OF w",
+              ORDER BY w.id",
         )
         .bind(claim_ids)
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
-        .map(|_| ())
-        .map_err(|source| DbError::QueryFailed { source })
+        .map_err(|source| DbError::QueryFailed { source })?;
+        crate::WorkflowRepository::lock_rows_for_audience_change(conn, &plans).await
     }
 
     /// `restrict`: move a batch of claims into the target group.
@@ -3855,6 +3857,31 @@ impl PrivatizationRepository {
         correlation_id: Option<&str>,
         target_group_id: Uuid,
     ) -> Result<u64, DbError> {
+        // Every row the statement below may lock, first and in short turns: its
+        // `FOR UPDATE` would wait for one writer of a link after another.
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT w.id FROM public.workflows w
+             WHERE w.visibility = 'group' AND w.owner_group_id = $2
+               AND (w.id IN (SELECT a.entity_id FROM public.privatization_audit a
+                              WHERE a.plan_id = $1 AND a.kind = 'workflow'
+                                AND a.action = 'item.apply')
+                    OR w.id IN (SELECT e.source_id
+                                  FROM public.edges e
+                                  JOIN public.privatization_plan_items i
+                                    ON i.plan_id = $1 AND i.kind = 'claim'
+                                   AND i.entity_id = e.target_id AND i.state = 'reverted'
+                                 WHERE e.source_type = 'workflow' AND e.target_type = 'claim'
+                                   AND e.relationship = 'executes'))
+             ORDER BY w.id
+            "#,
+        )
+        .bind(plan_id)
+        .bind(target_group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        crate::WorkflowRepository::lock_rows_for_audience_change(&mut *conn, &rows).await?;
         let restored: Vec<Uuid> = sqlx::query_scalar(
             r#"
             WITH own AS (

@@ -25,9 +25,13 @@
 --
 -- WHAT IS LOCKED. For each end the row `epigraph_node_tenancy` reads. For an evidence
 -- end also the claim it belongs to, because the evidence follows that claim. The
--- claims first, in one statement and in id order (the order of 479, and of every act
--- on several claims), then the other rows. An end with no row, or of a type without a
--- tenancy, takes no lock.
+-- workflows first, then the claims, each in one statement and in id order (the order
+-- of the plan edits and of every act on several of them), then the other rows. An end
+-- with no row, or of a type without a tenancy, takes no lock.
+--
+-- WHO MAY WAIT. `edges_ends_exist` runs 530's check of the ends once more, before
+-- `edges_tenancy`: an end the writing session does not see is refused there, in the
+-- words of an end that does not exist, before anything is locked or decided.
 --
 -- THE OTHER SIDE. A BEFORE UPDATE trigger on each of those twelve tables takes the row
 -- `FOR UPDATE` when, and only when, its owner or visibility changes (for an agent its
@@ -35,14 +39,23 @@
 -- next writes the same row would be waited for while it waits. The acts on claims
 -- therefore take the strong lock before anything else; 545 and the binaries see to
 -- that.
--- A document's ingest can hold a paper for minutes. A session with no `lock_timeout`
--- of its own therefore waits 5 s here and then fails (55P03, which the callers report
--- as a conflict to retry). An author's record is waited for earlier, by 475's guard,
--- for as long as the session lets it, as before.
+-- It asks again and again and never waits inside `FOR UPDATE`: that waits for one link
+-- writer after another, and new ones can join, so a busy row would hold it for ever and
+-- no `lock_timeout` would end it. After 5 s, or the session's own `lock_timeout`, the
+-- change fails (55P03, which the callers report as a conflict to retry). An author's
+-- record is waited for earlier, by 475's guard, for as long as the session lets it, as
+-- before.
 --
--- LOCK ORDER. A writer's advisory locks (link ends, then the link or its pair), then
--- this lock, then the claim rows it writes. Two transactions of several links can
--- never wait for each other here.
+-- LOCK ORDER. A writer's advisory locks (a step's lineage, link ends, the link or its
+-- pair), then this lock (workflow rows, claim rows, other ends), then the claim rows it
+-- writes. Two transactions of several links can never wait for each other here.
+--
+-- PLAN EDITS. `add_step`, `delete_step` and `evolve_step` lock the plan's `workflows`
+-- row first and may then wait for the step's lineage, whose key a writer of an
+-- `executes` link already holds when it gets here. So 237's lock of that row
+-- (`epigraph_workflow_lock_readable`) becomes `FOR NO KEY UPDATE`: it still excludes
+-- every other plan edit and every act, and no link writer. 237's
+-- `epigraph_workflow_record_outcome` does the same; it changes no audience either.
 --
 -- A re-point locks both ends the link has afterwards.
 --
@@ -63,14 +76,17 @@
 -- ===================================================================
 --
 -- With 545, in one run. No order against the binaries: an older one takes the weaker
--- lock before a privatization batch, and the trigger then upgrades it. No row is
--- changed. `CREATE TRIGGER` on thirteen tables waits at most 3 s for the transactions
+-- lock before a privatization batch, and the trigger then upgrades it. Until it is
+-- replaced, an older `evolve_step` can still meet a writer of an `executes` link in a
+-- circle over the step's own row (`40P01`, nothing written, retry). No row is changed.
+-- `CREATE TRIGGER` on thirteen tables waits at most 3 s for the transactions
 -- that write them (`lock_timeout`; re-run on a timeout).
 --
--- Undo: `docs/runbooks/544-undo.sql`, after `545-undo.sql` and before `482-undo.sql`.
+-- Undo: `docs/runbooks/544-undo.sql`, after `545-undo.sql` and before `482-undo.sql`
+-- and `237-undo.sql`.
 --
--- GUARD: re-states 482's `epigraph_edges_tenancy` and refuses (55000) over any other
--- body.
+-- GUARD: re-states 482's `epigraph_edges_tenancy` and edits the locking statement of
+-- 237's two functions, and refuses (55000) over any other body of the three.
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -95,19 +111,26 @@ RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
+    v_workflows uuid[] := ARRAY[]::uuid[];
     v_claims uuid[] := ARRAY[]::uuid[];
     v_ids CONSTANT uuid[] := ARRAY[p_source, p_target];
     v_types CONSTANT text[] := ARRAY[p_source_type, p_target_type];
     v_id uuid;
 BEGIN
     FOR i IN 1..2 LOOP
-        IF v_types[i] = 'claim' THEN
+        IF v_types[i] = 'workflow' THEN
+            v_workflows := v_workflows || v_ids[i];
+        ELSIF v_types[i] = 'claim' THEN
             v_claims := v_claims || v_ids[i];
         ELSIF v_types[i] = 'evidence' THEN
             v_claims := v_claims
                 || ARRAY(SELECT e.claim_id FROM public.evidence e WHERE e.id = v_ids[i]);
         END IF;
     END LOOP;
+    IF v_workflows <> ARRAY[]::uuid[] THEN
+        PERFORM 1 FROM public.workflows w
+          WHERE w.id = ANY (v_workflows) ORDER BY w.id FOR KEY SHARE;
+    END IF;
     IF v_claims <> ARRAY[]::uuid[] THEN
         PERFORM 1 FROM public.claims c
           WHERE c.id = ANY (v_claims) ORDER BY c.id FOR KEY SHARE;
@@ -121,8 +144,6 @@ BEGIN
                 PERFORM 1 FROM public.agents x WHERE x.id = v_id FOR KEY SHARE;
             WHEN 'paper' THEN
                 PERFORM 1 FROM public.papers x WHERE x.id = v_id FOR KEY SHARE;
-            WHEN 'workflow' THEN
-                PERFORM 1 FROM public.workflows x WHERE x.id = v_id FOR KEY SHARE;
             WHEN 'frame' THEN
                 PERFORM 1 FROM public.frames x WHERE x.id = v_id FOR KEY SHARE;
             WHEN 'context' THEN
@@ -143,8 +164,8 @@ BEGIN
     END LOOP;
 END $$;
 COMMENT ON FUNCTION public.epigraph_lock_edge_ends(uuid, text, uuid, text) IS
-    'Migration 544: FOR KEY SHARE on the rows that decide a link''s tenancy: the claims in id '
-    'order, then the others. epigraph_node_tenancy''s types, no more and no fewer.';
+    'Migration 544: FOR KEY SHARE on the rows that decide a link''s tenancy: the workflows, then '
+    'the claims, each in id order, then the others. epigraph_node_tenancy''s types, no more and no fewer.';
 
 -- 482's body; delta = the lock before the first read, and TEN12.
 CREATE OR REPLACE FUNCTION public.epigraph_edges_tenancy() RETURNS trigger
@@ -243,23 +264,68 @@ BEGIN
     RETURN NEW;
 END $$;
 
+-- Before `edges_tenancy` (triggers of one event run in name order), as the session that
+-- writes: an end it does not see is answered as one that is not there, and at once.
+-- `edges_validate_refs` still asks last, about the row as it is stored.
+CREATE TRIGGER edges_ends_exist
+    BEFORE INSERT OR UPDATE OF source_id, target_id ON public.edges
+    FOR EACH ROW EXECUTE FUNCTION public.trigger_validate_edge_refs();
+
+-- 237's two bodies; delta = the strength of the row lock.
+DO $do$
+DECLARE
+    r record;
+    v_def text;
+BEGIN
+    FOR r IN SELECT * FROM (VALUES
+        ('public.epigraph_workflow_lock_readable(uuid)',
+         '415e6b8e6452faa072144f2f7cba64fb', '8bcb714cdc158cf2a7103fe24be57947'),
+        ('public.epigraph_workflow_record_outcome(uuid, boolean, double precision)',
+         '36c3a3aaccebd979f64d5d24d75526c9', '66269c7bd39485eec7575dea31f7536d')) x(fn, was, becomes)
+    LOOP
+        IF (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p
+             WHERE p.oid = to_regprocedure(r.fn)) IS DISTINCT FROM r.was THEN
+            RAISE EXCEPTION '544: % is not the body this file edits (237''s); edit the present '
+                            'body in a later migration instead. Nothing was changed', r.fn
+                USING ERRCODE = '55000';
+        END IF;
+        v_def := pg_catalog.pg_get_functiondef(to_regprocedure(r.fn));
+        EXECUTE replace(v_def, 'FOR UPDATE OF w;', 'FOR NO KEY UPDATE OF w;');
+        IF (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p
+             WHERE p.oid = to_regprocedure(r.fn)) IS DISTINCT FROM r.becomes THEN
+            RAISE EXCEPTION '544: the edited % is not the expected one; nothing was changed', r.fn
+                USING ERRCODE = '55000';
+        END IF;
+    END LOOP;
+END $do$;
+
 -- ===================================================================
 -- B. A CHANGE OF AUDIENCE WAITS FOR THE LINKS BEING WRITTEN
 -- ===================================================================
 CREATE FUNCTION public.epigraph_audience_change_waits_for_links() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_was text := pg_catalog.current_setting('lock_timeout');
+DECLARE
+    v_own integer := (SELECT s.setting::integer FROM pg_catalog.pg_settings s
+                       WHERE s.name = 'lock_timeout');
+    v_until timestamptz := pg_catalog.clock_timestamp()
+        + CASE WHEN v_own > 0 THEN v_own ELSE 5000 END * interval '1 millisecond';
+    v_got integer;
 BEGIN
-    IF v_was = '0' THEN
-        PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
-    END IF;
-    EXECUTE pg_catalog.format('SELECT 1 FROM %I.%I x WHERE x.id = $1 FOR UPDATE',
-                              TG_TABLE_SCHEMA, TG_TABLE_NAME) USING OLD.id;
-    IF v_was = '0' THEN
-        PERFORM pg_catalog.set_config('lock_timeout', v_was, true);
-    END IF;
-    RETURN NEW;
+    LOOP
+        -- The UPDATE holds the row, so only a lock beside its own can be in the way.
+        EXECUTE pg_catalog.format(
+            'SELECT 1 FROM %I.%I x WHERE x.id = $1 FOR UPDATE SKIP LOCKED',
+            TG_TABLE_SCHEMA, TG_TABLE_NAME) INTO v_got USING OLD.id;
+        IF v_got IS NOT NULL THEN
+            RETURN NEW;
+        END IF;
+        IF pg_catalog.clock_timestamp() >= v_until THEN
+            RAISE EXCEPTION 'VIS04: links to this row are being written; nothing was changed, '
+                            'retry' USING ERRCODE = 'lock_not_available';
+        END IF;
+        PERFORM pg_catalog.pg_sleep(0.01);
+    END LOOP;
 END $$;
 COMMENT ON FUNCTION public.epigraph_audience_change_waits_for_links() IS
     'Migration 544: the other side of epigraph_lock_edge_ends.';

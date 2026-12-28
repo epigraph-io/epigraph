@@ -813,6 +813,7 @@ impl ClaimRepository {
         use sqlx::Acquire;
         let dup_uuid: Uuid = dup.into();
         let mut tx = conn.begin().await?;
+        lock_plans_of_the_mark(&mut tx, viewer, dup_uuid).await?;
         // Every read below is filtered by the viewer, like the writes: a claim
         // or edge it cannot read is "not marked", never an existence oracle.
         let sql = viewer.splice(
@@ -1305,6 +1306,34 @@ impl ClaimRepository {
     }
 }
 
+/// The workflows at the ends of the links an un-mark of `dup` may move back, locked
+/// before the un-mark's first claim row. Nothing is decided here: the act reads the
+/// mark and the chain again under its own locks, and a link that came between gets its
+/// lock in [`reverse_marked_duplicate`].
+async fn lock_plans_of_the_mark(
+    conn: &mut sqlx::PgConnection,
+    viewer: &crate::visibility::Viewer,
+    dup: Uuid,
+) -> Result<(), DbError> {
+    let sql = viewer.splice(
+        "SELECT c.supersedes FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */",
+        2,
+    );
+    let mut q = sqlx::query_scalar::<_, Option<Uuid>>(&sql).bind(dup);
+    if let Some(g) = viewer.group_bind() {
+        q = q.bind(g);
+    }
+    let Some(canonical) = q.fetch_optional(&mut *conn).await?.flatten() else {
+        return Ok(());
+    };
+    let Ok(mut claims) = canonical_chain(&mut *conn, viewer, canonical, ChainLock::None).await?
+    else {
+        return Ok(());
+    };
+    claims.push(dup);
+    crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(conn, &claims).await
+}
+
 /// Why the un-mark refuses `dup`, retired with no in-force dedup identity edge
 /// to the claim it supersedes: [`legacy_mark_refusal`]'s reason for a legacy
 /// `fuzzy_dedup_claims` mark, otherwise that it was retired by another act.
@@ -1454,6 +1483,12 @@ async fn mark_duplicate_act(
             })
         }
     }
+    // Before the first row lock: the duplicate's row and the ends of the links the
+    // mark moves, in one order.
+    crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+        &mut *conn, dup_uuid, canon_uuid,
+    )
+    .await?;
     let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
         SELECT supersedes, COALESCE(is_current, true), candidate_state = 'candidate'
@@ -1496,12 +1531,6 @@ async fn mark_duplicate_act(
         // canonical (`repair_marked_duplicate`).
         return Err(DbError::waiting_candidate("claim", dup_uuid));
     }
-    // Before the first of the duplicate's links is touched.
-    crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(
-        &mut *conn,
-        &[dup_uuid, canon_uuid],
-    )
-    .await?;
     // Null both embedding columns in the same statement as is_current=false
     // so the CHECK constraint chk_deprecated_no_embedding (migration 052)
     // is not violated mid-transaction. Dropping it from semantic search is
@@ -1701,6 +1730,11 @@ async fn repair_marked_duplicate(
     //
     // That incoming retarget can move a workflow's `executes` edge onto the
     // canonical's step lineage: serialize with an `evolve_step` of it first.
+    crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(
+        &mut *conn,
+        &[dup_uuid, canon_uuid],
+    )
+    .await?;
     lock_repoint_destination(&mut *conn, canon_uuid).await?;
     // The duplicate's role, before any edge below moves or is retracted.
     let compound_duplicate = crate::repos::claim_role::is_compound_by_definer(&mut *conn, dup_uuid)
@@ -2560,6 +2594,8 @@ async fn reverse_marked_duplicate(
     let chain: Vec<Uuid> = canonical_chain.to_vec();
     // The re-target back below can move a workflow's `executes` edge onto the
     // duplicate's step lineage: serialize with an `evolve_step` of it.
+    let of_the_mark = [chain.as_slice(), &[dup_uuid]].concat();
+    crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(&mut *conn, &of_the_mark).await?;
     lock_repoint_destination(&mut *conn, dup_uuid).await?;
     let mut out = DedupReversal::default();
     let mut drifted: Vec<Uuid> = Vec::new();
@@ -2579,11 +2615,7 @@ async fn reverse_marked_duplicate(
     let recorded_tenancy = |id: Uuid| record.edge_tenancy.iter().find(|t| t.id == id);
     // Asked before the edges move back, while the canonical is still an
     // endpoint and explains the group the mark's re-point gave them.
-    crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(
-        &mut *conn,
-        &[chain.as_slice(), &[dup_uuid]].concat(),
-    )
-    .await?;
+    crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(&mut *conn, &of_the_mark).await?;
     let on_canonical: Vec<Uuid> = sqlx::query_scalar(
         r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
          SELECT id FROM edges

@@ -1,9 +1,11 @@
 -- Undo migration 545 (acts_wait_for_link_writers): put back the statements it replaced
--- in `epigraph_lock_claims_for_share` (479), `epigraph_publicize_claims` (482) and
--- `epigraph_narrow_claims` (516), and drop its two lock functions.
+-- in `epigraph_lock_claims_for_share` (479), `epigraph_publicize_claims` (482),
+-- `epigraph_narrow_claims` (516), `epigraph_share_workflow_rows` and
+-- `epigraph_return_workflow_rows` (524), and drop its three lock functions.
 --
--- ORDER: roll the binaries back first (a privatization batch calls the lock function),
--- then this, BEFORE 544-undo.sql, 516-undo.sql, 482-undo.sql and 479-undo.sql.
+-- ORDER: roll the binaries back first (a share, a take-back and a privatization batch
+-- call the lock functions), then this, BEFORE 544-undo.sql, 524-undo.sql,
+-- 516-undo.sql, 482-undo.sql and 479-undo.sql.
 --
 -- WHAT IT LEAVES: every row, and 545's `_sqlx_migrations` row (re-introducing the rule
 -- is a NEW migration). While 544 stands, an act and a link writer can then end in a
@@ -27,7 +29,11 @@ BEGIN
         ('public.epigraph_publicize_claims(uuid[], text)',
          'e56658690b41d6a880ead9917acd280d', 'e47dfb11e4beefc1ba40992450049900'),
         ('public.epigraph_narrow_claims(uuid[], text, text)',
-         '2394cc5571ce455f900d876ab4d6cf2b', 'c8f39f660cd2c3c723464f3294e7722e')) x(fn, was, becomes)
+         '2394cc5571ce455f900d876ab4d6cf2b', 'c8f39f660cd2c3c723464f3294e7722e'),
+        ('public.epigraph_share_workflow_rows(uuid[], uuid, text)',
+         'ed0566993820f74bea75602615b80a8c', '1ee5c40a372a6acaa82f0f8d42fb1cf1'),
+        ('public.epigraph_return_workflow_rows(uuid[], text)',
+         '2f82ce88aae84151144b1c808be7f46a', '5108e4b4b4e4a1eeb6f8dedabebedc6f')) x(fn, was, becomes)
     LOOP
         SELECT md5(p.prosrc) INTO v_md5 FROM pg_catalog.pg_proc p
          WHERE p.oid = to_regprocedure(r.fn);
@@ -87,10 +93,62 @@ $old$, $new$    PERFORM 1 FROM public.claims c
       ORDER BY c.id FOR NO KEY UPDATE;
 $new$);
     EXECUTE v_def;
+    -- epigraph_share_workflow_rows
+    v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_share_workflow_rows(uuid[], uuid, text)'));
+    v_def := replace(v_def, $old$    -- 545: a link to one of them may be being written; that is short.
+    FOR v_try IN 1..40 LOOP
+        SELECT count(*) INTO v_all FROM public.workflows w
+         WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group' AND w.owner_group_id = v_home;
+        SELECT array_agg(l.id ORDER BY l.id) INTO v_mine FROM (
+            SELECT w.id FROM public.workflows w
+             WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group' AND w.owner_group_id = v_home
+             ORDER BY w.id FOR UPDATE SKIP LOCKED) l;
+        v_mine := COALESCE(v_mine, ARRAY[]::uuid[]);
+        EXIT WHEN v_all = cardinality(v_mine);
+        PERFORM pg_catalog.pg_sleep(0.025);
+    END LOOP;
+$old$, $new$    SELECT count(*) INTO v_all FROM public.workflows w
+     WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group' AND w.owner_group_id = v_home;
+    SELECT array_agg(l.id ORDER BY l.id) INTO v_mine FROM (
+        SELECT w.id FROM public.workflows w
+         WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group' AND w.owner_group_id = v_home
+         ORDER BY w.id FOR UPDATE SKIP LOCKED) l;
+    v_mine := COALESCE(v_mine, ARRAY[]::uuid[]);
+$new$);
+    EXECUTE v_def;
+    -- epigraph_return_workflow_rows
+    v_def := pg_catalog.pg_get_functiondef(to_regprocedure('public.epigraph_return_workflow_rows(uuid[], text)'));
+    v_def := replace(v_def, $old$    -- 545: a link to one of them may be being written; that is short.
+    FOR v_try IN 1..40 LOOP
+        SELECT count(*) INTO v_all FROM public.workflows w
+         WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group'
+           AND w.owner_group_id IS DISTINCT FROM v_home;
+        SELECT array_agg(l.id ORDER BY l.id) INTO v_away FROM (
+            SELECT w.id FROM public.workflows w
+             WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group'
+               AND w.owner_group_id IS DISTINCT FROM v_home
+             ORDER BY w.id FOR UPDATE SKIP LOCKED) l;
+        v_away := COALESCE(v_away, ARRAY[]::uuid[]);
+        EXIT WHEN v_all = cardinality(v_away);
+        PERFORM pg_catalog.pg_sleep(0.025);
+    END LOOP;
+$old$, $new$    SELECT count(*) INTO v_all FROM public.workflows w
+     WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group'
+       AND w.owner_group_id IS DISTINCT FROM v_home;
+    SELECT array_agg(l.id ORDER BY l.id) INTO v_away FROM (
+        SELECT w.id FROM public.workflows w
+         WHERE w.id = ANY(v_rows) AND w.visibility::text = 'group'
+           AND w.owner_group_id IS DISTINCT FROM v_home
+         ORDER BY w.id FOR UPDATE SKIP LOCKED) l;
+    v_away := COALESCE(v_away, ARRAY[]::uuid[]);
+$new$);
+    EXECUTE v_def;
 
     IF (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])')) IS DISTINCT FROM '0e8f3946cfb741cdf1932833f794e9f7'
        OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_publicize_claims(uuid[], text)')) IS DISTINCT FROM 'e47dfb11e4beefc1ba40992450049900'
-       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)')) IS DISTINCT FROM 'c8f39f660cd2c3c723464f3294e7722e' THEN
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)')) IS DISTINCT FROM 'c8f39f660cd2c3c723464f3294e7722e'
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_share_workflow_rows(uuid[], uuid, text)')) IS DISTINCT FROM '1ee5c40a372a6acaa82f0f8d42fb1cf1'
+       OR (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p WHERE p.oid = to_regprocedure('public.epigraph_return_workflow_rows(uuid[], text)')) IS DISTINCT FROM '5108e4b4b4e4a1eeb6f8dedabebedc6f' THEN
         RAISE EXCEPTION '545-undo: an edited body is not the expected one; nothing was changed'
             USING ERRCODE = '55000';
     END IF;
@@ -100,4 +158,5 @@ DROP FUNCTION IF EXISTS public.epigraph_lock_claims_for_narrowing(
     uuid[], text, uuid[], uuid, boolean);
 DROP FUNCTION IF EXISTS public.epigraph_lock_claims_for_audience_change(
     uuid[], uuid[], uuid[]);
+DROP FUNCTION IF EXISTS public.epigraph_lock_workflows_for_audience_change(uuid[]);
 COMMIT;

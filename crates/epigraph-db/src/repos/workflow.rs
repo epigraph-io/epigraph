@@ -552,6 +552,45 @@ pub struct NewHierarchicalOutcomeReport<'a> {
 /// [`WorkflowRepository::lock_step_lineage_for_evolve`].
 pub const STEP_LINEAGE_LOCK: &str = "epigraph.step_lineage";
 
+/// How long [`WorkflowRepository::lock_step_lineage_for_evolve`] asks for its
+/// two locks.
+const EVOLVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// End each later statement of `turn`, a savepoint, at `until`, or by the
+/// session's own `statement_timeout` when that is sooner. Returns the session's.
+/// A statement that waits for one lock after another is ended by this and not
+/// by a `lock_timeout`, which each wait starts again.
+async fn bound_statements(
+    turn: &mut sqlx::PgConnection,
+    until: std::time::Instant,
+) -> Result<String, sqlx::Error> {
+    let left = until
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis()
+        .max(1);
+    let (own, own_ms): (String, i64) = sqlx::query_as(
+        "SELECT current_setting('statement_timeout'), s.setting::bigint \
+           FROM pg_catalog.pg_settings s WHERE s.name = 'statement_timeout'",
+    )
+    .fetch_one(&mut *turn)
+    .await?;
+    let left = i64::try_from(left).unwrap_or(i64::MAX);
+    if own_ms == 0 || left < own_ms {
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{left}ms"))
+            .execute(&mut *turn)
+            .await?;
+    }
+    Ok(own)
+}
+
+/// Whether the database ended the statement at its `statement_timeout`.
+fn is_statement_timeout(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == "57014")
+}
+
 /// The advisory-lock namespace of a plan being edited: the first key of
 /// `pg_advisory_xact_lock(hashtext(PLAN_EDIT_LOCK), hashtext(workflow::text))`.
 /// See [`WorkflowRepository::lock_for_plan_edit`].
@@ -695,9 +734,10 @@ impl WorkflowRepository {
         Ok(row.map(|(marker, digest)| StoredPortability { marker, digest }))
     }
 
-    /// [`Self::stored_portability`] under a row lock (`FOR UPDATE`), for the
-    /// setter to read the value its UPDATE replaces. Owner-scoped: a locking
-    /// read must pass the table's UPDATE policy as well (237's
+    /// [`Self::stored_portability`] under a row lock (`FOR NO KEY UPDATE`, which
+    /// no writer of a link to the row holds up: 544), for the setter to read the
+    /// value its UPDATE replaces. Owner-scoped: a locking read must pass the
+    /// table's UPDATE policy as well (237's
     /// `workflows_update_owner`), so a session that does not WRITE the row's
     /// owner group reads `None`, takes no lock, and must be refused.
     ///
@@ -708,7 +748,8 @@ impl WorkflowRepository {
         id: Uuid,
     ) -> Result<Option<StoredPortability>, DbError> {
         let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT metadata->>$2, metadata->>$3 FROM workflows WHERE id = $1 FOR UPDATE",
+            "SELECT metadata->>$2, metadata->>$3 FROM workflows WHERE id = $1 \
+                FOR NO KEY UPDATE",
         )
         .bind(id)
         .bind(workflow_portability::PORTABILITY_KEY)
@@ -901,6 +942,11 @@ impl WorkflowRepository {
     /// points admit callers that do not (the submitter, its operator, a
     /// delegate, the audited admin) to a public plan. On the stamp their lock
     /// would take nothing and two such appends could take the same index.
+    ///
+    /// Since migration 544 that lock is `FOR NO KEY UPDATE`: it excludes every
+    /// other plan edit and every act on the plan, and not a writer of a link to
+    /// or from the row, which holds it `FOR KEY SHARE`. Such a writer may already
+    /// hold a key (a step's lineage) this edit waits for next.
     ///
     /// # Errors
     /// Returns `DbError` if the query fails.
@@ -1336,23 +1382,37 @@ impl WorkflowRepository {
     /// would deadlock. When the key is taken, the row is given back, the key
     /// waited for and given back too, and both are asked for again.
     ///
+    /// For at most [`EVOLVE_LOCK_WAIT`] in all: writers of links to the step can
+    /// follow one another without a gap, and `FOR UPDATE` waits for each of them.
+    /// Then the evolve is refused as a lost lock conflict, nothing written.
+    ///
     /// # Errors
-    /// Returns `DbError` if a query fails.
+    /// [`crate::lock_conflict_refusal`] when the time is up; `DbError` if a query
+    /// fails.
     pub async fn lock_step_lineage_for_evolve(
         conn: &mut sqlx::PgConnection,
         parent: Uuid,
     ) -> Result<bool, DbError> {
         use sqlx::Acquire;
+        let until = std::time::Instant::now() + EVOLVE_LOCK_WAIT;
         loop {
             let mut turn = conn.begin().await?;
-            let key: Option<Uuid> = sqlx::query_scalar(
+            let own = bound_statements(&mut turn, until).await?;
+            let key: Result<Option<Uuid>, sqlx::Error> = sqlx::query_scalar(
                 "-- VISIBILITY-EXEMPT: WRITE path. The evolve's own lock of the parent it is about to \
                  evolve, on the caller-stamped write transaction; returns the lineage key only.\n\
                  SELECT COALESCE(c.step_lineage_id, c.id) FROM claims c WHERE c.id = $1 FOR UPDATE",
             )
             .bind(parent)
             .fetch_optional(&mut *turn)
-            .await?;
+            .await;
+            let key = match key {
+                Err(e) if is_statement_timeout(&e) => {
+                    turn.rollback().await?;
+                    return Err(crate::lock_conflict_refusal());
+                }
+                key => key?,
+            };
             let Some(key) = key else {
                 turn.rollback().await?;
                 return Ok(false);
@@ -1365,17 +1425,27 @@ impl WorkflowRepository {
             .fetch_one(&mut *turn)
             .await?;
             if taken {
+                sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                    .bind(&own)
+                    .execute(&mut *turn)
+                    .await?;
                 turn.commit().await?;
                 return Ok(true);
             }
             turn.rollback().await?;
             let mut wait = conn.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
-                .bind(STEP_LINEAGE_LOCK)
-                .bind(key)
-                .execute(&mut *wait)
-                .await?;
+            bound_statements(&mut wait, until).await?;
+            let waited =
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
+                    .bind(STEP_LINEAGE_LOCK)
+                    .bind(key)
+                    .execute(&mut *wait)
+                    .await;
             wait.rollback().await?;
+            match waited {
+                Err(e) if is_statement_timeout(&e) => return Err(crate::lock_conflict_refusal()),
+                waited => waited?,
+            };
         }
     }
 
@@ -4188,8 +4258,8 @@ impl WorkflowRepository {
     /// caller's own group). Two deprecations of such a lineage would then each
     /// lock only their own row, and the write skew above would be back.
     ///
-    /// A share of a plan, and its undo, take the same locks first
-    /// (`epigraph_engine::visibility_act`, migration 524), and so does an
+    /// A share of a plan, and its undo, lock the same rows first
+    /// ([`Self::lock_lineages_for_audience_change`]), and so does an
     /// ingest that extends a lineage (`epigraph_ingest_executor`, before it
     /// reads the group the new generation takes), so no step or generation
     /// joins the lineage while its claims and rows move.
@@ -4200,16 +4270,7 @@ impl WorkflowRepository {
         conn: &mut sqlx::PgConnection,
         ids: &[Uuid],
     ) -> Result<(), DbError> {
-        let rows: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT w.id FROM workflows w \
-              WHERE w.canonical_name IN ( \
-                    SELECT t.canonical_name FROM workflows t WHERE t.id = ANY($1::uuid[])) \
-              ORDER BY w.id",
-        )
-        .bind(ids)
-        .fetch_all(&mut *conn)
-        .await?;
-        for row in rows {
+        for row in Self::rows_of_lineages(&mut *conn, ids).await? {
             // `false` is a row deleted since the read: nothing left to lock.
             let _: bool = sqlx::query_scalar("SELECT public.epigraph_workflow_lock_readable($1)")
                 .bind(row)
@@ -4217,6 +4278,53 @@ impl WorkflowRepository {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The rows of [`Self::lock_lineages_for_deprecation`], locked for an act that
+    /// may change who reads them (`epigraph_engine::visibility_act`, migration
+    /// 524): `FOR UPDATE`, against the links being written to them too, through
+    /// migration 545's `epigraph_lock_workflows_for_audience_change`. In short
+    /// turns: without all of them after 5 s, or the session's `lock_timeout` when
+    /// that is shorter, the act is refused (`VIS04`, 40001).
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn lock_lineages_for_audience_change(
+        conn: &mut sqlx::PgConnection,
+        ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        let rows = Self::rows_of_lineages(&mut *conn, ids).await?;
+        Self::lock_rows_for_audience_change(&mut *conn, &rows).await
+    }
+
+    /// The locks of [`Self::lock_lineages_for_audience_change`] on exactly `rows`.
+    pub(crate) async fn lock_rows_for_audience_change(
+        conn: &mut sqlx::PgConnection,
+        rows: &[Uuid],
+    ) -> Result<(), DbError> {
+        if !rows.is_empty() {
+            sqlx::query("SELECT public.epigraph_lock_workflows_for_audience_change($1)")
+                .bind(rows)
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Every generation this session reads of the lineages of `ids`, in id order.
+    async fn rows_of_lineages(
+        conn: &mut sqlx::PgConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT w.id FROM workflows w \
+              WHERE w.canonical_name IN ( \
+                    SELECT t.canonical_name FROM workflows t WHERE t.id = ANY($1::uuid[])) \
+              ORDER BY w.id",
+        )
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?)
     }
 
     /// The thesis, phase and step claims (levels 0-2) that hierarchical

@@ -8560,33 +8560,42 @@ the commit that closes it. No block is open.
   under `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on
   throwaway databases only.**
 - **544**: `link_ends_are_locked` (backlog wave e9). `epigraph_edges_tenancy` (482's body) first locks the
-  rows that decide a link's tenancy (`epigraph_lock_edge_ends`): the claims among them, and the claims of
-  evidence ends, in id order, then the others, all `FOR KEY SHARE`. The BEFORE UPDATE trigger
+  rows that decide a link's tenancy (`epigraph_lock_edge_ends`): the workflows among them in id order, then
+  the claims, and the claims of evidence ends, in id order, then the others, all `FOR KEY SHARE`. The BEFORE UPDATE trigger
   `zz_waits_for_links` on the twelve tables a link's end can be in takes the row `FOR UPDATE` when its owner
-  or visibility changes; a session with no `lock_timeout` waits 5 s and then fails (55P03). An author's
+  or visibility changes; it asks again and again, never inside `FOR UPDATE` (which waits for one
+  link writer after another and which no `lock_timeout` ends), for 5 s or the session's `lock_timeout`, and
+  then fails (55P03). An author's
   record is waited for by 475's guard first, without that limit, as before. So of a link and
   a change of its end that run at once, the second sees the first. `FOR SHARE` was measured and rejected
   (two writers that link one claim and then write it deadlock), and so was an advisory lock per end (an
   entry of the lock table for each). The lock adds about 0.3 ms to a link (2.6 ms without it) and no lock
   table entry. `edges_tenancy_no_widening` refuses an application session's UPDATE that makes a private link
   public (`TEN11`, 42501); `epigraph_edges_tenancy` refuses an INSERT of a link stated private between
-  public ends that names no group (`TEN12`, 23514). **Lock order of a link writer:** its advisory locks,
-  then this lock (inside the INSERT), then the claim rows it writes. A writer that re-points stored links (a
-  mark, its un-mark, a supersession) locks the claims at their other ends before the first link row
-  (`EdgeRepository::lock_claims_of_links_conn`), because the trigger would otherwise wait for a claim while
-  the link is held. Refuses (55000) over any body but 482's. A new type of end needs an arm in
+  public ends that names no group (`TEN12`, 23514). `edges_ends_exist` runs 530's check before
+  `edges_tenancy`, so a hidden end is answered as a missing one before anything is locked. **Lock order of a
+  link writer:** its advisory locks, then this lock (inside the INSERT: workflows, claims, other ends), then
+  the claim rows it writes. A plan edit holds the plan's row while it waits for a step's lineage key, which
+  a writer of an `executes` link holds when it gets here, so 237's two locks of that row become `FOR NO KEY
+  UPDATE`: no writer of links waits for a plan edit, every other plan edit and every act does. A writer that re-points stored links (a
+  mark, its un-mark, a supersession) locks the plans and the claims at their other ends before the first link
+  row (`EdgeRepository::lock_plans_of_links_conn`, `lock_claims_of_links_conn`), because the trigger would otherwise wait for a claim while
+  the link is held. Refuses (55000) over any body but 482's and 237's. A new type of end needs an arm in
   `epigraph_node_tenancy` and in `epigraph_lock_edge_ends`, and the trigger. Pinned by
   `epigraph-db/tests/edge_visibility_lock_544.rs`. Undo: `docs/runbooks/544-undo.sql`, after 545's and
-  before 482's. **Deploy order:** with 545. **Validated on throwaway databases only.**
+  before 482's and 237's. **Deploy order:** with 545. **Validated on throwaway databases only.**
 - **545**: `acts_wait_for_link_writers` (backlog wave e9). `epigraph_lock_claims_for_share` (479),
   `epigraph_publicize_claims` (482) and `epigraph_narrow_claims` (516) lock the claims they move through
-  `epigraph_lock_claims_for_audience_change`: `FOR UPDATE`, all or none, in turns that wait at most 400 ms
-  while they hold a lock (less than `deadlock_timeout`), for 5 s in all; then `VIS04` (40001) says to
+  `epigraph_lock_claims_for_audience_change`: `FOR UPDATE`, all or none, in turns of at most 400 ms
+  (less than `deadlock_timeout`) that ask again and again, for 5 s in all; then `VIS04` (40001) says to
   retry. With 544 alone the acts would take a weaker lock first and wait for a link writer while they
   hold it. A take-back that hides author records takes 516's lock on `edges` in the same turn, before the
-  claims (`epigraph_lock_claims_for_narrowing`). Only the locking statement of the three functions
+  claims (`epigraph_lock_claims_for_narrowing`). The plans that run the claims are locked before them, by
+  `epigraph_lock_workflows_for_audience_change`: the rows the session reads, in the same turns. 524's
+  `epigraph_share_workflow_rows` and `epigraph_return_workflow_rows`, which look for free rows, look for up to
+  1 s instead of once. Only the locking statement of the five functions
   changes: the file edits their definitions, so a later migration that re-states one starts from
-  `pg_get_functiondef` at 545, not from the text of 479, 482 or 516. Refuses (55000) over any other body.
+  `pg_get_functiondef` at 545, not from the text of 479, 482, 516 or 524. Refuses (55000) over any other body.
   Pinned by `epigraph-db/tests/edge_visibility_lock_544.rs` and `author_take_back_516.rs`. Undo:
   `docs/runbooks/545-undo.sql`, first of all. **Deploy order:** before the binaries of the same build.
   **Validated on throwaway databases only.**
