@@ -20,7 +20,10 @@
 //! * a changed link never leaves its old edge in force;
 //! * imports of one identity wait for each other, and two sources declaring
 //!   their identities on one claim at once both keep them;
-//! * a paper is filled only by a caller who writes its owner group.
+//! * a paper is filled only by a caller who writes its owner group;
+//! * text another group already published is accepted as that claim, with the
+//!   importer's re-assertion recorded, and text it holds privately is not
+//!   noticed.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -116,6 +119,28 @@ impl Importer {
         id: &ExternalRef,
         text: &str,
     ) -> Result<(ScopedTx<'_>, ExternalImport), DbError> {
+        self.claim_open_in(TenancyDecl::group(self.group), id, text)
+            .await
+    }
+
+    /// [`Self::claim`] in the scope `decl` names.
+    async fn claim_in(
+        &self,
+        decl: TenancyDecl,
+        id: &ExternalRef,
+        text: &str,
+    ) -> Result<ExternalImport, DbError> {
+        let (tx, out) = self.claim_open_in(decl, id, text).await?;
+        tx.commit().await.expect("commit");
+        Ok(out)
+    }
+
+    async fn claim_open_in(
+        &self,
+        decl: TenancyDecl,
+        id: &ExternalRef,
+        text: &str,
+    ) -> Result<(ScopedTx<'_>, ExternalImport), DbError> {
         let claim = Claim::new(
             text.to_string(),
             AgentId::from_uuid(self.agent),
@@ -131,7 +156,7 @@ impl Importer {
             ClaimImport {
                 external: id,
                 claim: &claim,
-                decl: TenancyDecl::group(self.group),
+                decl,
                 signer_id: None,
                 actor: SupersedeActor::new(self.agent, SupersedeTool::SupersedeClaim),
                 reason: "the source changed",
@@ -1112,6 +1137,160 @@ async fn a_lost_race_between_two_identities_says_that_a_repeat_can_succeed(pool:
         ),
         "the repeat replaces what the first import left"
     );
+}
+
+/// `agent`'s re-assertions of `claim`: the identity each one names.
+async fn reassertions(pool: &PgPool, agent: Uuid, claim: Uuid) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT properties -> 'source_identity' FROM edges \
+          WHERE source_type = 'agent' AND source_id = $1 AND target_type = 'claim' \
+            AND target_id = $2 AND relationship = 'CORROBORATED' \
+          ORDER BY properties -> 'source_identity' ->> 'id'",
+    )
+    .bind(agent)
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("reassertions")
+}
+
+/// The first import of a text another group published answers that claim. The
+/// claim, its owner, its author and its identities stay as they are; a public
+/// import leaves the importer's own record of what its source states, once per
+/// identity, and one kept to a group leaves none, since that record is public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_text_another_group_published_is_accepted_as_that_claim(pool: PgPool) {
+    let author = Importer::new(&pool, "k9author").await;
+    let to = Importer::new(&pool, "k9importer").await;
+    let public = TenancyDecl::public(to.group);
+    let text = "a published statement";
+    let ExternalImport::Inserted { claim_id, .. } = author
+        .claim_in(
+            TenancyDecl::public(author.group),
+            &ext("nanopub", "RAauthor", None),
+            text,
+        )
+        .await
+        .expect("publish")
+    else {
+        panic!("a new identity inserts");
+    };
+    let row = || async {
+        sqlx::query_scalar::<_, String>("SELECT c::text FROM claims c WHERE id = $1")
+            .bind(claim_id)
+            .fetch_one(&pool)
+            .await
+            .expect("claim")
+    };
+    let before = row().await;
+    let known = ExternalImport::Undeclared { claim_id };
+
+    // Kept to the importer's group: nothing is written.
+    let quiet = to.footprint().await;
+    let id = ext("nanopub", "RAquiet", None);
+    assert_eq!(to.claim(&id, text).await.expect("group import"), known);
+    assert_eq!(
+        to.footprint().await,
+        quiet,
+        "a group import leaves no trace"
+    );
+
+    let (one, two) = (
+        ext("nanopub", "RA1", Some("1")),
+        ext("nanopub", "RA2", None),
+    );
+    for id in [&one, &two] {
+        let out = to.claim_in(public, id, text).await.expect("public import");
+        assert_eq!(out, known);
+    }
+    assert_eq!(
+        reassertions(&pool, to.agent, claim_id).await,
+        [one.to_json(), two.to_json()],
+        "one record per identity, from the importer"
+    );
+    assert_eq!(row().await, before, "the other group's claim is untouched");
+    let credited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship <> 'CORROBORATED'",
+    )
+    .bind(to.agent)
+    .bind(claim_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(credited, 0, "a re-assertion is no authorship");
+
+    // The same source again, also at a later version: nothing more is written.
+    let settled = to.footprint().await;
+    for id in [&one, &ext("nanopub", "RA1", Some("2")), &two] {
+        let out = to.claim_in(public, id, text).await.expect("re-import");
+        assert_eq!(out, known);
+    }
+    assert_eq!(to.footprint().await, settled, "a re-import is a no-op");
+
+    // Once the source says something of its own, that is the importer's claim.
+    let ExternalImport::Inserted {
+        claim_id: own,
+        created: true,
+    } = to
+        .claim_in(public, &one, "its own next statement")
+        .await
+        .expect("change")
+    else {
+        panic!("a text nobody has is inserted");
+    };
+    let credit: (Uuid, Uuid) =
+        sqlx::query_as("SELECT agent_id, owner_group_id FROM claims WHERE id = $1")
+            .bind(own)
+            .fetch_one(&pool)
+            .await
+            .expect("own claim");
+    assert_eq!(credit, (to.agent, to.group));
+}
+
+/// A text another group keeps to itself: an importer outside it is answered as
+/// if nobody had the text, and one who reads that group is told where it is,
+/// without a word on who wrote it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_text_another_group_keeps_private_is_not_disclosed(pool: PgPool) {
+    let owner = Importer::new(&pool, "k9private").await;
+    let stranger = Importer::new(&pool, "k9stranger").await;
+    let reader = Importer::new(&pool, "k9reader").await;
+    fixture::make_human_operator(&pool, owner.agent).await;
+    fixture::make_human_operator(&pool, reader.agent).await;
+    let team = fixture::verb_team_group(&pool, "k9private-team", owner.agent).await;
+    fixture::verb_team_group_add(&pool, team, reader.agent, "reader").await;
+
+    for (n, public) in [(0, false), (1, true)] {
+        let text = format!("a private statement {n}");
+        // Through the importer: the seeding fixtures store no real content hash,
+        // so no write would find their row.
+        let kept = ext("nanopub", &format!("RAkept{n}"), None);
+        let Ok(ExternalImport::Inserted { claim_id: held, .. }) =
+            owner.claim_in(TenancyDecl::group(team), &kept, &text).await
+        else {
+            panic!("the owning team stores its private claim");
+        };
+        let decl = |who: &Importer| match public {
+            true => TenancyDecl::public(who.group),
+            false => TenancyDecl::group(who.group),
+        };
+        let id = ext("nanopub", &format!("RA{n}"), None);
+        let out = stranger.claim_in(decl(&stranger), &id, &text).await;
+        assert!(
+            matches!(&out, Ok(ExternalImport::Inserted { claim_id, created: true }) if *claim_id != held),
+            "{out:?}"
+        );
+        if public {
+            continue;
+        }
+        let out = reader.claim_in(decl(&reader), &id, &text).await;
+        let Err(DbError::InvalidData { reason }) = &out else {
+            panic!("another group's private claim takes no identity: {out:?}");
+        };
+        assert!(reason.contains("another owner group"), "{reason}");
+        assert!(!reason.contains("agent"), "{reason}");
+    }
 }
 
 /// The second of two imports of one identity starts from what the first one

@@ -50,6 +50,15 @@
 //!   with no lineage between them unless the successor declares the identity;
 //! * after a merge the merged-away texts are refused.
 //!
+//! # A text another group already published
+//!
+//! The first import of a text that is another owner group's public claim is
+//! answered with that claim ([`ExternalImport::Undeclared`]), as a link or a
+//! document stored without the identity is. The claim keeps its owner, its
+//! author and its identities; what the import adds is its writer's own record
+//! of the re-assertion. A text another group keeps private is hidden from the
+//! importer by row security, so the import runs as if nobody had it.
+//!
 //! # One import per transaction
 //!
 //! An import takes one identity lock and holds it until its transaction ends.
@@ -181,8 +190,21 @@ pub enum ExternalImport {
     /// request-path supersession does.
     Superseded { old: Uuid, new: Uuid },
     /// The identity was new: `claim_id` now carries it (`created` false when
-    /// the claim already existed from the same agent with the same content).
+    /// the owner group already had a claim with this content).
     Inserted { claim_id: Uuid, created: bool },
+    /// The content is already the public claim `claim_id` of another owner
+    /// group. That claim is not changed and does not declare the identity: an
+    /// identity is declared by a claim's own group. A public import records
+    /// that its actor's source states the claim too, as the actor's
+    /// `CORROBORATED` edge naming the identity (`source_identity`), once per
+    /// identity. An import kept to a group writes nothing, because that edge
+    /// is public.
+    ///
+    /// The identity keeps no record in the owner group asked for, so a later
+    /// import with other content is a first import, with no lineage to
+    /// `claim_id`; and one with this content is refused as retired content
+    /// once the other group has retired its claim.
+    Undeclared { claim_id: Uuid },
 }
 
 /// One claim import: the identity, the record as the source now states it,
@@ -374,7 +396,8 @@ impl ExternalIdentityRepository {
     ///   identity the retired record declared, this one at its new version;
     /// * no current record: the claim is created
     ///   ([`ClaimRepository::create_signed_reporting_conn`]) and declares the
-    ///   identity.
+    ///   identity. When its content is already another owner group's public
+    ///   claim, that claim is the answer ([`ExternalImport::Undeclared`]).
     ///
     /// Before either write, content that a retired claim of this identity in
     /// the owner group already had is refused: the source went back to an
@@ -389,8 +412,8 @@ impl ExternalIdentityRepository {
     ///   the content is that of a retired claim (one of this identity, or, for
     ///   a new identity, any the content dedup finds: a withdrawn or superseded
     ///   record is not revived by a re-import), or when the claim's content
-    ///   already exists from the same agent in another owner group (the
-    ///   identity would be keyed where the caller did not ask);
+    ///   is a claim another owner group keeps to itself and the session reads
+    ///   (the identity would be keyed where the caller did not ask);
     /// * [`DbError::Refused`] of kind `State` when the identity's record was
     ///   retired while this import waited for it, as when a second identity of
     ///   the same claim is imported at the same time. A repeat starts from what
@@ -506,14 +529,15 @@ impl ExternalIdentityRepository {
                 // retiring; the lock waits for it, and the read below then
                 // sees how it ended.
                 lock_claims(&mut *conn, [id, id]).await?;
-                let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+                let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
                     r#"-- VISIBILITY-EXEMPT: WRITE path. Reads back the row this import just created or deduplicated onto, on the caller's stamped transaction.
-                     SELECT owner_group_id, is_current FROM claims WHERE id = $1"#,
+                     SELECT owner_group_id, is_current, visibility = 'public'
+                       FROM claims WHERE id = $1"#,
                 )
                 .bind(id)
                 .fetch_optional(&mut *conn)
                 .await?;
-                let (owner, current) = row.unwrap_or((None, false));
+                let (owner, current, public) = row.unwrap_or((None, false, false));
                 // The content dedup matches retired rows too. Declaring the
                 // identity there would leave it with no current holder, and
                 // every later import would deduplicate onto the same retired
@@ -529,11 +553,18 @@ impl ExternalIdentityRepository {
                     });
                 }
                 if owner != Some(owner_group_id) {
-                    return Err(DbError::InvalidData {
-                        reason: "this content already exists from the same agent in another \
-                                 owner group; import it there or with other content"
-                            .to_string(),
-                    });
+                    if created || !public {
+                        return Err(DbError::InvalidData {
+                            reason: "the claim with this content belongs to another owner \
+                                     group; import it there or with other content"
+                                .to_string(),
+                        });
+                    }
+                    if import.decl.visibility_bind() == Some("public") {
+                        record_reassertion(&mut *conn, viewer, key, import.actor.agent, id, ext)
+                            .await?;
+                    }
+                    return Ok(ExternalImport::Undeclared { claim_id: id });
                 }
                 Self::declare_conn(&mut *conn, viewer, id, id, ext, &entry).await?;
                 Ok(ExternalImport::Inserted {
@@ -1009,6 +1040,64 @@ async fn lock_claims(conn: &mut sqlx::PgConnection, ids: [Uuid; 2]) -> Result<()
     )
     .bind(ids.to_vec())
     .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Record that `agent`'s source states the public claim `claim` too, under
+/// `ext`: the agent's `CORROBORATED` edge ([`crate::corroborated_act`]), once
+/// per identity. It carries no belief and no authorship. Its identity is under
+/// `source_identity`, not `external`, which would make the edge the identity's
+/// record. The importer's transaction is stamped with `agent`, or migration
+/// 438 refuses the edge.
+async fn record_reassertion(
+    conn: &mut sqlx::PgConnection,
+    viewer: &crate::visibility::Viewer,
+    key: Option<EdgeSigningKey<'_>>,
+    agent: Uuid,
+    claim: Uuid,
+    ext: &ExternalRef,
+) -> Result<(), DbError> {
+    let sql = viewer.splice(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM edges e \
+              WHERE e.source_type = 'agent' AND e.source_id = $1 \
+                AND e.target_type = 'claim' AND e.target_id = $2 \
+                AND e.relationship = '{act}' AND {EDGE_IN_FORCE} \
+                AND e.properties -> 'source_identity' ->> 'scheme' = $3 \
+                AND e.properties -> 'source_identity' ->> 'id' = $4 \
+                /* {{EDGE_VISIBILITY:e}} */)",
+            act = crate::CORROBORATED_RELATIONSHIP
+        ),
+        5,
+    );
+    let mut q = sqlx::query_scalar::<_, bool>(&sql)
+        .bind(agent)
+        .bind(claim)
+        .bind(&ext.scheme)
+        .bind(&ext.id);
+    if let Some(g) = viewer.group_bind() {
+        q = q.bind(g);
+    }
+    if q.fetch_one(&mut *conn).await? {
+        return Ok(());
+    }
+    EdgeRepository::create_signed_conn(
+        &mut *conn,
+        key,
+        agent,
+        "agent",
+        claim,
+        "claim",
+        crate::CORROBORATED_RELATIONSHIP,
+        Some(serde_json::json!({
+            "tool": "external_import",
+            "was_created": false,
+            "source_identity": ext.to_json(),
+        })),
+        None,
+        None,
+    )
     .await?;
     Ok(())
 }

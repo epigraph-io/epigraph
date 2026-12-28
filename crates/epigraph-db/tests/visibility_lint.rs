@@ -8012,6 +8012,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(dynamic).fetch_optional",
         ],
     ),
+    // write: the importer's own re-assertion of a public claim it was just
+    // answered with, after a spliced probe for the same record; migration 438
+    // admits the edge only from the stamped principal.
+    (
+        "external_identity.rs",
+        "record_reassertion",
+        &["EdgeRepository::create_signed_conn"],
+    ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
     (
         "mass_function.rs",
