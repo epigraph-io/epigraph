@@ -2922,22 +2922,35 @@ async fn split_part(pool: &PgPool, parent: Uuid, minutes: i32) -> Uuid {
 
 /// Backlog 30633061: the rebuild a theme split needs is reported every night,
 /// a dry run included and with nothing over the cap and no split hook, until
-/// a clustering run newer than the split exists. A bridge run is not one, and
-/// neither is a Louvain run from before the split.
+/// a clustering run newer than the split has grouped its themes. A bridge run
+/// is not one, and neither is a Louvain run from before the split, or one with
+/// no neighbourhoods of a theme that has a claim to place (its neighbourhood
+/// pass failed).
 ///
 /// Verified to fail: without the nightly's own look at the database, the
-/// first night here has no `themes.rebuild`.
+/// first night here has no `themes.rebuild`; when any newer Louvain run
+/// counts, the report stops at the run without neighbourhoods.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_split_is_reported_until_a_newer_clustering_run_exists(pool: PgPool) {
     let (_scoped, viewer) = fixture::bypass(&pool).await;
     let c = Corpus::new(&pool).await;
     let run = |algo: &'static str, minutes: i32| {
-        sqlx::query(
+        sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded, algo, completed_at) \
-             VALUES (gen_random_uuid(), 1, FALSE, $1, now() - make_interval(mins => $2))",
+             VALUES (gen_random_uuid(), 1, FALSE, $1, now() - make_interval(mins => $2)) \
+             RETURNING run_id",
         )
         .bind(algo)
         .bind(minutes)
+        .fetch_one(&pool)
+    };
+    let group = |run_id: Uuid, theme: Uuid| {
+        sqlx::query(
+            "INSERT INTO graph_neighborhoods (run_id, theme_id, label, size) \
+             VALUES ($1, $2, 'neighborhood-1', 1)",
+        )
+        .bind(run_id)
+        .bind(theme)
         .execute(&pool)
     };
     let dry = NightOptions {
@@ -2985,7 +2998,8 @@ async fn a_split_is_reported_until_a_newer_clustering_run_exists(pool: PgPool) {
         );
     }
 
-    run("louvain", 45).await.expect("a run between the splits");
+    let between = run("louvain", 45).await.expect("a run between the splits");
+    group(between, c.t1).await.expect("its neighbourhoods");
     let s = night(&pool, &viewer, &namer(), &dry).await;
     assert_eq!(
         rebuild(s).expect("the second split")["touched_theme_ids"],
@@ -2993,7 +3007,37 @@ async fn a_split_is_reported_until_a_newer_clustering_run_exists(pool: PgPool) {
         "a run covers only the splits before it"
     );
 
-    run("louvain", 5).await.expect("a run after both");
+    let after = run("louvain", 5).await.expect("a run after both");
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert_eq!(
+        rebuild(s).expect("its neighbourhood pass failed")["touched_theme_ids"],
+        ids(&[c.t2, second]),
+        "a run without the themes' neighbourhoods does not cover them"
+    );
+    group(after, c.t2)
+        .await
+        .expect("the parent's neighbourhoods");
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert_eq!(rebuild(s), None, "covered: the part has no claim to place");
+
+    sqlx::query(
+        "UPDATE claims SET theme_id = $1 \
+          WHERE id = (SELECT id FROM claims WHERE theme_id = $2 AND is_current \
+                       ORDER BY id LIMIT 1)",
+    )
+    .bind(second)
+    .bind(c.t2)
+    .execute(&pool)
+    .await
+    .expect("move a claim to the part");
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert!(
+        rebuild(s).is_some(),
+        "the pass stored the parent's neighbourhoods and not the part's"
+    );
+    group(after, second)
+        .await
+        .expect("the part's neighbourhoods");
     let s = night(&pool, &viewer, &namer(), &dry).await;
     assert_eq!(rebuild(s), None, "covered");
 }

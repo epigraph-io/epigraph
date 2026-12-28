@@ -243,9 +243,11 @@ At the top level:
   split".
 - `themes.rebuild` (every night, dry runs included, whether or not that night
   split anything): present while a theme split has no clustering run newer than
-  it, however the split was made. `status` `needed`, `since` (the oldest such
+  it that also stored the neighbourhoods of its themes, however the split was
+  made. A run whose neighbourhood pass failed (the job logs "neighborhood pass
+  failed") does not count. `status` `needed`, `since` (the oldest such
   split), the `touched_theme_ids` of all of them and the steps
-  (`rebuild_next`). It goes away once a clustering run newer than the splits
+  (`rebuild_next`). It goes away once such a run
   exists, so it says nothing about the last two steps, the labels and the
   layout. It does not change the exit status; a failed read does
   (`themes.rebuild_error`).

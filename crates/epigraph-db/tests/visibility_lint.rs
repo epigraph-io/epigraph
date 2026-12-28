@@ -866,9 +866,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "claim_theme.rs",
         "split_parts_without_newer_run",
-        "READ of `claim_themes` (no tenancy columns) and `graph_cluster_runs` (untenanted): the \
-         ids, parent ids and creation times of the themes a split made since the newest Louvain \
-         run. No label, no count and nothing of any claim.",
+        "READ of `claim_themes`, `graph_cluster_runs` and `graph_neighborhoods` (no tenancy \
+         columns): the ids, parent ids and creation times of the themes a split made that no \
+         newer Louvain run has grouped. `claims` is only asked whether a theme holds any claim \
+         the run would place, on the nightly's maintenance connection. No label, no count and \
+         nothing of any claim.",
     ),
     (
         "job.rs",

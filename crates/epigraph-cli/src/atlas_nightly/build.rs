@@ -1206,7 +1206,8 @@ pub const REBUILD_STEPS: [&str; 4] = [
 ];
 
 /// The summary's `themes.rebuild`: the splits no clustering run has covered
-/// yet, whichever night or operator made them, or `None` when there is none.
+/// yet (its neighbourhoods included, `split_parts_without_newer_run`),
+/// whichever night or operator made them, or `None` when there is none.
 /// It is read from the database, so it is reported every night until the run
 /// exists and not only on the night of the split.
 async fn rebuild_still_needed(conn: &mut PgConnection) -> anyhow::Result<Option<Value>> {

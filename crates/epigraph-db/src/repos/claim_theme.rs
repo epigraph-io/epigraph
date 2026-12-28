@@ -2,6 +2,7 @@
 //! Themes are topic clusters; each claim belongs to at most one theme.
 
 use crate::errors::DbError;
+use crate::repos::cluster_neighborhood::neighborhood_member_sql;
 use crate::repos::privatization::{
     PrivatizationRepository, SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
 };
@@ -1792,8 +1793,12 @@ impl ClaimThemeRepository {
     ///
     /// A split writes `properties.split_of` on every part; the part that keeps
     /// the parent's id names itself there and is not listed on its own. A part
-    /// is covered once a Louvain run is newer than its row, whoever asked for
-    /// that run. Both times are the start of their transaction, so a run that
+    /// is covered once one Louvain run newer than its row, whoever asked for
+    /// it, holds neighbourhoods of the part and of the theme it was split from.
+    /// A run whose neighbourhood pass failed, wholly or for one of the two, is
+    /// stored all the same and does not cover them. A theme with no claim to
+    /// place ([`neighborhood_member_sql`]) gets no neighbourhood and is not
+    /// waited for. Both times are the start of their transaction, so a run that
     /// began while a split was still open counts as newer than it.
     ///
     /// # Errors
@@ -1801,14 +1806,23 @@ impl ClaimThemeRepository {
     pub async fn split_parts_without_newer_run(
         conn: &mut sqlx::PgConnection,
     ) -> Result<Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>, DbError> {
-        sqlx::query_as(
+        sqlx::query_as(&format!(
             "SELECT t.id, t.properties->>'split_of', t.created_at \
                FROM public.claim_themes t \
               WHERE t.properties->>'split_of' <> t.id::text \
-                AND NOT EXISTS (SELECT 1 FROM public.graph_cluster_runs r \
-                                 WHERE r.algo = 'louvain' AND r.completed_at > t.created_at) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM public.graph_cluster_runs r \
+                     WHERE r.algo = 'louvain' AND r.completed_at > t.created_at \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM public.claim_themes x \
+                            WHERE x.id::text IN (t.id::text, t.properties->>'split_of') \
+                              AND NOT EXISTS (SELECT 1 FROM public.graph_neighborhoods n \
+                                               WHERE n.run_id = r.run_id AND n.theme_id = x.id) \
+                              AND EXISTS (SELECT 1 FROM public.claims c \
+                                           WHERE c.theme_id = x.id AND {member}))) \
               ORDER BY t.created_at, t.id",
-        )
+            member = neighborhood_member_sql("c"),
+        ))
         .fetch_all(&mut *conn)
         .await
         .map_err(DbError::from)

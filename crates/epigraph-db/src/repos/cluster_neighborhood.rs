@@ -12,8 +12,24 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::repos::claim_role::{is_compound_sql, is_procedural_sql};
 use crate::repos::cluster_run::sealed_among_locked_conn;
 use crate::repos::edge::EDGE_IN_FORCE;
+
+/// Whether the row `alias` of `claims` is one the pass places in a
+/// neighbourhood of its theme: current, not sealed, and neither a compound nor
+/// procedural by the one role spelling (`claim_role`). A theme with no such
+/// claim gets no neighbourhood.
+#[must_use]
+pub fn neighborhood_member_sql(alias: &str) -> String {
+    format!(
+        "({alias}.is_current \
+          AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = {alias}.id) \
+          AND NOT {compound} AND NOT {procedural})",
+        compound = is_compound_sql(alias),
+        procedural = is_procedural_sql(alias),
+    )
+}
 
 /// One neighbourhood to write: its `graph_neighborhoods` row and its members.
 #[derive(Debug, Clone, PartialEq)]
