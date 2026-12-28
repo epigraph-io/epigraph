@@ -3005,6 +3005,11 @@ plaintext is one `pg_dump` away.
   later seal leaves that row as it is, readable to the admin who made the edit
   and to instance admins (where admin scopes are armed, only while elevated). The
   seal preview says so in `side_effects.stays_plaintext`.
+- **Belief inputs and edge properties are not sealed.** The numbers, evidence type
+  and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
+  and the properties of its edges stay readable, and an edge added while the claim
+  is sealed keeps its properties in plaintext. The seal preview says so in
+  `side_effects.stays_plaintext`.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.
