@@ -968,6 +968,15 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 503 undo applies at head");
+    // 554 re-states 484's attach trigger, so its undo runs next.
+    let undo_554 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/554-undo.sql"),
+    )
+    .expect("554-undo.sql");
+    sqlx::raw_sql(&undo_554)
+        .execute(&pool)
+        .await
+        .expect("the 554 undo applies at head");
     // 484 re-states 479's attach trigger, so its undo runs next.
     let undo_484 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/484-undo.sql"),

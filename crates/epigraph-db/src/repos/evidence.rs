@@ -484,6 +484,53 @@ impl EvidenceRepository {
         source_url: Option<&str>,
         edge: EvidenceEdge<'_>,
     ) -> Result<Evidence, DbError> {
+        Self::insert_with_edge(conn, evidence, source_url, None, edge).await
+    }
+
+    /// [`Self::create_with_source_url`] for evidence recorded on behalf of
+    /// `owner_group_id`, which the row is then owned by (migration 554).
+    ///
+    /// Without a named owner the row takes the claim's group, or the writer's
+    /// own on another party's public claim. A caller that records evidence for
+    /// a team, about something the team owns, names the team here: the claim it
+    /// reuses can be anybody's. The writer stays the row's author.
+    ///
+    /// The database decides (`epigraph_attach_writer_owner`): the session must
+    /// be able to add evidence for the group, and the claim must be public or
+    /// the group's own. On another group's public claim the row is public and
+    /// stays the named group's while the claim is public.
+    ///
+    /// # Errors
+    /// As [`Self::create`], and:
+    /// * `DbError::QueryFailed` with SQLSTATE `42501` when the database refuses
+    ///   the owner. The text is one for every reason, a group or a claim that
+    ///   does not exist included;
+    /// * `DbError::InvalidData` when the stored row does not have the named
+    ///   owner: the database is below migration 554, or the session is a
+    ///   maintenance one, whose rows inherit from the claim.
+    ///
+    /// Nothing is written then.
+    #[instrument(skip(conn, evidence, edge))]
+    pub async fn create_for_owner<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
+        evidence: &Evidence,
+        source_url: Option<&str>,
+        owner_group_id: Uuid,
+        edge: EvidenceEdge<'_>,
+    ) -> Result<Evidence, DbError> {
+        Self::insert_with_edge(conn, evidence, source_url, Some(owner_group_id), edge).await
+    }
+
+    /// The insert of [`Self::create_with_source_url`] and
+    /// [`Self::create_for_owner`]. An owner is given without a visibility: that
+    /// is how a row names it (554). A NULL one names nothing.
+    async fn insert_with_edge<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
+        evidence: &Evidence,
+        source_url: Option<&str>,
+        named_owner: Option<Uuid>,
+        edge: EvidenceEdge<'_>,
+    ) -> Result<Evidence, DbError> {
         let id: Uuid = evidence.id.into();
         let agent_id: Uuid = evidence.agent_id.into();
         let claim_id: Uuid = evidence.claim_id.into();
@@ -504,9 +551,10 @@ impl EvidenceRepository {
             r#"
             INSERT INTO evidence (
                 id, content_hash, evidence_type, source_url, raw_content,
-                claim_id, signature, signer_id, properties, created_at
+                claim_id, signature, signer_id, properties, created_at,
+                owner_group_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             RETURNING id, content_hash, evidence_type, raw_content, claim_id,
                       signature, signer_id, properties, created_at
             "#,
@@ -519,10 +567,28 @@ impl EvidenceRepository {
             signature,
             signer_id,
             evidence_type_json,
-            created_at
+            created_at,
+            named_owner
         )
         .fetch_one(&mut *tx)
         .await?;
+
+        if let Some(owner) = named_owner {
+            // After the statement: its AFTER trigger can re-stamp the row.
+            let stored: Option<Uuid> =
+                sqlx::query_scalar("SELECT owner_group_id FROM evidence WHERE id = $1")
+                    .bind(row.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if stored != Some(owner) {
+                tx.rollback().await?;
+                return Err(DbError::InvalidData {
+                    reason: "the database did not store the evidence under the owner group it \
+                             names; nothing was written"
+                        .to_string(),
+                });
+            }
+        }
 
         if Self::same_tenancy_duplicate(
             &mut tx,
@@ -846,8 +912,9 @@ impl EvidenceRepository {
     /// Who owns a public row depends on what its writer may write at that
     /// moment: a non-owner's row on a public claim is its own (`writer_owned`,
     /// 114), a team writer's is the team's, an operated agent's on its
-    /// operator's team claim is the team's (469). So the same person's second
-    /// filing of a body can have another owner than the first: an outside writer
+    /// operator's team claim is the team's (469), and a row filed for a named
+    /// group is that group's (554). So the same person's second filing of a
+    /// body can have another owner than the first: an outside writer
     /// that joined the team or left it, an agent and its human operator. Counted
     /// apart, the two would raise the belief as two observations. With
     /// [`RepeatScope::Person`] a PUBLIC row is therefore compared with two sets

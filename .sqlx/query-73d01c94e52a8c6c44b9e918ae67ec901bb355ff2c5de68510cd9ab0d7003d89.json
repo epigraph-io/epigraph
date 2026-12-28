@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            INSERT INTO evidence (\n                id, content_hash, evidence_type, source_url, raw_content,\n                claim_id, signature, signer_id, properties, created_at\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\n            RETURNING id, content_hash, evidence_type, raw_content, claim_id,\n                      signature, signer_id, properties, created_at\n            ",
+  "query": "\n            INSERT INTO evidence (\n                id, content_hash, evidence_type, source_url, raw_content,\n                claim_id, signature, signer_id, properties, created_at,\n                owner_group_id\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\n            RETURNING id, content_hash, evidence_type, raw_content, claim_id,\n                      signature, signer_id, properties, created_at\n            ",
   "describe": {
     "columns": [
       {
@@ -60,7 +60,8 @@
         "Bytea",
         "Uuid",
         "Jsonb",
-        "Timestamptz"
+        "Timestamptz",
+        "Uuid"
       ]
     },
     "nullable": [
@@ -75,5 +76,5 @@
       false
     ]
   },
-  "hash": "f3e3256ea41afb3dcb8eb8067a35c3a956c98f7bf48709acb916cfbd5153df62"
+  "hash": "73d01c94e52a8c6c44b9e918ae67ec901bb355ff2c5de68510cd9ab0d7003d89"
 }
