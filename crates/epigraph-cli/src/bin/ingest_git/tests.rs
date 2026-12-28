@@ -3652,6 +3652,23 @@ async fn a_run_registers_no_agent_for_an_unknown_author_the_server_would_admit()
     run_pr_ingest(&pr_ingest_args(&repo, server.uri(), orchestrator_id))
         .await
         .expect("the run completes");
+    // Its packets carry labels, and each agent is asked about as such.
+    let questions: Vec<HashMap<String, String>> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/api/v1/agents/author-naming")
+        .map(|r| r.url.query_pairs().into_owned().collect())
+        .collect();
+    let about_the_agent: Vec<_> = questions
+        .iter()
+        .filter(|q| !q.contains_key("idempotency_key") && !q.contains_key("commit_hashes"))
+        .collect();
+    assert_eq!(about_the_agent.len(), 3, "{questions:?}");
+    for q in about_the_agent {
+        assert_eq!(q.get("labels").map(String::as_str), Some("true"), "{q:?}");
+    }
     let registered: Vec<serde_json::Value> = server
         .received_requests()
         .await

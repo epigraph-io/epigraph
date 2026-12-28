@@ -208,7 +208,7 @@ impl Policy {
             (candidate.decided, self.auto_promote, relationship)
         {
             let v = verdict.as_ref();
-            self.write_edge(&mut tx, a, b, relationship, f, candidate.id, v)
+            self.write_edge(&mut tx, a, b, relationship, f, &candidate, v)
                 .await?;
         }
         tx.commit().await?;
@@ -239,16 +239,19 @@ impl Policy {
         b: Uuid,
         relationship: &str,
         f: &MatchFeatures,
-        candidate_id: Uuid,
+        candidate: &UpsertOutcome,
         v: Option<&Verdict>,
     ) -> anyhow::Result<()> {
+        // The words as the row holds them, not as the verifier gave them: the row
+        // holds none about a sealed claim.
+        let rationale = v.and(candidate.verifier_rationale.as_deref());
         let props = serde_json::json!({
             "matcher_run_id":     self.run_id,
             "score":              f.score,
             "features":           f,
-            "candidate_id":       candidate_id,
+            "candidate_id":       candidate.id,
             "verifier_verdict":   v.map(|x| &x.relationship),
-            "verifier_rationale": v.map(|x| &x.rationale),
+            "verifier_rationale": rationale,
             "source":             "cross_source_matcher",
         });
         EdgeRepository::create_symmetric_if_absent_conn(conn, a, b, relationship, props).await?;

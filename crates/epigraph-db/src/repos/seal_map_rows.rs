@@ -17,8 +17,9 @@
 //!   hold one row per claim and graph run. The seal deletes the sealed claims'
 //!   rows of every run, as it takes them out of their theme. The nightly run
 //!   leaves sealed claims out (`ClusterRunRepository::louvain_claim_nodes`, and
-//!   the neighbourhood pass's member read, whatever theme the claim has), and
-//!   places an unsealed claim again.
+//!   the neighbourhood pass's member read, whatever theme the claim has), looks
+//!   again as it writes (`cluster_run::sealed_among_locked_conn`), and places an
+//!   unsealed claim again.
 //! * `graph_neighborhoods.label` (026) is a name `label_themes_llm.py
 //!   --neighborhoods` writes from members' text. A neighbourhood's members are
 //!   written once, with it, so the membership row is the link: the label goes

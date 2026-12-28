@@ -194,6 +194,36 @@ async fn cross_source_matches_skip_a_retired_edge(pool: PgPool) {
     }
 }
 
+/// An edge in force can still lead to a claim that is no longer current; the
+/// match list leaves that claim out, in either direction.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cross_source_matches_skip_a_claim_that_is_not_current(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for (relationship, outgoing) in [("CORROBORATES", true), ("corroborates", false)] {
+        let star = Star::seed(&pool, relationship, outgoing).await;
+        retire_claim(&pool, star.live).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        let rows =
+            MatchCandidateRepo::corroborates_edges_for_claim_conn(&mut conn, &viewer, star.centre)
+                .await
+                .expect("corroborates_edges_for_claim_conn");
+        let got: BTreeSet<Uuid> = rows
+            .iter()
+            .map(|(_, s, t, _)| if outgoing { *t } else { *s })
+            .collect();
+        assert_eq!(got, BTreeSet::from([star.scheduled]), "{relationship}");
+    }
+}
+
+async fn retire_claim(pool: &PgPool, claim: Uuid) {
+    let done = sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("retire the claim");
+    assert_eq!(done.rows_affected(), 1);
+}
+
 /// A run whose centre sits in one group and whose three neighbours sit in
 /// another, in both the cluster and the neighbourhood membership tables.
 struct Views {
@@ -452,6 +482,31 @@ async fn alternative_pair_needs_all_three_edges_in_force(pool: PgPool) {
             );
         }
         set_valid_to(&pool, id, LIVE).await;
+    }
+}
+
+/// Each of the three claims of a suggested pair must be current: either rival,
+/// and the claim they both support.
+#[sqlx::test(migrations = "../../migrations")]
+async fn alternative_pairs_skip_a_claim_that_is_not_current(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let agent = agent(&pool).await;
+    for which in 0..3 {
+        let mut claims = Vec::new();
+        for what in ["rival one", "rival two", "supported"] {
+            claims.push(seed_public_claim(&pool, agent, &format!("{what} {which}")).await);
+        }
+        let (one, two, target) = (claims[0], claims[1], claims[2]);
+        edge(&pool, one, target, "supports", LIVE).await;
+        edge(&pool, two, target, "supports", LIVE).await;
+        edge(&pool, one, two, "contradicts", LIVE).await;
+        assert_eq!(
+            suggested(&pool, &viewer, target).await,
+            1,
+            "CONTROL {which}"
+        );
+        retire_claim(&pool, claims[which]).await;
+        assert_eq!(suggested(&pool, &viewer, target).await, 0, "claim {which}");
     }
 }
 

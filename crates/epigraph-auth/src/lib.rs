@@ -69,6 +69,15 @@ pub const JWT_SIGNING_KEY_VAR: &str = "EPIGRAPH_JWT_SIGNING_KEY";
 /// Minimum acceptable HMAC secret length, in bytes.
 pub const MIN_SECRET_LEN: usize = 32;
 
+/// Fewest different bytes an acceptable HMAC secret holds. A random hex secret
+/// of [`MIN_SECRET_LEN`] characters has fewer than once in 10^16; random
+/// decimal digits, less than once in 10^10.
+pub const MIN_SECRET_DISTINCT_BYTES: usize = 5;
+
+/// An HMAC secret that is one text repeated is refused when that text is
+/// shorter than this, in bytes.
+pub const MIN_SECRET_PERIOD: usize = 16;
+
 /// The audience of every token the kernel admits on its own routes (the HTTP
 /// API and the MCP server alike). See the crate doc.
 pub const KERNEL_AUDIENCE: &str = "epigraph-api";
@@ -152,7 +161,13 @@ impl std::fmt::Debug for ExchangedToken {
 }
 
 /// Fail-closed production secret gate. Returns `Err(reason)` if the secret is
-/// empty, shorter than [`MIN_SECRET_LEN`] bytes, or equal to [`DEV_JWT_SECRET`].
+/// empty, shorter than [`MIN_SECRET_LEN`] bytes, equal to [`DEV_JWT_SECRET`]
+/// (also with blanks or quotes around it), blank, or trivially repeated: fewer than [`MIN_SECRET_DISTINCT_BYTES`]
+/// different bytes, or a text shorter than [`MIN_SECRET_PERIOD`] bytes over
+/// and over (the last copy may be cut short). No reason echoes any part of the
+/// secret, nor its length.
+///
+/// It is not a strength estimate: a long guessable phrase passes.
 ///
 /// Call this ONLY at binary boot, gated behind an opt-out env var for dev/CI.
 /// Do NOT call it inside `JwtConfig::from_secret` or any state/builder
@@ -163,15 +178,38 @@ pub fn assert_production_secret(secret: &[u8]) -> Result<(), String> {
     }
     if secret.len() < MIN_SECRET_LEN {
         return Err(format!(
-            "EPIGRAPH_JWT_SECRET is {} bytes; minimum is {MIN_SECRET_LEN}",
-            secret.len()
+            "EPIGRAPH_JWT_SECRET is shorter than the minimum of {MIN_SECRET_LEN} bytes"
         ));
     }
-    if secret == DEV_JWT_SECRET {
+    // The literal copied with a line end or its quotes is still the literal.
+    let padding = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'');
+    let bare = secret
+        .iter()
+        .position(|b| !padding(b))
+        .zip(secret.iter().rposition(|b| !padding(b)))
+        .map(|(first, last)| &secret[first..=last]);
+    if bare == Some(DEV_JWT_SECRET) {
         return Err(
             "EPIGRAPH_JWT_SECRET is the committed dev literal; refusing to start in production"
                 .to_string(),
         );
+    }
+    let blank = std::str::from_utf8(secret).is_ok_and(|s| s.trim().is_empty());
+    if blank {
+        return Err("EPIGRAPH_JWT_SECRET is blank".to_string());
+    }
+    let distinct = secret.iter().collect::<std::collections::BTreeSet<_>>();
+    if distinct.len() < MIN_SECRET_DISTINCT_BYTES {
+        return Err(format!(
+            "EPIGRAPH_JWT_SECRET repeats fewer than {MIN_SECRET_DISTINCT_BYTES} different \
+             characters"
+        ));
+    }
+    let repeats_every = |period: usize| secret[period..] == secret[..secret.len() - period];
+    if (1..MIN_SECRET_PERIOD).any(repeats_every) {
+        return Err(format!(
+            "EPIGRAPH_JWT_SECRET is a text of fewer than {MIN_SECRET_PERIOD} bytes repeated"
+        ));
     }
     Ok(())
 }
@@ -1581,7 +1619,9 @@ mod tests {
     #[test]
     fn assert_production_secret_rejects_short() {
         // 31 bytes — one below the 32-byte floor.
-        assert!(assert_production_secret(b"0123456789012345678901234567890").is_err());
+        let reason = assert_production_secret(b"0123456789012345678901234567890").unwrap_err();
+        assert!(!reason.contains("31"), "tells the length: {reason}");
+        assert!(!reason.contains("01234567"), "{reason}");
     }
 
     #[test]
@@ -1590,6 +1630,19 @@ mod tests {
             assert_production_secret(DEV_JWT_SECRET).is_err(),
             "the committed dev literal must never pass the production gate"
         );
+        let dev = std::str::from_utf8(DEV_JWT_SECRET).unwrap();
+        for copied in [
+            format!("{dev}\n"),
+            format!("{dev}\r\n"),
+            format!(" {dev}\t"),
+            format!("\"{dev}\""),
+            format!("'{dev}'\n"),
+        ] {
+            let reason = assert_production_secret(copied.as_bytes()).expect_err(&copied);
+            assert!(reason.contains("dev literal"), "{copied:?}: {reason}");
+        }
+        // Only around it: a secret that contains it is another secret.
+        assert!(assert_production_secret(format!("{dev}x").as_bytes()).is_ok());
     }
 
     #[test]
@@ -1597,6 +1650,75 @@ mod tests {
         // 40 random-looking bytes, not the dev literal.
         let secret = b"R7p2-Xq9_kL4vN8wErTy6uIoP1aSdFgHjKlZ0cVb";
         assert!(assert_production_secret(secret).is_ok());
+    }
+
+    /// Long enough, and worth nothing. The reason never holds the secret.
+    #[test]
+    fn assert_production_secret_rejects_blank_and_trivially_repeated() {
+        for (weak, why) in [
+            (" ".repeat(32), "blank"),
+            ("\t \r\n".repeat(16), "blank"),
+            ("\u{a0}\u{3000}".repeat(16), "blank"),
+            ("x".repeat(64), "different characters"),
+            (format!("{}x", " ".repeat(40)), "different characters"),
+            ("abcd".repeat(8), "different characters"),
+            ("changeme".repeat(4), "repeated"),
+            (
+                "secret-secret-secret-secret-secret-".to_string(),
+                "repeated",
+            ),
+            // 15 bytes, the longest refused unit, its last copy cut short.
+            ("abcdefghijklmno".repeat(3)[..32].to_string(), "repeated"),
+        ] {
+            let reason = assert_production_secret(weak.as_bytes()).expect_err(&weak);
+            assert!(reason.contains(why), "{weak:?}: {reason}");
+            // Not the unit either, which a refusal could name to be helpful.
+            let start: String = weak.chars().take(8).collect();
+            for shown in [&weak, &start] {
+                assert!(!reason.contains(shown.as_str()), "{weak:?}: {reason}");
+            }
+            // As the only key and as the accept window beside a signing key.
+            let seed = "11".repeat(32);
+            for signing_key in [None, Some(seed.as_str())] {
+                assert!(check_kernel_jwt_keys(signing_key, Some(&weak), false).is_err());
+            }
+        }
+    }
+
+    /// What a deployment made by a usual generator holds is not refused, nor
+    /// is a phrase: 2,000 fixed-seed secrets per alphabet, at the minimum
+    /// length.
+    #[test]
+    fn assert_production_secret_accepts_generated_secrets() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            // xorshift64
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as usize
+        };
+        for alphabet in [
+            &b"0123456789"[..],
+            b"0123456789abcdef",
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        ] {
+            for i in 0..2000 {
+                let secret: Vec<u8> = (0..MIN_SECRET_LEN)
+                    .map(|_| alphabet[next() % alphabet.len()])
+                    .collect();
+                assert_eq!(assert_production_secret(&secret), Ok(()), "case {i}");
+            }
+        }
+        for phrase in [
+            "correct horse battery staple and more",
+            "0123456789abcdef0123456789abcdef",
+            "a-window-secret-that-is-at-least-32-bytes",
+            // Exactly 5 different bytes.
+            "abcdeabcdeaabbccddeeabcdeeeedcba",
+        ] {
+            assert_eq!(assert_production_secret(phrase.as_bytes()), Ok(()));
+        }
     }
 
     // ── RFC 8693 token exchange (backlog c9b82fae) ─────────────────────────
@@ -2276,7 +2398,7 @@ mod asymmetric_signing_tests {
     #[test]
     fn the_kernel_boot_check_covers_every_arm() {
         let key = hex::encode(seed(8));
-        let real = "r".repeat(MIN_SECRET_LEN);
+        let real = "a-real-secret-of-at-least-32-bytes".to_string();
         let dev = std::str::from_utf8(DEV_JWT_SECRET).unwrap();
         let typo = format!("{}zz", &key[..62]);
         for allow_insecure in [false, true] {

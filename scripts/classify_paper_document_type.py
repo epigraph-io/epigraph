@@ -88,7 +88,7 @@ def classify_via_claude(title: str, opening: str) -> dict:
     text = text.strip().strip("`").lstrip("json").strip()
     parsed = json.loads(text)
     if parsed.get("document_type") not in {"review", "frontier"}:
-        raise RuntimeError(f"unexpected document_type: {parsed}")
+        raise RuntimeError(f"unexpected document_type in an answer of {len(text)} characters")
     return parsed
 
 

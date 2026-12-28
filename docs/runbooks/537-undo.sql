@@ -12,9 +12,10 @@
 -- deliberately first.
 --
 -- WHAT IT LEAVES: every row; the application role without a write on
--- `source_artifacts`, as 118 left it; 537's `_sqlx_migrations` row; the table's
--- name in `docs/runbooks/079-undo.sql`, where `NO FORCE` on a table that is not
--- FORCEd is a no-op. To put 537 back, apply the file by hand:
+-- `source_artifacts`, as 118 left it (INSERT, UPDATE and DELETE, where a database
+-- still granted them before 537, are not given back); 537's `_sqlx_migrations`
+-- row; the table's name in `docs/runbooks/079-undo.sql`, where `NO FORCE` on a
+-- table that is not FORCEd is a no-op. To put 537 back, apply the file by hand:
 --   psql -v ON_ERROR_STOP=1 -1 -f migrations/537_source_artifacts_maintenance_activity_grants.sql
 --
 -- ORDER: before `530-undo.sql`. Under 001's edge check, an edge with an artifact

@@ -71,6 +71,26 @@ def _command(model: str | None, extra_args) -> list[str]:
     return cmd
 
 
+def _reported_error(envelope: dict) -> str:
+    """What the envelope of a failed call may add to an error message.
+
+    Never `result`: it is the model's answer, or a message that can repeat the
+    prompt, and callers print what is raised here. The CLI's own `subtype` is
+    shown when it is one plain word, `api_error_status` when it is a number.
+    """
+    parts = []
+    subtype = envelope.get("subtype")
+    if isinstance(subtype, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", subtype):
+        parts.append(subtype)
+    status = envelope.get("api_error_status")
+    if isinstance(status, int) and not isinstance(status, bool):
+        parts.append(f"status {status}")
+    result = envelope.get("result")
+    if isinstance(result, str):
+        parts.append(f"{len(result)} characters of text not shown")
+    return ", ".join(parts) or "no detail"
+
+
 def _result_text(stdout: str, stderr: str, returncode: int | None) -> str:
     """The answer text of the CLI's JSON envelope, without markdown fences."""
     output = stdout.strip() or stderr.strip()
@@ -81,7 +101,8 @@ def _result_text(stdout: str, stderr: str, returncode: int | None) -> str:
     if not isinstance(envelope, dict):
         raise RuntimeError("claude CLI output is not a result envelope")
     if envelope.get("is_error"):
-        raise RuntimeError(f"claude CLI error: {envelope.get('result', 'unknown')}")
+        raise RuntimeError(
+            f"claude CLI error (exit {returncode}): {_reported_error(envelope)}")
 
     # A null result is no answer, as a missing one is.
     result_text = envelope.get("result")
@@ -103,7 +124,8 @@ def claude_cli_text(prompt: str, timeout_secs: int = 120, model: str | None = No
     prompt goes on stdin, so it is not in the process list.
 
     Raises RuntimeError when the CLI is missing, times out, fails or answers
-    nothing, and ValueError when its output is not JSON.
+    nothing, and ValueError when its output is not JSON. No message holds the
+    answer's text.
     """
     cmd = _command(model, NO_TOOLS_ARGS)
     try:
@@ -113,7 +135,8 @@ def claude_cli_text(prompt: str, timeout_secs: int = 120, model: str | None = No
         raise RuntimeError(f"claude CLI timed out after {timeout_secs}s") from e
     text = _result_text(proc.stdout, proc.stderr, proc.returncode)
     if proc.returncode != 0:
-        raise RuntimeError(f"claude CLI exit {proc.returncode}: {text[:300]}")
+        raise RuntimeError(f"claude CLI exit {proc.returncode}: "
+                           f"{len(text)} characters of text not shown")
     if not text:
         raise RuntimeError("claude CLI returned an empty answer")
     return text

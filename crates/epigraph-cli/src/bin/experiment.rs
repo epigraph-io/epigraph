@@ -18,8 +18,8 @@
 //! agent's viewer ([`epigraph_cli::agent_session`], backlog d24cfff7), behind
 //! the routes' own gate: a hypothesis the agent cannot read is not found, and
 //! a write needs the hypothesis writable by the agent. `design --llm` and
-//! `search-methods` pass that gate and then run another program, which makes
-//! its own connection.
+//! `search-methods` pass that gate and then run another program as the same
+//! agent, which makes its own connection and passes the gate again.
 
 use clap::{Parser, Subcommand};
 use epigraph_cli::agent_session::{require_agent_id, Access, AgentSession};
@@ -181,6 +181,8 @@ async fn run(command: Command, agent: Uuid) -> Result<(), Box<dyn std::error::Er
                 // Delegate to protocol_gen binary
                 let mut cmd = tokio::process::Command::new("protocol_gen");
                 cmd.arg(hypothesis_id.to_string())
+                    .arg("--agent-id")
+                    .arg(agent.to_string())
                     .arg("--output")
                     .arg(&output);
                 if overwrite {
@@ -206,7 +208,9 @@ async fn run(command: Command, agent: Uuid) -> Result<(), Box<dyn std::error::Er
             drop(read);
             // Delegate to method_search binary
             let mut cmd = tokio::process::Command::new("method_search");
-            cmd.arg(hypothesis_id.to_string());
+            cmd.arg(hypothesis_id.to_string())
+                .arg("--agent-id")
+                .arg(agent.to_string());
             if let Some(g) = &gap {
                 cmd.arg("--gap").arg(g);
             }

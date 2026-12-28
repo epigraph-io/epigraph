@@ -2,11 +2,14 @@
 
 use crate::errors::DbError;
 use crate::repos::candidate_state::write_sees_sql;
+use crate::repos::claim::ClaimRepository;
 use crate::repos::edge_signature::{
     insert_attested_conn, new_attestation, EdgeSigningKey, SymmetricGuard,
 };
 use crate::repos::group_membership::{Control, ControlVerb, GroupMembershipRepository};
-use epigraph_core::edge::relationships::{canonical_relationship, relationship_spellings};
+use epigraph_core::edge::relationships::{
+    canonical_relationship, is_symmetric_claim_relationship, relationship_spellings,
+};
 use sqlx::types::Json;
 use sqlx::PgPool;
 use tracing::instrument;
@@ -569,8 +572,9 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// moved edge. Link writers do not wait for each other.
 ///
 /// Claim-to-claim links only: they are what a cascade moves and what the link
-/// tools repeat. The document ingest's walks (retracted rows count as present)
-/// take none, so a large document does not fill the lock table.
+/// tools repeat. The document ingest's walk takes them on the claims waiting for
+/// review among its links' ends only (`CandidateStateRepository`'s commit is the
+/// other side), so a large document does not fill the lock table.
 ///
 /// In a transaction only; the probe that follows must be a statement of its
 /// own, whose snapshot is taken after the wait.
@@ -584,6 +588,9 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// The commit of a candidate claim holds the same lock EXCLUSIVELY too
 /// (`CandidateStateRepository::lock_claims_for_commit`), so of a link and the
 /// commit of one of its ends the second sees the first, and wires the link.
+///
+/// A create-or-get of a link that is not there takes the link's own lock next
+/// ([`lock_link_fact`]), and only then writes.
 pub(crate) async fn lock_link_endpoints(
     conn: &mut sqlx::PgConnection,
     source: (Uuid, &str),
@@ -595,7 +602,179 @@ pub(crate) async fn lock_link_endpoints(
     EdgeRepository::lock_link_endpoints_shared(conn, &[source.0, target.0]).await
 }
 
+/// Key class of the per-link lock ([`lock_link_fact`]).
+const LINK_FACT_LOCK: &str = "epigraph.link_fact";
+
+/// Before a create-or-get inserts a claim-to-claim link it did not find in
+/// force, take the link's own lock, EXCLUSIVE, to the end of the writer's
+/// transaction, and look again: of two writers of one link the second then
+/// finds the first's edge. The end locks are shared, so they do not order the
+/// two, and no unique index does for most links: the symmetric ones' index
+/// covers the matcher's rows only. A link that is found takes no lock.
+///
+/// One key for every spelling of a case-folded relationship, and one for both
+/// directions of a relationship that states one fact either way round
+/// ([`link_fact_key`]).
+///
+/// # The order of the link locks
+///
+/// Every writer of claim-to-claim links takes them in this order, each to the
+/// end of its transaction:
+///
+/// 1. the ends' locks ([`lock_link_endpoints`]), in id order;
+/// 2. the links' own locks (this one), in key order. Belief wiring that has to
+///    order the writers of one symmetric link takes this same lock;
+/// 3. claim rows, in id order.
+///
+/// So a writer of several links takes the locks of 1 and 2 for all of them
+/// before its first link ([`EdgeRepository::lock_link_endpoints_shared`],
+/// [`EdgeRepository::lock_link_facts`]). The document ingest's walk takes those
+/// of 1 for the ends waiting for review only, and those of 2 for the links it
+/// is about to add between claims that were stored before it
+/// ([`EdgeRepository::lock_missing_link_facts`]); it writes its links and
+/// commits before it wires any.
+async fn lock_link_fact(conn: &mut sqlx::PgConnection, key: &str) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+        .bind(LINK_FACT_LOCK)
+        .bind(key)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The key [`lock_link_fact`] takes for the claim-to-claim link
+/// `source -relationship-> target`: the smaller id first where the reverse link
+/// states the same fact.
+fn link_fact_key(source: Uuid, target: Uuid, relationship: &str) -> String {
+    let relationship = canonical_relationship(relationship);
+    let (source, target) =
+        if is_symmetric_claim_relationship(relationship) || is_alternative_of(relationship) {
+            (source.min(target), source.max(target))
+        } else {
+            (source, target)
+        };
+    format!("{source} {relationship} {target}")
+}
+
+/// The locks of a create-or-get of the symmetric claim link `a -relationship- b`:
+/// both ends' ([`lock_link_endpoints`]) and, when no such link is in force in
+/// either direction, the link's own ([`lock_link_fact`]). The create's own
+/// probe, a later statement, then sees what the wait was for.
+async fn lock_symmetric_link(
+    conn: &mut sqlx::PgConnection,
+    a: Uuid,
+    b: Uuid,
+    relationship: &str,
+) -> Result<(), DbError> {
+    lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
+    let counts = write_sees_sql("edges");
+    let stored: bool = sqlx::query_scalar(&format!(
+        "-- VISIBILITY-EXEMPT: symmetric-dedup probe inside a WRITE path; it only
+         -- decides whether the write takes a lock.
+         SELECT EXISTS (SELECT 1 FROM edges
+          WHERE ((source_id = $1 AND target_id = $2)
+              OR (source_id = $2 AND target_id = $1))
+            AND source_type = 'claim' AND target_type = 'claim'
+            AND relationship = ANY($3)
+            AND {EDGE_IN_FORCE_UNALIASED} AND {counts})"
+    ))
+    .bind(a)
+    .bind(b)
+    .bind(relationship_spellings(relationship))
+    .fetch_one(&mut *conn)
+    .await?;
+    if !stored {
+        lock_link_fact(conn, &link_fact_key(a, b, relationship)).await?;
+    }
+    Ok(())
+}
+
 impl EdgeRepository {
+    /// The per-link lock of a create-or-get (`lock_link_fact`) on each of
+    /// `links` (claim source, claim target, relationship), in one order for
+    /// every writer, to the end of the transaction. For a writer of several
+    /// links that writes claim rows between them: after
+    /// [`Self::lock_link_endpoints_shared`], before the first link.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn lock_link_facts(
+        conn: &mut sqlx::PgConnection,
+        links: &[(Uuid, Uuid, &str)],
+    ) -> Result<(), DbError> {
+        let keys: std::collections::BTreeSet<String> = links
+            .iter()
+            .map(|&(source, target, relationship)| link_fact_key(source, target, relationship))
+            .collect();
+        for key in &keys {
+            lock_link_fact(&mut *conn, key).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::lock_link_facts`] for a document ingest, whose `links` have no
+    /// upper limit: on those that no row states yet, a retracted one included
+    /// (the probe of
+    /// [`Self::create_if_absent_including_retracted_signed_conn`]). A link that
+    /// is found takes no lock, so a document sent again takes none for the
+    /// links it stored before. Past a small number the locks come out of the
+    /// ingests' share of the lock table ("Bulk slots" on
+    /// [`ClaimRepository::lock_content_hash_agent`]).
+    ///
+    /// # Errors
+    /// [`crate::errors::bulk_claims_refusal`] when too little of that share is
+    /// free, or the lock table is full: the caller rolls back and may send the
+    /// document again. [`DbError::QueryFailed`] on other database errors.
+    pub async fn lock_missing_link_facts(
+        conn: &mut sqlx::PgConnection,
+        links: &[(Uuid, Uuid, &str)],
+    ) -> Result<(), DbError> {
+        // One row per link and stored spelling, both ways round where the
+        // create finds the link either way round.
+        let (mut of, mut sources, mut targets, mut spellings) = (vec![], vec![], vec![], vec![]);
+        for (i, &(source, target, relationship)) in (0_i64..).zip(links) {
+            let mut ends = vec![(source, target)];
+            if is_alternative_of(relationship) {
+                ends.push((target, source));
+            }
+            for (source, target) in ends {
+                for spelling in relationship_spellings(relationship) {
+                    of.push(i);
+                    sources.push(source);
+                    targets.push(target);
+                    spellings.push(spelling);
+                }
+            }
+        }
+        let counts = write_sees_sql("e");
+        let stored: std::collections::HashSet<i64> = sqlx::query_scalar(&format!(
+            "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (retracted rows\n\
+             -- included); it only decides which links the write locks.\n\
+             SELECT l.i FROM unnest($1::int8[], $2::uuid[], $3::uuid[], $4::text[]) \
+                          AS l(i, source_id, target_id, relationship) \
+              WHERE EXISTS (SELECT 1 FROM edges e \
+                             WHERE e.source_id = l.source_id AND e.target_id = l.target_id \
+                               AND e.relationship = l.relationship AND {counts})"
+        ))
+        .bind(&of)
+        .bind(&sources)
+        .bind(&targets)
+        .bind(&spellings)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        let missing: Vec<_> = (0_i64..)
+            .zip(links)
+            .filter(|(i, _)| !stored.contains(i))
+            .map(|(_, link)| *link)
+            .collect();
+        ClaimRepository::draw_bulk_slots_for_links(&mut *conn, missing.len()).await?;
+        Self::lock_link_facts(conn, &missing)
+            .await
+            .map_err(crate::errors::full_lock_table_refusal)
+    }
+
     /// The shared half of the per-claim link lock (`lock_link_endpoints`) on
     /// each of `claims`, in id order, to the end of the transaction. For a
     /// writer of several links, before the first of them: its later links'
@@ -1781,16 +1960,27 @@ impl EdgeRepository {
             Option<chrono::DateTime<chrono::Utc>>,
             bool,
         )> = {
-            let q = sqlx::query_as(&sql)
-                .bind(source_id)
-                .bind(target_id)
-                .bind(relationship_spellings(relationship));
-            match probe {
-                DedupProbe::IngestPrincipal(by) => q.bind(by.to_string()),
-                DedupProbe::InForce | DedupProbe::AnyState => q,
+            let mut last_look =
+                probe != DedupProbe::InForce || source_type != "claim" || target_type != "claim";
+            loop {
+                let q = sqlx::query_as(&sql)
+                    .bind(source_id)
+                    .bind(target_id)
+                    .bind(relationship_spellings(relationship));
+                let found = match probe {
+                    DedupProbe::IngestPrincipal(by) => q.bind(by.to_string()),
+                    DedupProbe::InForce | DedupProbe::AnyState => q,
+                }
+                .fetch_optional(&mut *tx)
+                .await?;
+                if found.is_some() || last_look {
+                    break found;
+                }
+                // Another writer may be storing this very link.
+                let fact = link_fact_key(source_id, target_id, relationship);
+                lock_link_fact(&mut tx, &fact).await?;
+                last_look = true;
             }
-            .fetch_optional(&mut *tx)
-            .await?
         };
 
         if let Some(row) = existing {
@@ -2122,7 +2312,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<bool, DbError> {
-        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
+        lock_symmetric_link(conn, a, b, relationship).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
             let inserted =
@@ -2493,7 +2683,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<SymmetricEdgeUpsert, DbError> {
-        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
+        lock_symmetric_link(conn, a, b, relationship).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
             if let Some(row) =
@@ -2605,13 +2795,9 @@ impl EdgeRepository {
     /// Endpoint types are hard-coded `'claim'` / `'claim'` like the sibling
     /// functions: symmetry is only established between two claims.
     ///
-    /// The dedup is best-effort, like the siblings': `INSERT ... WHERE NOT
-    /// EXISTS` under READ COMMITTED with no advisory lock or unique index, so
-    /// two concurrent calls `(a, b)` / `(b, a)` can both insert, and an
-    /// in-force reverse edge this connection cannot see (RLS) does not block
-    /// the insert. Losing either race falls back to the pre-dedup two-row
-    /// behaviour; a database-level backstop waits on canonical relationship
-    /// spelling (migration 090 rejected a broad unique index).
+    /// Two concurrent calls `(a, b)` / `(b, a)` store one row, like the
+    /// siblings': the second waits for the first (`lock_link_fact`). An in-force
+    /// reverse edge this connection cannot see (RLS) does not block the insert.
     ///
     /// Runtime `sqlx::query*` throughout — no `.sqlx/` prepared-cache entry.
     ///
@@ -2663,7 +2849,7 @@ impl EdgeRepository {
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(EdgeRow, bool), DbError> {
-        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
+        lock_symmetric_link(conn, a, b, relationship).await?;
         if let Some(key) = key {
             let att = new_attestation(
                 a,

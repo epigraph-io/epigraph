@@ -466,6 +466,19 @@ async fn the_after_feed_crosses_hidden_events_a_budget_at_a_time(pool: PgPool) {
     .await
     .expect("hidden events");
     let visible = event(&pool, "note.kept", None, serde_json::json!({})).await;
+    // The horizon is cluster-wide: a test beside this one can hold it back.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM events \
+                         WHERE written_xact >= pg_snapshot_xmin(pg_current_snapshot()))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("horizon")
+    {
+        assert!(std::time::Instant::now() < deadline, "never released");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     let app = app_scoped(&pool).await;
     let stranger = Viewer::resolve(&pool, stranger).await.expect("viewer");
@@ -986,6 +999,120 @@ async fn the_538_undo_returns_the_catalog_below_538(pool: PgPool) {
         .await
         .expect("rows");
     assert_eq!(rows, vec![kept], "the row survives both ways");
+}
+
+/// No older undo file takes away what 538 uses while 538 is applied.
+///
+/// A function body is text to PostgreSQL, so dropping a function 538's
+/// functions call succeeds and breaks every later read. The files are found
+/// from the catalog and the runbooks, not from a list: each function named by
+/// 538's functions and policies (and 530's edge check, which its writers need),
+/// and each column of the two tables. A new undo file that touches one of them
+/// fails the first assertion until it refuses too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undo_of_what_538_uses_is_refused_while_538_is_applied(pool: PgPool) {
+    let used: Vec<String> = sqlx::query_scalar(
+        "WITH own AS (SELECT oid, proname, prosrc FROM pg_proc \
+                       WHERE pronamespace = 'public'::regnamespace \
+                         AND proname IN ('epigraph_event_subjects_readable', \
+                             'epigraph_event_edge_exists', 'epigraph_events_latest_version', \
+                             'epigraph_event_log_bounds')), \
+              texts AS (SELECT prosrc AS t FROM own \
+                        UNION ALL \
+                        SELECT concat_ws(' ', pg_get_expr(polqual, polrelid), \
+                                              pg_get_expr(polwithcheck, polrelid)) \
+                          FROM pg_policy \
+                         WHERE polrelid IN ('events'::regclass, 'learning_events'::regclass)) \
+         SELECT DISTINCT p.proname::text FROM pg_proc p \
+          WHERE p.pronamespace = 'public'::regnamespace AND p.oid NOT IN (SELECT oid FROM own) \
+            AND (p.proname = 'trigger_validate_edge_refs' \
+                 OR EXISTS (SELECT 1 FROM texts WHERE t ~ ('\\m' || p.proname || '\\M'))) \
+          ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("what 538 uses");
+    for known in [
+        "epigraph_bypass",
+        "epigraph_claim_tenancy_by_ids",
+        "epigraph_edge_tenancy_by_ids",
+        "epigraph_event_type_norm",
+        "epigraph_is_elevated",
+        "epigraph_session_groups",
+    ] {
+        assert!(used.iter().any(|u| u == known), "CALIBRATION: {used:?}");
+    }
+
+    let runbooks = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks");
+    let mut touching = BTreeSet::new();
+    for entry in std::fs::read_dir(runbooks).expect("docs/runbooks") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .into_string()
+            .expect("name");
+        if !name.ends_with("-undo.sql") || name == "538-undo.sql" {
+            continue;
+        }
+        let sql: String = repo_file(&format!("docs/runbooks/{name}"))
+            .lines()
+            .map(|l| l.split("--").next().unwrap_or_default().to_string() + "\n")
+            .collect();
+        let touches: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM unnest($2::text[]) f WHERE $1 ~* \
+                      ('(DROP|REPLACE)\\s+FUNCTION[^;(]*\\m' || f || '\\M')) \
+                 OR $1 ~* ('ALTER\\s+TABLE\\s+[^;]*\\m(events|learning_events)\\M' \
+                           || '[^;]*DROP\\s+COLUMN')",
+        )
+        .bind(&sql)
+        .bind(&used)
+        .fetch_one(&pool)
+        .await
+        .expect("scan");
+        if touches {
+            touching.insert(name);
+        }
+    }
+    // 125 refuses while any policy reads the elevation test, and 250's DROP is
+    // stopped by the policy's own catalog dependency.
+    let refusals = [
+        ("125-undo.sql", "P0001", "elevated read arms first"),
+        ("250-undo.sql", "2BP01", "epigraph_event_type_norm"),
+        ("450-undo.sql", "55000", "538-undo.sql first"),
+        ("499-undo.sql", "55000", "538-undo.sql first"),
+        ("530-undo.sql", "55000", "538-undo.sql first"),
+    ];
+    assert_eq!(
+        touching.iter().map(String::as_str).collect::<Vec<_>>(),
+        refusals.map(|(name, _, _)| name),
+        "the undo files that drop or replace something 538 uses"
+    );
+
+    let before = catalog(&pool).await;
+    for (name, state, words) in refusals {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let e = sqlx::raw_sql(&repo_file(&format!("docs/runbooks/{name}")))
+            .execute(&mut *conn)
+            .await
+            .expect_err(name);
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut *conn)
+            .await
+            .expect("leave the refused transaction");
+        drop(conn);
+        assert!(e.to_string().contains(words), "{name}: {e}");
+        assert_eq!(sqlstate(Err::<(), _>(e)), state, "{name}");
+        assert_eq!(catalog(&pool).await, before, "{name} changed something");
+    }
+
+    // In the stated order they run (450 then waits for 470 and later files:
+    // `edge_declaration_recorded_450.rs`).
+    for name in ["538-undo.sql", "530-undo.sql", "499-undo.sql"] {
+        sqlx::raw_sql(&repo_file(&format!("docs/runbooks/{name}")))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }
 
 /// The API binary refuses a database where a table of this list is not FORCEd,

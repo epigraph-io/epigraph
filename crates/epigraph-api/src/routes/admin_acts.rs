@@ -194,7 +194,7 @@ pub async fn propose_act(
     let path = act_path(act);
     tracing::info!(
         target: "elevation.act",
-        act = %act,
+        act = %epigraph_crypto::log_tag(act),
         kind = %req.kind,
         principal = ?auth.agent_id,
         "admin act proposed"

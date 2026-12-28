@@ -863,6 +863,87 @@ async fn a_leaf_node_the_session_cannot_read_is_not_served(pool: PgPool) {
     assert_eq!(l.edges.len(), 3, "the other edges stay");
 }
 
+/// An agent is labelled with the name it is shown under to the viewer now, not
+/// with the label the build stored: a changed name is served changed, and one
+/// its person no longer shows is served as the placeholder every other route
+/// shows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_leaf_labels_an_agent_as_the_viewer_is_shown_it_now(pool: PgPool) {
+    let w = World::seed(&pool).await;
+    // A person with no claim and no group of the viewer's: named only while
+    // their profile is public.
+    let (h, _) = fixture::seed_agent_with_group(&pool, "atlas-person").await;
+    fixture::make_human_operator(&pool, h).await;
+    let [rm, lm, rl, ll] = [0; 4].map(|_| Uuid::new_v4());
+    build_run(&pool, w.team(), |run| {
+        let c = Ctx {
+            map: w.team(),
+            theme: w.theme,
+            run,
+        };
+        let nodes = || {
+            vec![
+                claim_node(w.x1, "alpha claim one", -0.5),
+                Node::Agent(PlainNode {
+                    id: h,
+                    label: "Ada Stored".into(),
+                    x: 0.0,
+                    y: 0.8,
+                }),
+            ]
+        };
+        let edges = || vec![edge(h, w.x1, "authored", FlowBasis::None)];
+        let (m, l) = (AtlasHierarchy::Meaning, AtlasHierarchy::Links);
+        vec![
+            root(&c, m, rm, "Alpha meaning", lm, 1, rl),
+            leaf(&c, m, lm, rm, ll, nodes(), edges()),
+            root(&c, l, rl, "Alpha links", ll, 1, rm),
+            leaf(&c, l, ll, rl, lm, nodes(), edges()),
+        ]
+    })
+    .await;
+    let client: Uuid = sqlx::query_scalar("SELECT id FROM oauth_clients WHERE agent_id = $1")
+        .bind(h)
+        .fetch_one(&pool)
+        .await
+        .expect("the person's one client");
+    let r = router(&pool).await;
+    for (name, profile, want) in [
+        ("Ada Stored", "public", "Ada Stored".to_string()),
+        ("Ada Renamed", "public", "Ada Renamed".to_string()),
+        ("Ada Renamed", "group", format!("oauth:{client}")),
+    ] {
+        sqlx::query(
+            "UPDATE agents SET display_name = $2, profile_visibility = $3, \
+                    profile_public_consented_at = CASE WHEN $3 = 'public' THEN now() END \
+              WHERE id = $1",
+        )
+        .bind(h)
+        .bind(name)
+        .bind(profile)
+        .execute(&pool)
+        .await
+        .expect("set the person's name and profile");
+        for (hierarchy, id) in [("meaning", lm), ("links", ll)] {
+            let got = get(&r, &level_path(w.team(), hierarchy, id), w.m).await;
+            assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+            let doc = check_level_body(&got.body, &Expected::team(w.a, id)).unwrap();
+            let LevelDocument::Leaf(l) = doc else {
+                panic!("a leaf")
+            };
+            let labels: Vec<&str> = l
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Agent(a) => Some(a.label.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels, [want.as_str()], "{hierarchy}, {name}, {profile}");
+        }
+    }
+}
+
 // ---- claim to leaf ------------------------------------------------------------------
 
 /// The claim-to-leaf lookup answers with the leaf of the served run, only for

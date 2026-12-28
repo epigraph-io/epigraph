@@ -181,7 +181,7 @@ const SCOPED_WRITES: &[Row] = &[
         "bin/protocol_gen.rs",
         "run",
         &["UPDATE experiments"],
-        "maintenance connection; one selected experiment, a set protocol kept unless overwriting was asked for",
+        "a transaction stamped with the named agent, whose write to the hypothesis was admitted; a set protocol kept unless overwriting was asked for",
     ),
     row(
         "epigraph-cli",

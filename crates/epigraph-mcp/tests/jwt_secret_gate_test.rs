@@ -44,6 +44,40 @@ fn rejects_dev_literal_jwt_secret() {
     );
 }
 
+/// A blank or repeated secret, and one that is not Unicode, from the
+/// environment: refused by name, without the value.
+#[cfg(unix)]
+#[test]
+fn a_worthless_or_unreadable_secret_refuses_the_listener() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let blank = [b' '; 40];
+    for (secret, why) in [
+        (&blank[..], "is blank"),
+        (b"MARKER-7MARKER-7MARKER-7MARKER-7", "repeated"),
+        (b"MARKER-that-is-long-enough-but-not-unicode-\xff", "UTF-8"),
+    ] {
+        let out = Command::new(mcp_bin())
+            .env_remove("EPIGRAPH_AGENT_IDENTITY_PUBKEY")
+            .env_remove("EPIGRAPH_AGENT_SIGNING_KEY")
+            .env_remove("EPIGRAPH_AGENT_SIGNING_KEY_FILE")
+            .env_remove("MAINTENANCE_DATABASE_URL")
+            .env("EPIGRAPH_JWT_SECRET", OsStr::from_bytes(secret))
+            .args([
+                "--database-url",
+                "postgres://invalid:invalid@127.0.0.1:1/nope",
+                "--listen",
+                "127.0.0.1:0",
+            ])
+            .output()
+            .expect("run mcp bin");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(why), "{why}: {stderr}");
+        assert!(!stderr.contains("MARKER"), "echoed the secret: {stderr}");
+    }
+}
+
 /// `--listen <tcp> --allow-unauthenticated-http` must refuse to start.
 ///
 /// This is the configuration `epigraph-mcp-http.service` was running

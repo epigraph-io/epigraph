@@ -112,6 +112,8 @@ struct Recorder {
     retire_on_first_call: Option<(PgPool, Uuid)>,
     /// Claims reworded while the first call is being answered.
     reword_on_first_call: Option<(PgPool, (Uuid, Uuid))>,
+    /// Claim of this group sealed while the first call is being answered.
+    seal_on_first_call: Option<(PgPool, Uuid, Uuid)>,
     /// Answer the first this many calls with a rate limit instead.
     rate_limited_calls: usize,
     /// Answer every call but each this many-th, if set, with a rate limit instead.
@@ -152,6 +154,10 @@ impl LlmProvider for Recorder {
         }
         if let (true, Some((pool, claims))) = (call == 1, &self.reword_on_first_call) {
             reword(pool, *claims).await;
+        }
+        if let (true, Some((pool, group, claim))) = (call == 1, &self.seal_on_first_call) {
+            let mut conn = pool.acquire().await.unwrap();
+            fixture::seal_bare_claim(&mut conn, *group, *claim).await;
         }
         if call <= self.rate_limited_calls
             || self.rate_limited_after.is_some_and(|n| call > n)
@@ -365,6 +371,65 @@ async fn the_corpus_scope_reads_every_listed_pair(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(found.len(), 2);
+}
+
+/// Every claim the connection reads, less the sealed ones: such a pair is not
+/// proposed, not sent when the seal lands after the read, and gets no edge when
+/// it lands during the answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_corpus_scope_leaves_out_a_sealed_claim(pool: PgPool) {
+    for sealed_is_source in [true, false] {
+        for during_the_answer in [false, true] {
+            let c = corpus(&pool).await;
+            let pair = if sealed_is_source {
+                (c.mixed.1, c.mixed.0)
+            } else {
+                c.mixed
+            };
+            sqlx::query("DROP TABLE IF EXISTS scope_pairs")
+                .execute(&pool)
+                .await
+                .unwrap();
+            table_of(&pool, &[pair]).await;
+            let group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+                .bind(c.mixed.1)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let model = Recorder {
+                seal_on_first_call: during_the_answer.then(|| (pool.clone(), group, c.mixed.1)),
+                ..Recorder::default()
+            }
+            .start();
+            let config = RerankConfig {
+                scope: ClaimScope::Corpus,
+                ..model.config()
+            };
+            let found = read_candidates(&pool, &config).await;
+            assert_eq!(found.len(), 1, "CONTROL: proposed while open");
+            if !during_the_answer {
+                let mut conn = pool.acquire().await.unwrap();
+                fixture::seal_bare_claim(&mut conn, group, c.mixed.1).await;
+            }
+
+            let summary = rerank_candidates(&pool, found, &config).await.unwrap();
+            let case = format!("source {sealed_is_source}, during {during_the_answer}");
+            assert_eq!(
+                (
+                    model.prompts().len(),
+                    summary.out_of_scope,
+                    summary.edges_created,
+                    summary.edges_withheld
+                ),
+                if during_the_answer {
+                    (1, 0, 0, 1)
+                } else {
+                    (0, 1, 0, 0)
+                },
+                "{case}"
+            );
+        }
+    }
 }
 
 /// The cross-source verifier keeps the scope its caller asked for: the pair

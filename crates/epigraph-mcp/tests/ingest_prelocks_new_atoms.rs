@@ -411,6 +411,181 @@ async fn a_large_public_ingest_holds_one_lock_per_new_text(pool: PgPool) {
     );
 }
 
+/// A document of `paragraphs` paragraphs with one atom each, in two sections,
+/// that states `links` relationships between its atoms. The atoms' texts are
+/// `tag`'s, the rest is this document's own.
+fn long_document(doi: &str, tag: &str, paragraphs: usize, links: usize) -> DocumentExtraction {
+    let path = |n: usize| {
+        let (section, paragraph) = (n / (paragraphs / 2), n % (paragraphs / 2));
+        format!("sections[{section}].paragraphs[{paragraph}].atoms[0]")
+    };
+    let mut json = serde_json::to_value(extraction(doi, &[])).expect("json");
+    json["sections"] = (0..2)
+        .map(|section| {
+            let paragraphs: Vec<_> = (0..paragraphs / 2)
+                .map(|n| {
+                    serde_json::json!({
+                        "text": format!("Long paragraph {section}.{n} {doi}"),
+                        "atoms": [format!("Long atom {section}.{n} {tag}")],
+                        "generality": [1], "confidence": 0.8
+                    })
+                })
+                .collect();
+            serde_json::json!({"title": format!("S{section}"), "paragraphs": paragraphs})
+        })
+        .collect();
+    // Each atom supports the next one, then the one after that, and so on.
+    json["relationships"] = (0..links)
+        .map(|n| {
+            let (from, step) = (n % paragraphs, 1 + n / paragraphs);
+            serde_json::json!({
+                "source_path": path(from), "target_path": path((from + step) % paragraphs),
+                "relationship": "supports", "rationale": "stated", "strength": 0.5
+            })
+        })
+        .collect();
+    serde_json::from_value(json).expect("extraction")
+}
+
+/// `(links' own locks, bulk slots, lock-table entries of any kind)` that the
+/// walk of `doc` holds at its end. The stamp that the probe waits for is
+/// written once per document, so an earlier one goes first.
+async fn link_locks_of(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    doc: &DocumentExtraction,
+    visibility: epigraph_core::VisibilityChoice,
+) -> (i64, i64, i64) {
+    sqlx::raw_sql("DELETE FROM edges WHERE relationship = 'processed_by'; TRUNCATE lock_probe")
+        .execute(pool)
+        .await
+        .expect("clear the probe");
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(server, None)
+        .await
+        .expect("stdio viewer");
+    do_ingest_document(server, &viewer, doc, None, visibility)
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("ingest");
+    sqlx::query_as(
+        "SELECT COALESCE(sum(held) FILTER (WHERE class = \
+                    hashtext('epigraph.link_fact')::bigint & 4294967295), 0)::bigint, \
+                COALESCE(sum(held) FILTER (WHERE class = \
+                    hashtext('epigraph.claim_dedup_bulk')::bigint & 4294967295), 0)::bigint, \
+                sum(held) FILTER (WHERE class = -1)::bigint \
+           FROM lock_probe",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the probe")
+}
+
+/// What a document holds when it is sent again does not follow its length nor
+/// the number of relationships it states: nothing of it is new.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_document_sent_again_holds_no_lock_per_link(pool: PgPool) {
+    use epigraph_core::VisibilityChoice::{Private, Public};
+    let server = app_role_server(&pool).await;
+    record_locks_at_the_end_of_a_walk(&pool).await;
+    for visibility in [Private, Public] {
+        let mut entries = Vec::new();
+        for (paragraphs, links) in [(4, 0), (200, 0), (200, 400)] {
+            let tag = format!("{visibility:?}-{paragraphs}-{links}");
+            let doc = long_document(&format!("10.9999/again-{tag}"), &tag, paragraphs, links);
+            link_locks_of(&pool, &server, &doc, visibility).await;
+            let (facts, slots, all) = link_locks_of(&pool, &server, &doc, visibility).await;
+            assert_eq!((facts, slots), (0, 0), "{tag}");
+            entries.push(all);
+            // Nor for the document's own structure, where that is missing.
+            let gone = sqlx::query(
+                "DELETE FROM edges WHERE relationship IN \
+                     ('decomposes_to', 'continues_argument', 'section_follows')",
+            )
+            .execute(&pool)
+            .await
+            .expect("remove the structure");
+            assert!(gone.rows_affected() > paragraphs as u64, "{tag}");
+            let (facts, slots, _) = link_locks_of(&pool, &server, &doc, visibility).await;
+            assert_eq!((facts, slots), (0, 0), "{tag}: structure");
+        }
+        // The relations a walk touches vary a little; its links are hundreds.
+        assert!(
+            entries[1].max(entries[2]) < entries[0] + 100,
+            "{visibility:?}: entries {entries:?}"
+        );
+    }
+}
+
+/// A new document that states many links between claims that are stored holds one
+/// lock per link, within the bulk slots. A few need no slot. Without free slots
+/// it is refused with the retryable conflict and leaves nothing, while a
+/// document that is only sent again still lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn new_links_between_stored_claims_draw_on_the_bulk_slots(pool: PgPool) {
+    use epigraph_core::VisibilityChoice::Public;
+    let server = app_role_server(&pool).await;
+    record_locks_at_the_end_of_a_walk(&pool).await;
+    let tag = "stored";
+    let first = long_document("10.9999/links-first", tag, 200, 0);
+    link_locks_of(&pool, &server, &first, Public).await;
+    // Its paragraphs are new, its atoms are stored.
+    let stating = |doi: &str, links| long_document(doi, tag, 200, links);
+    // 203 new nodes, so two slots without any link.
+    let nodes = 1 + 2 + 200;
+    let per_slot = i64::from(ClaimRepository::LOCKS_PER_BULK_SLOT);
+    // As many links as a writer takes without a slot.
+    let per_transaction: i64 =
+        sqlx::query_scalar("SELECT current_setting('max_locks_per_transaction')::int8")
+            .fetch_one(&pool)
+            .await
+            .expect("setting");
+    let few = per_transaction / 4;
+    let some = stating("10.9999/links-few", few as usize);
+    let (facts, slots, _) = link_locks_of(&pool, &server, &some, Public).await;
+    assert_eq!((facts, slots), (few, (nodes + per_slot - 1) / per_slot));
+    // Those are stored now.
+    let many = stating("10.9999/links-many", 400);
+    let (facts, slots, _) = link_locks_of(&pool, &server, &many, Public).await;
+    assert_eq!(facts, 400 - few);
+    assert_eq!(slots, (nodes + facts + per_slot - 1) / per_slot);
+
+    // Its nodes are stored, so it asks for slots for its links alone.
+    let more = long_document("10.9999/links-first", tag, 200, 800);
+    let holder = hold_every_slot(&pool).await;
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    let links = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM edges WHERE relationship = 'supports'")
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+    };
+    let before = links().await;
+    let send = |doc: &DocumentExtraction| {
+        let params = serde_json::from_value(serde_json::json!({
+            "extraction": doc, "visibility": "public"
+        }))
+        .expect("params");
+        epigraph_mcp::tools::ingestion::ingest_document_inline(&server, &viewer, params, None)
+    };
+    send(&many).await.expect("nothing of it is new");
+    let refused = send(&more).await.expect_err("no slots");
+    assert_eq!(refused.message, epigraph_db::BULK_CLAIMS_RETRY);
+    assert_eq!(
+        refused.data.as_ref().map(|d| (&d["code"], &d["retryable"])),
+        Some((
+            &serde_json::json!("lock_conflict"),
+            &serde_json::json!(true)
+        )),
+        "{refused:?}"
+    );
+    assert_eq!(links().await, before, "nothing was written");
+    holder.rollback().await.expect("free the slots");
+    send(&more).await.expect("the same call lands");
+    assert_eq!(links().await, before + 400);
+}
+
 /// A transaction that holds every bulk slot of this server.
 async fn hold_every_slot(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut holder = pool.begin().await.expect("begin");

@@ -420,6 +420,114 @@ async fn many_edges_into_one_target_recompute_it_once(pool: PgPool) {
     assert!(close(reported["belief"]["pignistic_prob"].as_f64(), betp));
 }
 
+/// A batch waits for another writer of one of its links before it writes any of
+/// them, so it holds no claim meanwhile.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_that_waits_for_a_link_holds_no_claim(pool: PgPool) {
+    let server = server(&pool).await;
+    let s = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let mut targets = [
+        seed_claim(&pool, "waiting batch target one", 0.5).await,
+        seed_claim(&pool, "waiting batch target two", 0.5).await,
+    ];
+    targets.sort_unstable();
+    let mut other = pool.begin().await.expect("begin");
+    let (stored, _) = epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+        &mut other, None, s, "claim", targets[1], "claim", "supports", None, None, None,
+    )
+    .await
+    .expect("the other writer's link");
+
+    let call = {
+        let (server, pool) = (server.clone(), pool.clone());
+        let rows = targets.iter().map(|t| edge(s, *t, "supports")).collect();
+        tokio::spawn(async move {
+            let viewer = fixture::public_viewer(&pool).await;
+            run(&server, &viewer, batch(rows, BatchLinkMode::PerEdge, false)).await
+        })
+    };
+    for tick in 0.. {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the waits");
+        if waiting {
+            break;
+        }
+        assert!(!call.is_finished() && tick < 1200, "the batch did not wait");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let free: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM claims WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED")
+            .bind(targets[0])
+            .fetch_all(&pool)
+            .await
+            .expect("probe the claim");
+    assert_eq!(free, [targets[0]], "the batch wrote before it waited");
+    other.commit().await.expect("commit the other writer");
+
+    let resp = call.await.expect("the batch");
+    assert_eq!(statuses(&resp), ["created", "existing"], "{resp}");
+    assert_eq!(
+        resp["results"][1]["edge_id"],
+        stored.id.to_string(),
+        "{resp}"
+    );
+}
+
+/// `contradicts` and `corroborates` are one fact about a pair of claims. Two
+/// calls that state it at the same time, from either end, by either tool, store
+/// one link and one mass function, as they do one after the other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_symmetric_link_made_twice_at_once_is_stored_and_counted_once(pool: PgPool) {
+    let server = server(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let make = |by_batch: bool, source: Uuid, target: Uuid, relationship: &'static str| {
+        let (server, viewer) = (&server, &viewer);
+        async move {
+            if by_batch {
+                let rows = vec![edge(source, target, relationship)];
+                let resp = run(server, viewer, batch(rows, BatchLinkMode::PerEdge, false)).await;
+                resp["results"][0]["status"] == "created"
+            } else {
+                let result =
+                    do_link_epistemic(server, viewer, link(source, target, relationship), None)
+                        .await
+                        .expect("link_epistemic");
+                first_text(&result)["was_created"] == true
+            }
+        }
+    };
+    for (first_batch, second_batch, reversed) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        for relationship in ["contradicts", "corroborates"] {
+            for round in 0..3 {
+                let case = format!(
+                    "{relationship}, batches: {first_batch} {second_batch}, \
+                     reversed: {reversed}, round {round}"
+                );
+                let a = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+                let b = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+                let (s, t) = if reversed { (b, a) } else { (a, b) };
+                let (one, two) = tokio::join!(
+                    make(first_batch, a, b, relationship),
+                    make(second_batch, s, t, relationship)
+                );
+                assert!(one != two, "{case}: one call creates the link");
+                assert_eq!(edges_among(&pool, &[a, b]).await, 1, "{case}");
+                assert_eq!(edge_bbas_on(&pool, &[a, b]).await, 1, "{case}");
+            }
+        }
+    }
+}
+
 /// S -> T1, then T1 -> T2: T1 is refolded before the second row reads it, and
 /// not again at the end; T2 once at the end. Two recomputes, and T1's wire
 /// into T2 sees T1's belief (it is not `source_has_no_belief`).
@@ -1094,4 +1202,74 @@ async fn a_batch_waits_for_its_link_locks_before_it_holds_a_target(pool: PgPool)
         .expect("the waiting batch holds no target's row");
     held.commit().await.expect("release");
     assert_eq!(statuses(&batch.await), ["created", "created"]);
+}
+
+/// A batch holds the pair lock of every symmetric row before it holds a
+/// target's row (`EdgeRepository::lock_symmetric_pairs_conn` states the order):
+/// while it waits for one, the other writer of that fact can lock any target.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_waits_for_its_symmetric_pairs_before_it_holds_a_target(pool: PgPool) {
+    let server = server(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let free = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+    let mut targets = [
+        seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await,
+        seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await,
+    ];
+    targets.sort();
+    let busy = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+    // A symmetric link stored both ways round, neither counted yet.
+    for (source, target) in [(busy, targets[1]), (targets[1], busy)] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'contradicts')",
+        )
+        .bind(source)
+        .bind(target)
+        .execute(&pool)
+        .await
+        .expect("store the link");
+    }
+    let mut held = pool.begin().await.expect("begin");
+    epigraph_db::EdgeRepository::lock_symmetric_pairs_conn(
+        &mut held,
+        &[(targets[1], busy, "contradicts")],
+    )
+    .await
+    .expect("hold the pair");
+
+    let rows = vec![
+        edge(free, targets[0], "supports"),
+        edge(busy, targets[1], "contradicts"),
+    ];
+    let batch = run(
+        &server,
+        &viewer,
+        batch(rows, BatchLinkMode::AllOrNothing, false),
+    );
+    tokio::pin!(batch);
+    let waiting = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the waits")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut batch => panic!("the batch did not wait for the pair"),
+        () = waiting => {}
+    }
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
+        .bind(targets)
+        .execute(&mut *held)
+        .await
+        .expect("the waiting batch holds no target's row");
+    held.commit().await.expect("release");
+    assert_eq!(statuses(&batch.await), ["created", "existing"]);
+    assert_eq!(edge_bbas_on(&pool, &[targets[1], busy]).await, 1);
 }

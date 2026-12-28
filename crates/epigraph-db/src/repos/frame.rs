@@ -53,7 +53,8 @@ impl FrameRepository {
     /// # Errors
     /// Returns `DbError::DuplicateKey` if a frame with the same name exists.
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, hypotheses))]
+    // A document names its axis frames: no name or description in the span.
+    #[instrument(skip(executor, name, description, hypotheses))]
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         name: &str,
@@ -117,7 +118,7 @@ impl FrameRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor))]
+    #[instrument(skip(executor, name))]
     pub async fn get_by_name<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
