@@ -607,6 +607,41 @@ async fn a_row_restored_for_an_earlier_plan_gets_its_links_back(pool: PgPool) {
     assert_eq!(workflow_edges(&pool, workflow).await, before);
 }
 
+/// The link from a row one plan moved to a claim another plan moved comes back
+/// with the last of the two, in both orders.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_moved_rows_link_to_another_plans_claim_comes_back_with_the_last(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    for row_first in [true, false] {
+        let world = fx::World::seed(&pool).await;
+        let other = fx::World::seed(&pool).await;
+        let (_, owner) =
+            viewer_fixture::seed_agent_with_group(&pool, &format!("wf-two-{row_first}")).await;
+        let step = structural_claim(&pool, &world, "two plans, step", 2).await;
+        let atom = structural_claim(&pool, &world, "two plans, atom", 3).await;
+        let workflow = workflow_row(&pool, &format!("wf-two-{row_first}"), "public", owner).await;
+        executes(&pool, workflow, step, 2).await;
+        executes(&pool, workflow, atom, 3).await;
+        let before = workflow_edges(&pool, workflow).await;
+        let first = apply(&pool, &world, &scoped, &[step]).await;
+        assert_eq!(row(&pool, workflow).await.0, "group", "CALIBRATION");
+        let second = apply(&pool, &other, &scoped, &[atom]).await;
+        let mut plans = [(&world, first), (&other, second)];
+        if !row_first {
+            plans.reverse();
+        }
+        for (w, plan) in plans {
+            assert_ne!(workflow_edges(&pool, workflow).await, before);
+            fx::run_plan(&pool, w, &scoped, plan, "reverting").await;
+        }
+        assert_eq!(
+            workflow_edges(&pool, workflow).await,
+            before,
+            "row first: {row_first}"
+        );
+    }
+}
+
 /// The row stays while ANY claim that was public before the plan is private at
 /// that moment: one its owner took back after an earlier batch restored it, and
 /// one that has left the target group for another.

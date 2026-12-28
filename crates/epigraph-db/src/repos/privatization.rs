@@ -626,6 +626,45 @@ pub struct PlanWorkItem {
     pub before_owner_group_id: Uuid,
 }
 
+/// SQL: a visibility act of `event_types` that names one of `claims` came after
+/// the `privatization_audit` row `record`. Which of the two came last is told as
+/// [`PrivatizationRepository::revertible_plan_items_conn`] says.
+fn act_since(event_types: &str, record: &str, claims: &[&str]) -> String {
+    let named = claims
+        .iter()
+        .map(|id| format!("(t.details -> 'claim_ids') @> jsonb_build_array({id})"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!(
+        "EXISTS (
+             SELECT 1 FROM public.security_events t
+              WHERE t.event_type IN ({event_types}) AND t.success
+                AND CASE WHEN t.details ? 'audit_order'
+                         THEN (t.details ->> 'audit_order')::bigint > {record}.id
+                         ELSE t.created_at >= {record}.created_at END
+                AND ({named}))"
+    )
+}
+
+/// The acts that decide a claim's audience, for [`act_since`].
+const VISIBILITY_ACTS: &str = "'claim.publicized', 'claim.shared_with_team', 'claim.narrowed'";
+
+/// SQL: whether the owner of either end of the link `e` has taken that end back
+/// since the plan recorded the link in `a`: that person kept the link private,
+/// so the record no longer says it should be public.
+fn end_taken_back() -> String {
+    act_since("'claim.narrowed'", "a", &["e.source_id", "e.target_id"])
+}
+
+/// SQL: `a` is a plan's move of a row that the plan has not reverted. The newest
+/// such record, with no act since, is the decision the row stands on.
+const UNREVERTED_MOVE: &str = "a.action IN ('item.apply', 'item.reassign')
+    AND NOT EXISTS (
+        SELECT 1 FROM public.privatization_audit r
+         WHERE r.entity_id = a.entity_id AND r.kind = a.kind
+           AND r.action = 'item.revert'
+           AND r.plan_id = a.plan_id AND r.id > a.id)";
+
 /// What one apply batch did with each of its items
 /// ([`PrivatizationRepository::restrict_plan_items_conn`]).
 ///
@@ -635,9 +674,10 @@ pub struct PlanWorkItem {
 pub struct PlanItemMoves {
     /// Rows this statement moved into the target group.
     pub moved: Vec<Uuid>,
-    /// The links the move can take out of public, as they stood before it
+    /// The links the move can take out of public, or that another plan already
+    /// has, with the visibility they had before it
     /// ([`PrivatizationRepository::record_public_links_conn`]).
-    pub public_links: Vec<Uuid>,
+    pub public_links: Vec<(Uuid, String)>,
     /// Rows that already stood in the target group.
     pub already_in_target: Vec<Uuid>,
     /// Rows whose visibility or owner is no longer the item's `before_*` pair,
@@ -3390,7 +3430,7 @@ impl PrivatizationRepository {
             .map_err(|source| DbError::QueryFailed { source })?;
 
         let mut out = PlanItemMoves {
-            public_links: Self::public_links_conn(conn, claim_ids).await?,
+            public_links: Self::public_links_conn(conn, plan_id, claim_ids).await?,
             ..PlanItemMoves::default()
         };
         let mut movable = Vec::with_capacity(rows.len());
@@ -3954,7 +3994,7 @@ impl PrivatizationRepository {
         // now that the row is back (widening allowed, as for the claims'; a
         // DECLARED edge goes back on its declaration, migration 260, and is
         // recorded in the plan's audit trail).
-        // Each row's own plan says which of its links it found public.
+        // Each row's own plan says which of its links were public.
         let (rows, mut plans): (Vec<Uuid>, Vec<Uuid>) = restored.into_iter().unzip();
         plans.push(plan_id);
         let meet = Self::give_back_boundary_meet_conn(conn, &rows, &plans, target_group_id).await?;
@@ -4032,31 +4072,19 @@ impl PrivatizationRepository {
         if claim_ids.is_empty() {
             return Ok(PlanItemReverts::default());
         }
+        let decided_since = act_since(VISIBILITY_ACTS, "newest", &["u.id"]);
         let sql = format!(
             "SELECT u.id,
                     COALESCE({ROW_IN_TARGET}, false),
                     COALESCE(newest.plan_id = $1, false)
-                    AND NOT EXISTS (
-                        SELECT 1 FROM public.security_events e
-                         WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team',
-                                                'claim.narrowed')
-                           AND e.success
-                           AND CASE WHEN e.details ? 'audit_order'
-                                    THEN (e.details ->> 'audit_order')::bigint > newest.id
-                                    ELSE e.created_at >= newest.created_at END
-                           AND (e.details -> 'claim_ids') @> jsonb_build_array(u.id))
+                    AND NOT {decided_since}
                FROM unnest($3::uuid[]) AS u(id)
                LEFT JOIN public.claims c ON c.id = u.id
                LEFT JOIN LATERAL (
                     SELECT a.plan_id, a.id, a.created_at
                       FROM public.privatization_audit a
                      WHERE a.entity_id = u.id AND a.kind = 'claim'
-                       AND ((a.action IN ('item.apply', 'item.reassign')
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM public.privatization_audit r
-                                  WHERE r.entity_id = a.entity_id AND r.kind = 'claim'
-                                    AND r.action = 'item.revert'
-                                    AND r.plan_id = a.plan_id AND r.id > a.id))
+                       AND (({UNREVERTED_MOVE})
                             OR (a.action = 'item.skip'
                                 AND EXISTS (
                                  SELECT 1 FROM public.privatization_plan_items i
@@ -4315,11 +4343,15 @@ impl PrivatizationRepository {
     /// [`Self::recompute_boundary_meet_conn`] for a plan's REVERT, which makes a
     /// link from a claim or a workflow to a claim or a workflow public only when
     ///
-    /// * one of `plan_ids` found it public when it moved an end of it
-    ///   ([`Self::record_public_links_conn`]); or
+    /// * one of `plan_ids` recorded it as public when it moved an end of it
+    ///   ([`Self::record_public_links_conn`]), and the owner of neither end has
+    ///   taken that end back since; or
     /// * the group that would own the public link (its source's, migrations 413
     ///   and 482) is the plan's own `target_group_id`, whose admin dispatched
     ///   the revert, the personal group of whoever stated the link, or the world.
+    ///
+    /// Either way the link takes the meet of its two ends as they stand now, so
+    /// it stays private while anything keeps one of them private.
     ///
     /// Any other link keeps the tuple it has. This is the question
     /// `edges_tenancy_source_link_hold` (migration 546) asks of a publish; a
@@ -4363,9 +4395,9 @@ impl PrivatizationRepository {
         let entity_ids = [entity_ids, &followers].concat();
         let entity_ids = entity_ids.as_slice();
         crate::DeclaredEdge::lock_touching(&mut *conn, entity_ids).await?;
-        let (updated, held_ids, held_meet, held_unmet): (i64, Vec<Uuid>, Vec<String>, Vec<bool>) =
-            sqlx::query_as(
-                r#"
+        let taken_back = end_taken_back();
+        let sql = format!(
+            r#"
             WITH ep AS (
               SELECT e.id,
                      e.declared_owner_group_id AS dg,
@@ -4431,7 +4463,7 @@ impl PrivatizationRepository {
                 CROSS JOIN LATERAL (
                   SELECT COALESCE(array_agg(DISTINCT u.o)
                                     FILTER (WHERE u.o IS NOT NULL AND u.o <> m.dg),
-                                  '{}'::uuid[]) AS others
+                                  '{{}}'::uuid[]) AS others
                     FROM unnest(CASE WHEN m.v = 'group' THEN ARRAY[m.dco, m.g, m.co]
                                      ELSE ARRAY[m.dco] END) AS u(o)
                 ) x
@@ -4453,7 +4485,8 @@ impl PrivatizationRepository {
                           AND NOT EXISTS (
                               SELECT 1 FROM public.privatization_audit a
                                WHERE a.entity_id = e.id AND a.kind = 'edge'
-                                 AND a.action = 'edge.apply' AND a.plan_id = ANY($2)))
+                                 AND a.action = 'edge.apply' AND a.plan_id = ANY($2)
+                                 AND NOT {taken_back}))
               RETURNING e.id
             ), held AS (
               SELECT d.id, d.mv::text AS mv, d.unmet
@@ -4466,14 +4499,16 @@ impl PrivatizationRepository {
                    ARRAY(SELECT h.id FROM held h ORDER BY h.id),
                    ARRAY(SELECT h.mv FROM held h ORDER BY h.id),
                    ARRAY(SELECT h.unmet FROM held h ORDER BY h.id)
-            "#,
-            )
-            .bind(entity_ids)
-            .bind(give_back.map(|(plans, _)| plans))
-            .bind(give_back.map(|(_, group)| group))
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|source| DbError::QueryFailed { source })?;
+            "#
+        );
+        let (updated, held_ids, held_meet, held_unmet): (i64, Vec<Uuid>, Vec<String>, Vec<bool>) =
+            sqlx::query_as(&sql)
+                .bind(entity_ids)
+                .bind(give_back.map(|(plans, _)| plans))
+                .bind(give_back.map(|(_, group)| group))
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|source| DbError::QueryFailed { source })?;
         let held = held_ids
             .into_iter()
             .zip(held_meet)
@@ -4494,11 +4529,24 @@ impl PrivatizationRepository {
     /// a public `workflows` row executing one of them: every link an apply batch
     /// over these claims can take out of public. Read under the batch's locks,
     /// before its first write. A declared link is not one of them.
+    ///
+    /// Also the links another plan took out of public and still keeps private:
+    /// that plan recorded the link, its move of one end is still the newest
+    /// decision about that end, and the owner of neither end has taken that end
+    /// back since. The newest decision is told as
+    /// [`Self::revertible_plan_items_conn`] tells it, but for a plan that only
+    /// found the end already in its group: that one moved nothing, so the end
+    /// is still private because of the move. This plan then
+    /// records the link as well, so whichever of the two is reverted last gives
+    /// it back. Each link comes with the visibility it has.
     async fn public_links_conn(
         conn: &mut PgConnection,
+        plan_id: Uuid,
         claim_ids: &[Uuid],
-    ) -> Result<Vec<Uuid>, DbError> {
-        sqlx::query_scalar(
+    ) -> Result<Vec<(Uuid, String)>, DbError> {
+        let taken_back = end_taken_back();
+        let decided_since = act_since(VISIBILITY_ACTS, "newest", &["held.id"]);
+        let sql = format!(
             r#"
             WITH ends AS (
                 SELECT unnest($1::uuid[]) AS id
@@ -4513,23 +4561,48 @@ impl PrivatizationRepository {
                 UNION ALL
                 SELECT e.* FROM ends JOIN public.edges e ON e.target_id = ends.id
             )
-            SELECT DISTINCT t.id FROM touching t
-             WHERE t.visibility = 'public' AND t.declared_owner_group_id IS NULL
-               AND t.source_type IN ('claim', 'workflow')
-               AND t.target_type IN ('claim', 'workflow')
-             ORDER BY t.id
-            "#,
-        )
-        .bind(claim_ids)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })
+            SELECT DISTINCT e.id, e.visibility::text FROM touching e
+             WHERE e.declared_owner_group_id IS NULL
+               AND e.source_type IN ('claim', 'workflow')
+               AND e.target_type IN ('claim', 'workflow')
+               AND (e.visibility = 'public'
+                    OR EXISTS (
+                        SELECT 1
+                          FROM public.privatization_audit a
+                          JOIN public.privatization_plans p ON p.id = a.plan_id
+                         CROSS JOIN LATERAL (
+                               VALUES (e.source_type, e.source_id),
+                                      (e.target_type, e.target_id)) AS held(kind, id)
+                         CROSS JOIN LATERAL public.epigraph_node_tenancy(held.id, held.kind) n
+                         CROSS JOIN LATERAL (
+                               SELECT a.plan_id, a.id, a.created_at
+                                 FROM public.privatization_audit a
+                                WHERE a.entity_id = held.id AND a.kind = held.kind
+                                  AND {UNREVERTED_MOVE}
+                                ORDER BY a.id DESC
+                                LIMIT 1) newest
+                         WHERE a.entity_id = e.id AND a.kind = 'edge'
+                           AND a.action = 'edge.apply' AND a.plan_id <> $2
+                           AND newest.plan_id = a.plan_id
+                           AND n.v = 'group' AND n.g = p.target_group_id
+                           AND NOT {decided_since}
+                           AND NOT {taken_back}))
+             ORDER BY e.id
+            "#
+        );
+        sqlx::query_as(&sql)
+            .bind(claim_ids)
+            .bind(plan_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// Record, in the plan's audit trail, which of `public_links`
     /// ([`PlanItemMoves::public_links`]) the batch took out of public by moving
     /// `moved_ids` (claims and `workflows` rows): one row each, `kind = 'edge'`,
-    /// action `edge.apply`, `public` to `group`. The plan's revert reads them
+    /// action `edge.apply`, `public` to `group`, or `group` to `group` for a link
+    /// another plan had already taken out. The plan's revert reads them
     /// ([`Self::give_back_boundary_meet_conn`]). The owner columns stay NULL, for
     /// [`Self::record_edge_holds_conn`]'s reason. Written on the batch's
     /// transaction.
@@ -4542,29 +4615,35 @@ impl PrivatizationRepository {
         plan_id: Uuid,
         actor_agent_id: Uuid,
         correlation_id: Option<&str>,
-        public_links: &[Uuid],
+        public_links: &[(Uuid, String)],
         moved_ids: &[Uuid],
     ) -> Result<u64, DbError> {
         if public_links.is_empty() || moved_ids.is_empty() {
             return Ok(0);
         }
+        let (links, before): (Vec<Uuid>, Vec<&str>) = public_links
+            .iter()
+            .map(|(id, visibility)| (*id, visibility.as_str()))
+            .unzip();
         sqlx::query(
             r#"
             INSERT INTO public.privatization_audit
                    (plan_id, actor_agent_id, action, kind, entity_id,
                     before_visibility, after_visibility, correlation_id)
-            SELECT $1, $2, 'edge.apply', 'edge', e.id, 'public', 'group', $5
-              FROM public.edges e
-             WHERE e.id = ANY($3) AND e.visibility = 'group'
+            SELECT $1, $2, 'edge.apply', 'edge', e.id, l.before, 'group', $5
+              FROM unnest($3::uuid[], $6::text[]) AS l(id, before)
+              JOIN public.edges e ON e.id = l.id
+             WHERE e.visibility = 'group'
                AND (e.source_id = ANY($4) OR e.target_id = ANY($4))
              ORDER BY e.id
             "#,
         )
         .bind(plan_id)
         .bind(actor_agent_id)
-        .bind(public_links)
+        .bind(links)
         .bind(moved_ids)
         .bind(correlation_id)
+        .bind(before)
         .execute(&mut *conn)
         .await
         .map(|r| r.rows_affected())
