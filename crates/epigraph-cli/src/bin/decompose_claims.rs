@@ -812,6 +812,9 @@ enum MintError {
     },
 }
 
+/// How long one mint may take, its answer included.
+const MINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Mint a bearer token from service-client credentials via the OAuth
 /// client_credentials flow. Pure aside from the network call: takes the
 /// already-resolved endpoint/credentials/client rather than reading env or
@@ -828,6 +831,7 @@ async fn mint_service_token(
 ) -> Result<String, MintError> {
     let resp = http
         .post(token_url)
+        .timeout(MINT_TIMEOUT)
         .form(&[
             ("grant_type", "client_credentials"),
             ("client_id", client_id),
@@ -2578,6 +2582,28 @@ mod tests {
         let said = "token endpoint returned HTTP 200 OK with 32 bytes and no usable access_token";
         assert_eq!(err.to_string(), said);
         assert!(!format!("{err:?}").contains("marker"), "{err:?}");
+    }
+
+    /// On the paused clock the timeout comes at once, long before the answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_token_endpoint_that_hangs_does_not_hold_the_run() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "late"}))
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let start = tokio::time::Instant::now();
+        let minted = mint_service_token("id", "secret", &server.uri(), "claims:write", &http).await;
+        assert!(
+            matches!(&minted, Err(MintError::Request(e)) if e.is_timeout()),
+            "{minted:?}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
     }
 
     /// `--provider fixture` without `DECOMPOSE_FIXTURE_PATH` must fail, not
