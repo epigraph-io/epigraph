@@ -1875,6 +1875,9 @@ receives nothing.
   such a hypothesis comes without `--output`. The file, and each folder made for
   it, is readable by its owner alone. Install the two programs together: only
   `protocol_gen` decides whether its default path may be used.
+- **`POST /api/v1/reasoning-traces` refuses inputs it cannot read** with `400`;
+  it used to store the trace without them. `inputs` is a list of
+  `{"type": "claim" | "evidence", "id": <uuid>}`; absent or null is none.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
   in evidence on the hypothesis. A `source` that is a claim id (bare or as
