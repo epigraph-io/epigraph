@@ -1343,12 +1343,40 @@ async fn note_cache_frame(
 /// and what `ds_frame_id` on the ingest response has always meant. Claims placed
 /// on a declared axis (issue #222) are wired on their own frame; read those back
 /// per claim via `claim_frames` rather than from this single id.
+///
+/// Which entries failed, and why: [`auto_wire_ds_batch_reporting`].
 pub async fn auto_wire_ds_batch(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     entries: &[BatchDsEntry],
     agent_id: Uuid,
 ) -> Result<(Uuid, usize), String> {
+    auto_wire_ds_batch_reporting(conn, viewer, entries, agent_id)
+        .await
+        .map(|batch| (batch.frame_id, batch.wired.len()))
+}
+
+/// What [`auto_wire_ds_batch_reporting`] made of its entries.
+#[derive(Debug)]
+pub struct DsBatch {
+    /// The `binary_truth` frame.
+    pub frame_id: Uuid,
+    /// The claims given their BBA.
+    pub wired: Vec<Uuid>,
+    /// The claims left without one, each with its cause, for the server's log.
+    pub failed: Vec<(Uuid, String)>,
+}
+
+/// [`auto_wire_ds_batch`], naming the entries it skipped.
+///
+/// # Errors
+/// An empty batch, or no binary frame.
+pub async fn auto_wire_ds_batch_reporting(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    entries: &[BatchDsEntry],
+    agent_id: Uuid,
+) -> Result<DsBatch, String> {
     if entries.is_empty() {
         return Err("empty batch".to_string());
     }
@@ -1360,9 +1388,10 @@ pub async fn auto_wire_ds_batch(
     // has always had.
     let mut axis_frames: std::collections::HashMap<String, (Uuid, FrameOfDiscernment)> =
         std::collections::HashMap::new();
-    let mut wired = 0_usize;
+    let mut wired = Vec::with_capacity(entries.len());
+    let mut failed = Vec::new();
 
-    for entry in entries {
+    for (at, entry) in entries.iter().enumerate() {
         let resolved = match &entry.axis {
             None => Ok((binary_frame_id, binary.clone(), 0_usize)),
             Some(axis) => match axis_frames.get(&axis.frame) {
@@ -1390,6 +1419,7 @@ pub async fn auto_wire_ds_batch(
                     claim_id = %entry.claim_id,
                     "ds_auto batch skip (axis frame): {e}"
                 );
+                failed.push((entry.claim_id, e));
                 continue;
             }
         };
@@ -1411,32 +1441,45 @@ pub async fn auto_wire_ds_batch(
                     "ds_auto batch skip (no savepoint; the caller's transaction is already \
                      unusable): {e}"
                 );
+                let e = e.to_string();
+                failed.extend(entries[at..].iter().map(|left| (left.claim_id, e.clone())));
                 break;
             }
         };
         match wire_single_batch_entry(&mut sp, viewer, &frame, frame_id, idx, entry, agent_id).await
         {
             Ok(()) => match sp.commit().await {
-                Ok(()) => wired += 1,
-                Err(e) => tracing::warn!(
-                    claim_id = %entry.claim_id,
-                    "ds_auto batch entry computed but its savepoint could not be released: {e}"
-                ),
+                Ok(()) => wired.push(entry.claim_id),
+                Err(e) => {
+                    tracing::warn!(
+                        claim_id = %entry.claim_id,
+                        "ds_auto batch entry computed but its savepoint could not be released: {e}"
+                    );
+                    failed.push((entry.claim_id, e.to_string()));
+                }
             },
             Err(e) => {
                 tracing::warn!(
                     claim_id = %entry.claim_id,
                     "ds_auto batch skip: {e}"
                 );
+                failed.push((entry.claim_id, e));
                 if let Err(e) = sp.rollback().await {
                     tracing::warn!("ds_auto batch: savepoint rollback failed: {e}");
+                    let e = e.to_string();
+                    let left = entries[at + 1..].iter();
+                    failed.extend(left.map(|left| (left.claim_id, e.clone())));
                     break;
                 }
             }
         }
     }
 
-    Ok((binary_frame_id, wired))
+    Ok(DsBatch {
+        frame_id: binary_frame_id,
+        wired,
+        failed,
+    })
 }
 
 /// Wire a single claim in a batch context (frame already resolved).
