@@ -4733,6 +4733,8 @@ impl PrivatizationRepository {
     /// (`returns_to`): the owner before the first move since the last act on it.
     /// An end that returns to a group's own is not asked about: it was private
     /// without a plan, so no publish of the other end stated the link.
+    /// (An act after the newest move is after the first one too, so `decided_since`
+    /// adds something only for acts without a number, which are compared by time.)
     ///
     /// (`n.v = 'group'` answers for an end that an operator's own SQL made public:
     /// that leaves no record, where a publish is a later act and a revert ends the
@@ -4865,7 +4867,8 @@ impl PrivatizationRepository {
     /// `workflows` rows): one row each, `kind = 'edge'`, with the visibility the
     /// link had. Action `edge.apply` for a link the plan's revert gives back,
     /// `edge.found` for one the batch found private and nobody owed. The revert
-    /// and later plans read them ([`Self::give_back_boundary_meet_conn`]). The
+    /// and later plans read them ([`Self::give_back_boundary_meet_conn`]); the
+    /// audit page shows only links found public ([`Self::load_audit_conn`]). The
     /// owner columns stay NULL, for [`Self::record_edge_holds_conn`]'s reason.
     /// Written on the batch's transaction.
     ///
@@ -7502,6 +7505,11 @@ impl PrivatizationRepository {
     /// connection. On the maintenance connection `epigraph_bypass()` is true and
     /// this becomes the instance-wide oracle §6.5.8 argues against.
     ///
+    /// Of the links an apply recorded ([`Self::record_public_links_conn`]) only
+    /// those it found public are shown. The others were private already: the target
+    /// group's admins need not be able to read them, and only a revert or a later
+    /// plan has a use for the row.
+    ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
@@ -7517,6 +7525,8 @@ impl PrivatizationRepository {
              WHERE ($1::uuid IS NULL OR a.plan_id = $1)
                AND ($2::uuid IS NULL OR a.entity_id = $2)
                AND ($3::timestamptz IS NULL OR a.created_at >= $3)
+               AND (a.action NOT IN ('edge.apply', 'edge.found')
+                    OR a.before_visibility = 'public')
              ORDER BY a.created_at DESC, a.id DESC
              LIMIT $4
             "#,

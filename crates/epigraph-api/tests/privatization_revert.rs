@@ -1560,6 +1560,55 @@ async fn a_publish_beside_an_end_its_team_took_back_gives_no_link(pool: PgPool) 
     assert_eq!(link_pair(&pool, edge).await.0, "group");
 }
 
+/// The audit page names a link only for the plan that found it public. A plan
+/// that took the other end later has its own record of the link, by then private,
+/// and its group's admins need not be able to read it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_audit_page_names_no_link_that_a_plan_found_private(pool: PgPool) {
+    use epigraph_db::repos::privatization::AuditQuery;
+    let scoped = fx::scoped(&pool).await;
+    let owner = fx::World::seed(&pool).await;
+    let first = fx::World::seed(&pool).await;
+    let second = fx::World::seed(&pool).await;
+    let source = published_claim(&pool, &owner, "source").await;
+    let target = published_claim(&pool, &owner, "target").await;
+    let edge = link(&pool, source, target).await;
+    let one = hold(&pool, &scoped, &first, source).await;
+    let two = hold(&pool, &scoped, &second, target).await;
+
+    let mut conn = pool.acquire().await.expect("a connection");
+    for (plan, shown) in [(one, vec![edge]), (two, vec![])] {
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM privatization_audit WHERE plan_id = $1 AND entity_id = $2",
+        )
+        .bind(plan)
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("count the plan's records of the link");
+        assert_eq!(recorded, 1, "CALIBRATION");
+        let query = AuditQuery {
+            plan_id: Some(plan),
+            entity_id: None,
+            since: None,
+            limit: 100,
+        };
+        let page = PrivatizationRepository::load_audit_conn(&mut conn, query)
+            .await
+            .expect("read the page");
+        let links: Vec<Uuid> = page
+            .iter()
+            .filter(|row| row.kind.as_deref() == Some("edge"))
+            .filter_map(|row| row.entity_id)
+            .collect();
+        assert_eq!(links, shown);
+        let ends = page
+            .iter()
+            .filter(|row| row.kind.as_deref() == Some("claim"));
+        assert_eq!(ends.count(), 1, "CALIBRATION: the move itself is shown");
+    }
+}
+
 /// A publish that is still open when a plan takes the other end: the apply waits
 /// for it and records the link as the publish left it, so the revert gives the
 /// link back.
