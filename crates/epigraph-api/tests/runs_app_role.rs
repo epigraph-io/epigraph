@@ -384,6 +384,22 @@ async fn a_revision_is_recorded_signed_and_never_lands_on_a_stale_one(pool: PgPo
             "unseen": [],
         })
     );
+
+    // A run that counts more revisions than there are records.
+    sqlx::raw_sql(
+        "SET session_replication_role = replica; \
+         UPDATE experiments SET revision = 5 WHERE revision = 2; \
+         SET session_replication_role = origin;",
+    )
+    .execute(&pool)
+    .await
+    .expect("edit the run as its owner");
+    let (_, body) = get(&w, &w.reader, &path).await;
+    assert_eq!(
+        body["chain"]["unseen"],
+        json!([{"from": 3, "to": 5}]),
+        "{body}"
+    );
 }
 
 /// A reader of a public run whose parent is private learns that there is a
