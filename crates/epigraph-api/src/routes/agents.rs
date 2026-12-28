@@ -900,6 +900,9 @@ pub struct AuthorNamingParams {
     /// Full git commit hashes, separated by commas (at most
     /// [`MAX_COMMIT_HASHES`]), to learn which claims name them.
     pub commit_hashes: Option<String>,
+    /// Whether the packet carries `claim.labels`, which need a scope of their
+    /// own.
+    pub labels: Option<bool>,
 }
 
 /// How many commits one `GET /api/v1/agents/author-naming` may ask about.
@@ -980,7 +983,10 @@ pub struct AuthorNamingResponse {
 /// caller of the first run was another.
 ///
 /// It answers for the author alone. A submit also checks the packet itself:
-/// its signature, where the server requires one, and its content.
+/// its signature, where the server requires one, and its content. Of the packet
+/// it is told only, with `labels=true`, that it carries labels; it takes it to
+/// have evidence, so where agent scopes are enforced it can refuse a caller
+/// whose packet has none.
 ///
 /// Same scope as the submit it stands for (`claims:write`).
 #[cfg(feature = "db")]
@@ -1032,7 +1038,14 @@ pub async fn author_naming(
     let verdict = if agent_id.is_none() && params.agent_id.is_some() {
         "no_such_agent"
     } else {
-        author_verdict(&mut tx, &viewer, caller, agent_id).await?
+        author_verdict(
+            &mut tx,
+            &viewer,
+            caller,
+            agent_id,
+            params.labels.unwrap_or(false),
+        )
+        .await?
     };
     drop(tx);
     Ok(Json(AuthorNamingResponse {
@@ -1054,6 +1067,7 @@ async fn author_verdict(
     viewer: &epigraph_db::Viewer,
     caller: Uuid,
     author: Option<Uuid>,
+    labels: bool,
 ) -> Result<&'static str, ApiError> {
     // The nil id is no agent's, so it has no binding, as a new agent has none.
     let id = author.unwrap_or_else(Uuid::nil);
@@ -1067,7 +1081,7 @@ async fn author_verdict(
         epigraph_db::AuthorNaming::Unbound => "unbound",
         epigraph_db::AuthorNaming::OtherHuman => "other_human",
         epigraph_db::AuthorNaming::Admitted => match author {
-            Some(author) => match default_write(conn, viewer, caller, author).await {
+            Some(author) => match default_write(conn, viewer, caller, author, labels).await {
                 Ok(true) => "admitted",
                 Ok(false) => "not_writable",
                 Err(epigraph_db::DbError::OperatorLinkRequired { .. }) => "unbound",
@@ -1100,6 +1114,7 @@ async fn default_write(
     viewer: &epigraph_db::Viewer,
     caller: Uuid,
     author: Uuid,
+    labels: bool,
 ) -> Result<bool, epigraph_db::DbError> {
     let resolved = epigraph_db::ClaimRepository::resolve_write_decl(
         conn,
@@ -1125,7 +1140,7 @@ async fn default_write(
         return Ok(false);
     }
     AgentRepository::require_writer_authority(conn, author, Some(caller), group).await?;
-    AgentRepository::require_submit_scopes(conn, group).await?;
+    AgentRepository::require_submit_scopes(conn, group, labels).await?;
     Ok(true)
 }
 

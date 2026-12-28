@@ -61,11 +61,21 @@ async fn submit(
     author: Uuid,
     key: Option<&str>,
 ) -> (StatusCode, Value) {
+    submit_labelled(state, caller, author, key, &[]).await
+}
+
+async fn submit_labelled(
+    state: &AppState,
+    caller: Uuid,
+    author: Uuid,
+    key: Option<&str>,
+    labels: &[&str],
+) -> (StatusCode, Value) {
     let raw = format!("evidence {}", Uuid::new_v4());
     let hash = ContentHasher::to_hex(&ContentHasher::hash(raw.as_bytes()));
     let packet = json!({
         "claim": {"content": format!("claim {}", Uuid::new_v4()), "initial_truth": 0.6,
-                  "agent_id": author, "idempotency_key": key},
+                  "agent_id": author, "idempotency_key": key, "labels": labels},
         "evidence": [{"content_hash": hash, "raw_content": raw, "signature": null,
             "evidence_type": {"type": "observation", "observed_at": chrono::Utc::now().to_rfc3339(),
                               "method": "test", "location": null}}],
@@ -790,14 +800,15 @@ async fn an_agent_of_a_role_is_admitted_while_its_human_holds_the_role(pool: PgP
 
 /// With the agent scopes armed, an agent is admitted exactly when its declared
 /// scopes admit every row the submit then writes, whether or not the operator
-/// binding is armed too, and a scope in another group does not count.
+/// binding is armed too, and a scope in another group does not count. Labels
+/// need their own scope, which only a packet with labels is asked for.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_verdict_agrees_with_the_submit_on_every_set_of_agent_scopes(pool: PgPool) {
-    const NEEDED: [&str; 3] = ["claim_write", "evidence_write", "edge_write"];
+    const NEEDED: [&str; 4] = ["claim_write", "evidence_write", "edge_write", "label_write"];
     let (human, elsewhere) = viewer_fixture::seed_human_operator(&pool, "human").await;
     let state = app_role_state(&pool).await;
     let mut writers = Vec::new();
-    for set in 0..8_usize {
+    for set in 0..16_usize {
         let x = client_of(&pool, &format!("scoped {set}"), human).await;
         let (status, body) = submit(&state, x, x, None).await;
         assert_eq!(status, StatusCode::CREATED, "CALIBRATION, unarmed: {body}");
@@ -842,19 +853,23 @@ async fn the_verdict_agrees_with_the_submit_on_every_set_of_agent_scopes(pool: P
             arm(&pool).await;
         }
         for (set, x) in &writers {
-            let answer = verdict(&state, *x, &format!("agent_id={x}")).await;
-            let expected = if *set == 7 {
-                "admitted"
-            } else {
-                "not_writable"
-            };
-            assert_eq!(answer["verdict"], expected, "{set:03b}, bound={bound}");
-            let (status, body) = submit(&state, *x, *x, None).await;
-            assert_eq!(
-                status == StatusCode::CREATED,
-                *set == 7,
-                "{set:03b}, bound={bound}: {status} {body}"
-            );
+            for (query, labels, needed) in [
+                ("", &[][..], 7),
+                ("&labels=false", &[], 7),
+                ("&labels=true", &["scope-test"], 15),
+            ] {
+                let case = format!("{set:04b}{query}, bound={bound}");
+                let admitted = set & needed == needed;
+                let answer = verdict(&state, *x, &format!("agent_id={x}{query}")).await;
+                let expected = if admitted { "admitted" } else { "not_writable" };
+                assert_eq!(answer["verdict"], expected, "{case}");
+                let (status, body) = submit_labelled(&state, *x, *x, None, labels).await;
+                assert_eq!(
+                    status == StatusCode::CREATED,
+                    admitted,
+                    "{case}: {status} {body}"
+                );
+            }
         }
         // A person needs no declared scope.
         let answer = verdict(&state, human, &format!("agent_id={human}")).await;

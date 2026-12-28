@@ -2998,7 +2998,8 @@ impl AgentRepository {
 
     /// Refuse a session whose principal's declared agent scopes in `group_id`
     /// do not admit every kind of row `POST /api/v1/submit/packet` writes
-    /// there: the claim, its evidence and their edges. This asks migration
+    /// there: the claim, its evidence and their edges, and for a packet with
+    /// `labels` the labels it sets on the new claim. This asks migration
     /// 370's row doors' question of the roles those doors ask it of, before
     /// anything is written.
     ///
@@ -3008,15 +3009,19 @@ impl AgentRepository {
     pub async fn require_submit_scopes(
         conn: &mut sqlx::PgConnection,
         group_id: Uuid,
+        labels: bool,
     ) -> Result<(), DbError> {
         sqlx::query(
             "SELECT public.epigraph_require_session_agent_scope($1, c.class) \
-               FROM unnest(ARRAY['claim_write', 'evidence_write', 'edge_write']) c(class) \
-              WHERE pg_catalog.pg_has_role(current_user, 'epigraph_app', 'USAGE') \
+               FROM unnest(ARRAY['claim_write', 'evidence_write', 'edge_write', \
+                                 'label_write']) c(class) \
+              WHERE (c.class <> 'label_write' OR $2) \
+                AND pg_catalog.pg_has_role(current_user, 'epigraph_app', 'USAGE') \
                 AND NOT (SELECT r.rolsuper FROM pg_catalog.pg_roles r \
                           WHERE r.rolname = current_user)",
         )
         .bind(group_id)
+        .bind(labels)
         .execute(&mut *conn)
         .await?;
         Ok(())
