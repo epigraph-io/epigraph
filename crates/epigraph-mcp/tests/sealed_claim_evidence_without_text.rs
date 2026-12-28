@@ -336,74 +336,109 @@ async fn an_operated_agent_moves_a_sealed_claims_truth(pool: PgPool) {
     drive(&pool, &w, w.agent, None).await;
 }
 
-/// Armed declared scopes: `evidence_write` in the team is asked of an agent
-/// that writes the team itself, as the evidence row's own door asks it.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_armed_scope_is_asked_for_evidence_without_text(pool: PgPool) {
-    let w = world(&pool).await;
-    join(&pool, w.team, w.agent, "writer").await;
+async fn arm_scopes(pool: &PgPool) {
     sqlx::query(
         "UPDATE public.agent_scope_arming \
             SET armed = true, changed_at = now(), changed_by = session_user, reason = 'test' \
           WHERE singleton",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .expect("arm");
-    let before = (belief(&pool, w.sealed).await, rows(&pool, w.sealed).await);
-    let text = json!({ "evidence_data": "measured" });
-    let open = send(&w, &pool, w.agent, None, textless(w.open, true, 0.9, text))
-        .await
-        .expect_err("CONTROL: undeclared, on an open claim");
-    let sealed = send(
-        &w,
-        &pool,
-        w.agent,
-        None,
-        textless(w.sealed, true, 0.9, json!({})),
-    )
-    .await
-    .expect_err("undeclared, on a sealed claim");
-    assert_eq!(
-        open.data.as_ref().expect("data")["code"],
-        "AGS01",
-        "{open:?}"
-    );
-    assert_eq!((sealed.code, &sealed.data), (open.code, &open.data));
-    assert_eq!(
-        (belief(&pool, w.sealed).await, rows(&pool, w.sealed).await),
-        before
-    );
+}
 
+async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &str) {
     let mut maintenance = pool.acquire().await.expect("acquire");
     sqlx::query("SET SESSION AUTHORIZATION epigraph_maintenance")
         .execute(&mut *maintenance)
         .await
         .expect("as maintenance");
-    sqlx::query(
-        "SELECT public.epigraph_agent_scope_grant($1, $2, 'evidence_write', 'test', NULL, NULL, \
-                                                  NULL)",
-    )
-    .bind(w.agent)
-    .bind(w.team)
-    .execute(&mut *maintenance)
-    .await
-    .expect("declare");
+    sqlx::query("SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)")
+        .bind(agent)
+        .bind(group)
+        .bind(class)
+        .execute(&mut *maintenance)
+        .await
+        .expect("declare");
     sqlx::query("RESET SESSION AUTHORIZATION")
         .execute(&mut *maintenance)
         .await
         .expect("reset");
-    drop(maintenance);
-    send(
-        &w,
-        &pool,
-        w.agent,
-        None,
-        textless(w.sealed, true, 0.9, json!({})),
-    )
-    .await
-    .expect("declared");
-    assert!((belief(&pool, w.sealed).await.0 - TRUTH).abs() > 1e-6);
+}
+
+/// Armed declared scopes: for every set of declarations an agent gets the same
+/// answer on the sealed claim as on the open one. `classes` are declared one
+/// after the other; `allowed` is how many the open claim asks for, the CONTROL
+/// that the comparison meets both answers.
+async fn compare_armed_scopes(pool: &PgPool, member: bool, classes: [&str; 2], allowed: usize) {
+    let w = world(pool).await;
+    if member {
+        join(pool, w.team, w.agent, "writer").await;
+    }
+    arm_scopes(pool).await;
+    for declared in 0..=classes.len() {
+        if declared > 0 {
+            declare_scope(pool, w.agent, w.team, classes[declared - 1]).await;
+        }
+        let what = format!("member {member}, declared {:?}", &classes[..declared]);
+        let before = (belief(pool, w.sealed).await, rows(pool, w.sealed).await);
+        let text = json!({ "evidence_data": format!("measured, {what}") });
+        let open = send(&w, pool, w.agent, None, textless(w.open, true, 0.9, text)).await;
+        let params = textless(w.sealed, true, 0.9, json!({}));
+        let sealed = send(&w, pool, w.agent, None, params).await;
+        assert_eq!(
+            open.is_ok(),
+            declared >= allowed,
+            "CONTROL {what}: {open:?}"
+        );
+        let refusal = |out: &Result<Value, McpError>| {
+            out.as_ref()
+                .err()
+                .map(|e| (e.code, e.message.to_string(), e.data.clone()))
+        };
+        assert_eq!(refusal(&sealed), refusal(&open), "{what}");
+        if sealed.is_err() {
+            assert_eq!(
+                (belief(pool, w.sealed).await, rows(pool, w.sealed).await),
+                before,
+                "{what}"
+            );
+        }
+        assert_same(
+            belief_or_zero(pool, w.sealed).await,
+            belief_or_zero(pool, w.open).await,
+            &what,
+        );
+    }
+}
+
+/// [`belief`] of a claim that may have none yet.
+async fn belief_or_zero(pool: &PgPool, claim: Uuid) -> Belief {
+    let b = belief(pool, claim).await;
+    let some = |v: Option<f64>| Some(v.unwrap_or(0.0));
+    (b.0, some(b.1), some(b.2), some(b.3))
+}
+
+/// An agent that writes the team itself.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_ask_a_member_the_same_evidence_write_first(pool: PgPool) {
+    compare_armed_scopes(&pool, true, ["evidence_write", "edge_write"], 2).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_ask_a_member_the_same_edge_write_first(pool: PgPool) {
+    compare_armed_scopes(&pool, true, ["edge_write", "evidence_write"], 2).await;
+}
+
+/// An agent that writes the team through its operator only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_ask_an_operated_agent_the_same_evidence_write_first(pool: PgPool) {
+    compare_armed_scopes(&pool, false, ["evidence_write", "edge_write"], 2).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_ask_an_operated_agent_the_same_edge_write_first(pool: PgPool) {
+    compare_armed_scopes(&pool, false, ["edge_write", "evidence_write"], 2).await;
 }
 
 /// A reader of the team is refused by name, with text or without; another

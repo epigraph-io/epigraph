@@ -111,9 +111,11 @@ pub async fn is_operator_team_public_claim(
 /// * a writer of the owning group, or an operated agent of a team its live
 ///   operator writes (the two arms of `evidence`'s row security), or a
 ///   privileged session;
-/// * under armed declared scopes (370), only with an `evidence_write` scope: the
-///   `evidence` row door has no counterpart on `mass_functions`, so it is asked
-///   here, and answers with its own `AGS01`.
+/// * under armed declared scopes (370), only with both scopes the open claim
+///   asks for, in its order: `evidence_write` for the `evidence` row and
+///   `edge_write` for that row's edge to the claim. Neither row is written here
+///   and their doors have no counterpart on `mass_functions`, so both are
+///   asked here, and answer with their own `AGS01`.
 ///
 /// `false` for a claim this session cannot read.
 ///
@@ -142,10 +144,13 @@ pub async fn may_add_own_evidence(
         return Ok(false);
     };
     if may && as_app {
-        sqlx::query("SELECT public.epigraph_require_session_agent_scope($1, 'evidence_write')")
-            .bind(owner)
-            .execute(&mut *conn)
-            .await?;
+        for class in ["evidence_write", "edge_write"] {
+            sqlx::query("SELECT public.epigraph_require_session_agent_scope($1, $2)")
+                .bind(owner)
+                .bind(class)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     Ok(may)
 }
