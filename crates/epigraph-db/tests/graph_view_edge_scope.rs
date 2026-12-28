@@ -291,6 +291,65 @@ async fn expand_cluster_degree_counts_only_edges_the_viewer_can_read(pool: PgPoo
     );
 }
 
+/// The degree counts an edge only when its other end is readable too, whatever
+/// the edge's own tenancy says, and a member left with no counted edge stays.
+///
+/// `busy` has six public edges onto a stranger's private claims, three each
+/// way; `out` has two onto claims of the viewer's own group and `into` one from
+/// such a claim, so each direction of a readable edge decides a place too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn expand_cluster_degree_counts_only_edges_onto_readable_claims(pool: PgPool) {
+    let c = cast(&pool, "ev-expand-ends").await;
+    let busy = claim(&pool, &c, "ev expand ends: busy member").await;
+    let out = claim(&pool, &c, "ev expand ends: outgoing member").await;
+    let into = claim(&pool, &c, "ev expand ends: incoming member").await;
+    for (member, belief) in [(busy, 0.9), (into, 0.2), (out, 0.1)] {
+        set_pignistic(&pool, member, belief).await;
+    }
+    let theirs = (c.stranger, c.stranger_group);
+    let mine = (c.viewer_agent, c.viewer_group);
+    for (member, (agent, group), outgoing, count) in [
+        (busy, theirs, true, 3),
+        (busy, theirs, false, 3),
+        (out, mine, true, 2),
+        (into, mine, false, 1),
+    ] {
+        for i in 0..count {
+            let name = format!("ev expand ends: {member} {outgoing} {i}");
+            let far = seed_group_claim(&pool, agent, group, &name).await;
+            let (source, target) = if outgoing {
+                (member, far)
+            } else {
+                (far, member)
+            };
+            public_edge(&pool, source, target, "supports").await;
+        }
+    }
+    let run = seed_run(&pool).await;
+    for member in [busy, out, into] {
+        join_cluster(&pool, &run, member).await;
+    }
+
+    let ids: Vec<Uuid> = GraphViewRepository::expand_cluster_nodes(
+        &pool,
+        &c.viewer,
+        run.cluster_id,
+        run.run_id,
+        &["supports".to_string()],
+        10,
+    )
+    .await
+    .expect("expand_cluster_nodes")
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+    assert_eq!(
+        ids,
+        vec![out, into, busy],
+        "out = {out}, into = {into}, busy = {busy}"
+    );
+}
+
 // ── neighborhood_compound_nodes ──
 
 /// A compound whose only `decomposes_to` edge is hidden is not a compound to

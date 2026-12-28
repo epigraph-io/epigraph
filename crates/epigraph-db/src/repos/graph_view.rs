@@ -121,6 +121,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::edge::other_end_readable;
 use crate::visibility::Viewer;
 
 /// A graph node as the visualisation endpoints render it.
@@ -724,9 +725,11 @@ impl GraphViewRepository {
     /// Backs `GET /api/v1/graph/clusters/:id/expand`. `degree_relationships`
     /// is the relationship allowlist used for the degree ordering.
     ///
-    /// The degree counts only in-force edges the viewer can read. Both checks
-    /// are in the `LEFT JOIN`'s `ON`, not in `WHERE`: a member whose every edge
-    /// is hidden or retired keeps a degree of 0 instead of being dropped.
+    /// The degree counts only in-force edges the viewer can read, onto a node
+    /// the viewer can read: the order is served, and it must not follow a link
+    /// that is not. The checks are in the `LEFT JOIN`'s `ON`, not in `WHERE`: a
+    /// member whose every edge is left out keeps a degree of 0 instead of being
+    /// dropped.
     ///
     /// The degree counts FACTS, not rows: one `(source, target, relationship)`
     /// counts once however many rows store it. The default allowlist includes
@@ -747,8 +750,10 @@ impl GraphViewRepository {
         degree_relationships: &[String],
         budget: i64,
     ) -> Result<Vec<GraphNodeRow>, DbError> {
+        let far_end = other_end_readable(viewer, "m.claim_id");
         let sql = viewer.splice(
-            "WITH degree AS (
+            &format!(
+                "WITH degree AS (
                 SELECT m.claim_id,
                        COUNT(DISTINCT (e.source_id, e.target_id, e.relationship))
                            FILTER (WHERE e.id IS NOT NULL) AS deg
@@ -756,8 +761,8 @@ impl GraphViewRepository {
                 LEFT JOIN edges e ON (e.source_id = m.claim_id OR e.target_id = m.claim_id)
                                   AND e.relationship = ANY($3)
                                   AND (e.valid_to IS NULL OR e.valid_to > now())
-                                  /* {EDGE_VISIBILITY:e} */
-                WHERE m.cluster_id = $1 AND m.run_id = $2 /* {VISIBILITY:m} */
+                                  /* {{EDGE_VISIBILITY:e}} */{far_end}
+                WHERE m.cluster_id = $1 AND m.run_id = $2 /* {{VISIBILITY:m}} */
                 GROUP BY m.claim_id
             )
             SELECT c.id,
@@ -765,15 +770,16 @@ impl GraphViewRepository {
                    'claim'::text AS entity_type,
                    c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    WHERE cf.claim_id = c.id /* {{VISIBILITY:cf}} */
                     ORDER BY cf.frame_id LIMIT 1) AS frame_id,
                    $1::uuid AS cluster_id,
                    NULL::float8 AS conflict_k
             FROM degree d
             JOIN claims c ON c.id = d.claim_id
-            WHERE true /* {VISIBILITY:c} */
+            WHERE true /* {{VISIBILITY:c}} */
             ORDER BY d.deg DESC NULLS LAST, c.pignistic_prob DESC NULLS LAST
-            LIMIT $4",
+            LIMIT $4"
+            ),
             5,
         );
         let mut q = sqlx::query_as::<_, GraphNodeRow>(&sql)

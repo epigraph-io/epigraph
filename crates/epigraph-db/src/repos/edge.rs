@@ -228,6 +228,19 @@ fn ends_readable(viewer: &crate::visibility::Viewer) -> String {
     )
 }
 
+/// [`ends_readable`] for the edges of a node the statement already checks by
+/// itself: only the end that is not `node` (a SQL expression) is probed.
+pub(crate) fn other_end_readable(viewer: &crate::visibility::Viewer, node: &str) -> String {
+    if viewer.group_bind().is_none() {
+        return String::new();
+    }
+    format!(
+        " AND (e.source_id = {node} OR {}) AND (e.target_id = {node} OR {})",
+        end_readable("e.source_id", "e.source_type"),
+        end_readable("e.target_id", "e.target_type")
+    )
+}
+
 /// [`EDGE_IN_FORCE`] for queries that select from `edges` without an alias.
 ///
 /// Kept as a separate constant rather than a format arg so both spellings are
