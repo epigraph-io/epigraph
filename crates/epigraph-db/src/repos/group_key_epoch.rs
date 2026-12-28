@@ -39,6 +39,11 @@ pub enum RotateOutcome {
     /// writes epoch 0 in the same transaction as the group row, so this is not
     /// reachable through the normal path.
     NoCurrentEpoch,
+    /// The shares were wrapped for a rotation that retires `expected`, and the
+    /// group's current epoch is `current`. A share is bound to the epoch it was
+    /// wrapped for, so storing these at `current + 1` would give every member a
+    /// share that does not unwrap.
+    EpochMismatch { expected: i32, current: i32 },
     /// FINAL-PLAN §6.7's gate: the retiring epoch's key is not recoverable, so
     /// rotating would strand every `claim_encryption` row bound to it behind a
     /// key nobody can ever produce again. Recoverable means the epoch row
@@ -207,6 +212,62 @@ impl GroupKeyEpochRepository {
         Ok(row)
     }
 
+    /// Lock `group_id`'s roster and then its current key epoch, for the life of
+    /// the caller's transaction, and return that epoch's `(id, epoch,
+    /// wrapped_key)`; `None` when the group has no current epoch.
+    ///
+    /// Everything that stores a caller's wrapped share goes through here before
+    /// it compares the epoch the share was wrapped for: [`Self::rotate_conn`]
+    /// and `GroupMembershipRepository::add_member_conn`. They therefore queue
+    /// on one group, and the epoch each one compares with cannot move before it
+    /// commits.
+    pub(crate) async fn lock_current_epoch(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+    ) -> Result<Option<(Uuid, i32, Option<Vec<u8>>)>, DbError> {
+        // THE UNREVOKED ROSTER IS LOCKED FIRST, and the order is load-bearing.
+        // `GroupMembershipRepository::revoke_member_unless_last_admin` locks
+        // `group_memberships` and then `group_key_epochs`; taking them the
+        // other way round here would let a caller holding the epoch row wait
+        // on a removal holding the roster while that removal waited on the
+        // epoch row.
+        //
+        // Every unrevoked row, lapsed ones INCLUDED: the removal path locks the
+        // same rows in the same order. Do not narrow this statement to live
+        // members; a rotation reads the live roster separately. Only the LOCK
+        // is wanted here, not the rows.
+        sqlx::query(
+            r#"
+            SELECT agent_id
+            FROM group_memberships
+            WHERE group_id = $1 AND revoked_at IS NULL
+            ORDER BY agent_id
+            FOR UPDATE
+            "#,
+        )
+        .bind(group_id)
+        .execute(&mut *conn)
+        .await?;
+
+        // A statement of its own, so that after a wait on the roster it sees
+        // the epoch the transaction ahead has just committed.
+        let current = sqlx::query_as(
+            r#"
+            SELECT id, epoch, wrapped_key
+            FROM group_key_epochs
+            WHERE group_id = $1 AND status IN ('active', 'rotating')
+            ORDER BY (status = 'active') DESC, epoch DESC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(group_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+        Ok(current)
+    }
+
     /// Retire epoch N, create epoch N+1 and re-wrap every live member's share —
     /// in ONE transaction, gated on the retiring epoch's key being recoverable.
     ///
@@ -258,6 +319,17 @@ impl GroupKeyEpochRepository {
     /// pinned an invented wire format. The incoming epoch N+1 is likewise
     /// created with no `wrapped_key` at all.
     ///
+    /// # The epoch the shares were wrapped for
+    ///
+    /// `expected_epoch` is the epoch the submission was prepared to retire. A
+    /// wrapped share is bound to its epoch (the wrap AAD), and the server holds
+    /// no key to check that with, so the caller has to say it. It is compared
+    /// with the current epoch once both locks are held: of two rotations
+    /// prepared against the same epoch, the one that waited is refused with
+    /// [`RotateOutcome::EpochMismatch`]. The comparison comes before the
+    /// recoverability gate and the roster check, because a stale submission has
+    /// to be prepared again whatever those would say.
+    ///
     /// # The roster contract
     ///
     /// `shares` must cover EXACTLY the live roster, read once the locks are
@@ -288,11 +360,15 @@ impl GroupKeyEpochRepository {
     /// held, so what committed while this transaction waited is seen: a lapsed
     /// member's share is refused, and a member added meanwhile is `missing`.
     ///
-    /// The row lock does NOT close a concurrent `add_member`: row locks do not
-    /// prevent an INSERT, so a member added after that read lands at epoch
-    /// N and is not re-wrapped here. That is the pre-existing check-then-act in
-    /// `add_member`, not one this function introduces, and the guarantee is
-    /// therefore stated over the roster the transaction saw.
+    /// `GroupMembershipRepository::add_member_conn` takes the same two locks
+    /// before it stores a share, so an addition is either committed before that
+    /// read, and its member is on the roster here, or waits for this rotation
+    /// and is then refused for its epoch. The row lock does not stop an INSERT
+    /// by a path that takes no such lock; those paths write a new row with an
+    /// empty share. The exception is a community that takes a former member
+    /// back: it restores an earlier row at epoch 0 with the share it had (one
+    /// at a later epoch is left, and a new row written). That member is on the
+    /// roster like any other, so a rotation stores a current share.
     ///
     /// The group creator's row is included, and that is deliberate:
     /// `GroupRepository::create_with_admin` writes their `wrapped_key_share`
@@ -320,50 +396,22 @@ impl GroupKeyEpochRepository {
     pub async fn rotate_conn(
         conn: &mut sqlx::PgConnection,
         group_id: Uuid,
+        expected_epoch: i32,
         shares: &[(Uuid, Vec<u8>)],
     ) -> Result<RotateOutcome, DbError> {
-        // THE UNREVOKED ROSTER IS LOCKED FIRST, and the order is load-bearing.
-        // `GroupMembershipRepository::revoke_member_unless_last_admin` locks
-        // `group_memberships` and then `group_key_epochs`; taking them the
-        // other way round here would let a rotation holding the epoch row wait
-        // on a removal holding the roster while that removal waited on the
-        // epoch row.
-        //
-        // Every unrevoked row, lapsed ones INCLUDED: the removal path locks the
-        // same rows in the same order. Do not narrow this statement to live
-        // members; the live roster is read further down. Only the LOCK is
-        // wanted here, not the rows.
-        sqlx::query(
-            r#"
-            SELECT agent_id
-            FROM group_memberships
-            WHERE group_id = $1 AND revoked_at IS NULL
-            ORDER BY agent_id
-            FOR UPDATE
-            "#,
-        )
-        .bind(group_id)
-        .execute(&mut *conn)
-        .await?;
-
-        // The epoch being retired, locked for the life of the transaction.
-        let current: Option<(Uuid, i32, Option<Vec<u8>>)> = sqlx::query_as(
-            r#"
-            SELECT id, epoch, wrapped_key
-            FROM group_key_epochs
-            WHERE group_id = $1 AND status IN ('active', 'rotating')
-            ORDER BY (status = 'active') DESC, epoch DESC
-            LIMIT 1
-            FOR UPDATE
-            "#,
-        )
-        .bind(group_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let current = Self::lock_current_epoch(conn, group_id).await?;
 
         let Some((current_id, current_epoch, current_wrapped_key)) = current else {
             return Ok(RotateOutcome::NoCurrentEpoch);
         };
+
+        // Under the lock, so the epoch cannot move between this and the retire.
+        if expected_epoch != current_epoch {
+            return Ok(RotateOutcome::EpochMismatch {
+                expected: expected_epoch,
+                current: current_epoch,
+            });
+        }
 
         // THE GATE. Read in this transaction, not by the caller beforehand.
         if current_wrapped_key.is_none() {

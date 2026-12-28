@@ -1146,18 +1146,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // stamped: `groups`, `group_memberships` and `group_key_epochs` have row
     // security (077), and each route runs on ONE connection stamped with the
     // caller's viewer; the group-admin check is the database's, for the caller.
-    // add_member and remove_member: the admin check first, then the group, its
-    // epoch and the roster write. create_group: the INSERT's `WITH CHECK` binds
-    // the creator to the stamped principal. get_group: the caller's own
+    // add_member and remove_member: the admin check first, then the group and the
+    // roster write (add_member's locks and compares the epoch). add_member and
+    // rotate_key ask the admin check again once the roster is locked.
+    // create_group: the INSERT's `WITH CHECK` binds the creator to the stamped
+    // principal. get_group: the caller's own
     // membership first (a non-member is refused before existence is told),
     // then the group, its roster and epoch under row security.
     (
         "groups.rs",
         "add_member",
         &[
-            "GroupKeyEpochRepository::get_current_epoch_conn",
             "GroupMembershipRepository::add_member_conn",
             "GroupRepository::get_by_id_conn",
+            "group_authz::require_group_admin_conn",
             "group_authz::require_group_admin_conn",
         ],
     ),
@@ -1198,6 +1200,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "rotate_key",
         &[
             "GroupKeyEpochRepository::rotate_conn",
+            "group_authz::require_group_admin_conn",
             "group_authz::require_group_admin_conn",
         ],
     ),

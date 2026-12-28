@@ -117,6 +117,7 @@ pub use repos::system_agent::is_reserved_author_key;
 pub use repos::write_record::{
     CallRecord, WriteActor, WriteCredential, WriteRecord, REST_TRANSPORT,
 };
+pub use repos::AddMemberOutcome;
 pub use repos::ElevatedAccess;
 pub use repos::HypothesisRepository;
 pub use repos::PolicyRepository;

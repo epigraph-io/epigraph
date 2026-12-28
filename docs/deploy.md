@@ -3154,8 +3154,16 @@ workflow-ingest system agent, arm, and smoke-test.
    - Read `link`'s `FOREIGN-WRITE` lines (writer rows in groups the operator
      does not write) and decide each; `--revoke-foreign-writes` revokes them
      and writes one `operator.foreign_writes_revoked` row to `security_events`.
-     A row that is its group's LAST admin is kept and says so: make another
-     member an admin first, then re-run.
+     A row that is its group's LAST admin is kept and says so. What can be done
+     about it depends on the group:
+     - a team made by the team-group verbs: `group-member add --role admin` or
+       `group-member set-role --role admin` for a registered human, then re-run;
+     - another team, or a community: no command changes a member's role there.
+       An admin of the group can add somebody new as an admin with
+       `POST /api/v1/groups/:id/members`, then re-run. The kept agent is that
+       group's last admin, so this needs a token of its own; an agent without an
+       OAuth client has none, and its row stays;
+     - a personal group: no command gives it another admin, so the row stays.
    - Linking a SHARED system identity (the workflow-ingest agent) to one
      human makes that human own every workflow row, and the request paths
      then refuse other humans' callers.
