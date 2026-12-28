@@ -12,14 +12,14 @@ in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
 ## 1. Database roles (`role |`, `member |`)
 
 No role the migrations create is a superuser or has `BYPASSRLS`. Row security
-is ON and FORCED on 78 tables (`table |` rows, `force_rls=true`), so a
+is ON and FORCED on 81 tables (`table |` rows, `force_rls=true`), so a
 privileged role's reach comes from policy ARMS (section 3), not an attribute.
 
 | Role | What it is for |
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 401 of the 407 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 403 of the 409 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -150,31 +150,28 @@ every row but a seal's touched-theme record (445) and the claims a widening
 act's repair names (514); `privatization_plans_read`, `privatization_plan_items_read` and
 `privatization_audit_read` admit an admin only of the plan's target group
 (`epigraph_is_group_admin`), waived for an audit row with no entity.
+`events` and `learning_events` (538) name no owner: a row is read with the records it names
+(`events_read`, `learning_events_read`). `events_session_kind`, which elevation does not widen,
+keeps a `tool.invoked` row for its actor and an `edge.*` row while its edge exists.
 
-**Elevation (125-132).** `epigraph_is_elevated()` is true only when
-`epigraph.elevation_id` names a live `elevation_sessions` row of this principal
-on this token family AND the connection declares the access recorder
-(`epigraph.access_recorder = on`). Liveness
-(`epigraph_elevation_session_is_live`) is re-checked on every statement: not
-ended, not expired, the elevating assignment still the live one
-(`epigraph_live_elevating_assignment`), the family live
-(`epigraph_family_of_person_is_live`), the confirming passkey in
-`person_authenticators` not revoked, and never on a privileged login. The
-path is `epigraph_create_elevation_ticket`,
-`epigraph_set_elevation_ticket_challenge`, `epigraph_confirm_elevation` (the
-passkey ceremony; it opens the session) and `epigraph_redeem_elevation_ticket`
-(the token exchange); `epigraph_end_elevation` and the
-`epigraph_end_elevations_on_*` triggers end it. Elevation is READ
-only: it opens a PERMISSIVE `<table>_elevated_read` for `epigraph_app` on 27
-tables (`claims_elevated_read`, ...), and RESTRICTIVE `_no_insert`,
-`_no_update` and `_no_delete` arms refuse an elevated write on 44 tables
-(`claims_elevated_no_insert`, ...). The 2 tables with the read arm and no
-write arms, `privatization_audit` and `security_events`, need none:
-`epigraph_app` holds only INSERT and SELECT there, and their append policies
-(`privatization_audit_append`, maintenance only; `security_events_append`,
-the caller's own or unattributed rows) do not consult elevation. Every
-elevated response is recorded by `epigraph_record_elevated_access` in
-`elevated_access`, read by the subject group's admins through
+**Elevation (125-132).** `epigraph_is_elevated()` is true only when `epigraph.elevation_id` names a
+live `elevation_sessions` row of this principal on this token family AND the connection declares
+the access recorder (`epigraph.access_recorder = on`). Liveness
+(`epigraph_elevation_session_is_live`) is re-checked on every statement: not ended, not expired,
+the elevating assignment still the live one (`epigraph_live_elevating_assignment`), the family live
+(`epigraph_family_of_person_is_live`), the confirming passkey in `person_authenticators` not
+revoked, and never on a privileged login. The path is `epigraph_create_elevation_ticket`,
+`epigraph_set_elevation_ticket_challenge`, `epigraph_confirm_elevation` (the passkey ceremony; it
+opens the session) and `epigraph_redeem_elevation_ticket` (the token exchange);
+`epigraph_end_elevation` and the `epigraph_end_elevations_on_*` triggers end it. Elevation is READ
+only: it opens a PERMISSIVE `<table>_elevated_read` for `epigraph_app` on 28 tables
+(`claims_elevated_read`, ...), and RESTRICTIVE `_no_insert`, `_no_update` and `_no_delete` arms
+refuse an elevated write on 45 tables (`claims_elevated_no_insert`, ...). The 3 tables with the
+read arm and no write arms, `events`, `privatization_audit` and `security_events`, need none:
+`epigraph_app` holds only INSERT and SELECT there, and their append policies (`events_insert`,
+every session; `privatization_audit_append`, maintenance only; `security_events_append`, the
+caller's own or unattributed rows) do not consult elevation. Every elevated response is recorded by
+`epigraph_record_elevated_access` in `elevated_access`, read by the subject group's admins through
 `elevated_access_subject_read` (`epigraph_admin_group_ids()`).
 
 **Pending admin acts (130).** Once a custodian holds a live passkey, a

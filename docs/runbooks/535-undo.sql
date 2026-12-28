@@ -1,0 +1,16 @@
+-- ===================================================================
+-- 535-undo.sql: take migration 535 (`idx_neighborhood_edges_b`)
+-- back out, on the migration (superuser or table-owner) DSN.
+--
+-- ORDER: none. No binary needs the index to run; without it
+-- a delete of a theme or a run reads the whole table once per neighbourhood.
+--
+-- WHAT IT DOES: drops the index, CONCURRENTLY (run it outside a transaction
+-- block, as its own statement), so writes to `neighborhood_edges` are
+-- not blocked.
+--
+-- WHAT IT LEAVES: every row; 535's `_sqlx_migrations` row, so
+-- `epigraph-migrate` does not run 535 again. To put the index back, apply
+-- `migrations/535_idx_neighborhood_edges_b.sql` by hand.
+-- ===================================================================
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_neighborhood_edges_b;

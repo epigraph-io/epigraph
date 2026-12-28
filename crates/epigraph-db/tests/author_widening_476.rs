@@ -1495,8 +1495,10 @@ async fn an_organization_of_a_known_name_is_reported_and_kept(pool: PgPool) {
     assert_eq!(merges, 0);
 }
 
-/// An edge whose other end no longer exists refuses every update. It keeps
-/// its row where it is, and stops neither a move, a merge nor a revert.
+/// An edge whose other end no longer exists takes no update that changes who
+/// reads it. A move and a merge leave it where it is, a revert takes back the
+/// one its merge moved (530) when that takes no owner away, and it stops none
+/// of them.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_edge_to_a_row_that_is_gone_stops_nothing(pool: PgPool) {
     let (a, ga) = fixture::seed_human_operator(&pool, "aw-gone").await;
@@ -1564,7 +1566,8 @@ async fn an_edge_to_a_row_that_is_gone_stops_nothing(pool: PgPool) {
     let out = revert(&pool, live_merge(&pool, e.node).await)
         .await
         .expect("revert");
-    assert_eq!(out["edges_left"], json!([moved]), "{out}");
+    assert_eq!(out["edges_left"], json!([]), "{out}");
+    assert_eq!(at(moved).await, (e.node, "group".to_string()));
     assert_eq!(scope_of(&pool, e.node).await, Some(ga));
 
     // A share: 475 re-meets every edge of a node that changes groups.
@@ -1576,6 +1579,107 @@ async fn an_edge_to_a_row_that_is_gone_stops_nothing(pool: PgPool) {
     assert_eq!(outcome(&r, f.node).0, "widened", "{r}");
     assert_eq!(scope_of(&pool, f.node).await, Some(team));
     assert_eq!(at(dead).await, (f.node, "group".to_string()));
+}
+
+/// A revert gives an edge its earlier owners back although its other end is
+/// gone: a narrowing that only the tuple records is not lost, and does not stop
+/// the revert.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowed_edge_to_a_row_that_is_gone_does_not_stop_a_revert(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-narrow-gone").await;
+    let team = team_of(&pool, a).await;
+    let s = public_author(&pool, "aw-narrow-gone-pub", Some(ORCID), "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-narrow-gone", Some(ORCID), "A. Invented").await;
+    let gone = fixture::seed_group_claim(&pool, a, ga, "gone").await;
+    let e = edge(
+        &pool,
+        (d.node, "agent"),
+        (gone, "claim"),
+        "asserts",
+        json!({}),
+    )
+    .await;
+    sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
+        .bind(e)
+        .bind(team)
+        .execute(&pool)
+        .await
+        .expect("narrow by the tuple alone");
+    let before = edges_at(&pool, &[d.node]).await;
+    let m = merge_named(&pool, s, d.node).await.expect("merge");
+    assert_eq!(
+        n_edges(&edges_at(&pool, &[d.node]).await),
+        0,
+        "CALIBRATION: moved"
+    );
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers");
+    sqlx::query("DELETE FROM claims WHERE id = $1")
+        .bind(gone)
+        .execute(&mut *tx)
+        .await
+        .expect("lose the claim");
+    tx.commit().await.expect("commit");
+    revert(&pool, m).await.expect("revert");
+    assert_eq!(edges_at(&pool, &[d.node]).await, before);
+}
+
+/// The move back is refused when it would take an owner away: the edge was
+/// narrowed by a co-owner that no end gives, and its public end is gone. The
+/// revert leaves that one edge, says so, and takes the others back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_lists_an_edge_its_missing_end_keeps_from_moving(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-left-gone").await;
+    let team = team_of(&pool, a).await;
+    let s = public_author(&pool, "aw-left-gone-pub", Some(ORCID), "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-left-gone", Some(ORCID), "A. Invented").await;
+    let gone = fixture::seed_public_claim(&pool, a, "a public claim, gone").await;
+    let left = edge(
+        &pool,
+        (d.node, "agent"),
+        (gone, "claim"),
+        "asserts",
+        json!({}),
+    )
+    .await;
+    sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
+        .bind(left)
+        .bind(team)
+        .execute(&pool)
+        .await
+        .expect("narrow by the tuple alone");
+    let mut before = edges_at(&pool, &[d.node]).await;
+    let m = merge_named(&pool, s, d.node).await.expect("merge");
+    let merged = edges_at(&pool, &[s]).await[left.to_string()].clone();
+    assert!(merged.is_object(), "CALIBRATION: moved to the survivor");
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers");
+    sqlx::query("DELETE FROM claims WHERE id = $1")
+        .bind(gone)
+        .execute(&mut *tx)
+        .await
+        .expect("lose the claim");
+    tx.commit().await.expect("commit");
+
+    let out = revert(&pool, m).await.expect("revert");
+    assert_eq!(out["edges_left"], json!([left]), "{out}");
+    assert_eq!(
+        edges_at(&pool, &[s]).await[left.to_string()],
+        merged,
+        "as it was, at the survivor"
+    );
+    before
+        .as_object_mut()
+        .expect("object")
+        .remove(&left.to_string());
+    assert!(n_edges(&before) > 0, "CALIBRATION: other edges");
+    assert_eq!(edges_at(&pool, &[d.node]).await, before);
 }
 
 /// A membership another transaction is giving the node is waited for, so the

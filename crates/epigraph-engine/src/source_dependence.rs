@@ -23,8 +23,7 @@
 //!   folded as independent, exactly as before.
 //! - provenance LCA between agents. Dependence between DIFFERENT agents is
 //!   decided by who they act for instead: the same-human rule (ruling R-36,
-//!   [`combine_with_owner_dependence`]), which also replaced the LCA test of
-//!   the REST `routes/independence.rs` analysis.
+//!   [`combine_with_owner_dependence`]).
 //!
 //! Every combine of stored BBAs goes through [`combine_with_owner_dependence`]
 //! (the same-source rule plus the same-human rule): the MCP writes

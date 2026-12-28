@@ -562,6 +562,14 @@ pub async fn submit_ds_evidence(
     .await
     .map_err(internal_error)?
     .ok_or_else(|| invalid_params(format!("claim {claim_id} not found")))?;
+    epigraph_engine::sealed_bba::refuse_unlisted_words_on_sealed_claim(
+        &mut tx,
+        claim_id,
+        stored_evidence_type.as_deref(),
+        stored_locality_tag,
+    )
+    .await
+    .map_err(crate::errors::db_caller_error)?;
     // The claim's index on the frame BEFORE this call assigns it: the index a
     // BBA this call replaces was counted with on the Beta track, and so the
     // one its increment is withdrawn at (backlog 862d8404).

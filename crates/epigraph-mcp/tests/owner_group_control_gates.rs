@@ -305,6 +305,7 @@ async fn call(
             server,
             v,
             UpdateWithEvidenceParams {
+                submission_id: None,
                 claim_id: id,
                 canonical_name: None,
                 step_index: None,

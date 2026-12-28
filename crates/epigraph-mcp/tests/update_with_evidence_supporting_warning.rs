@@ -36,6 +36,7 @@ async fn run_update(
         server,
         viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

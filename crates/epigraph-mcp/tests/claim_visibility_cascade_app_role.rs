@@ -1104,6 +1104,7 @@ async fn refute_through_mcp(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid
         &s.server,
         &viewer(pool, agent).await,
         UpdateWithEvidenceParams {
+            submission_id: None,
             claim_id: claim.to_string(),
             canonical_name: None,
             step_index: None,
@@ -1870,6 +1871,7 @@ async fn support_with(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid, what
         &s.server,
         &viewer(pool, agent).await,
         UpdateWithEvidenceParams {
+            submission_id: None,
             claim_id: claim.to_string(),
             canonical_name: None,
             step_index: None,
@@ -2419,6 +2421,7 @@ async fn evidence_through_mcp(
         &s.server,
         &viewer(pool, agent).await,
         UpdateWithEvidenceParams {
+            submission_id: None,
             claim_id: claim.to_string(),
             canonical_name: None,
             step_index: None,
@@ -4612,6 +4615,7 @@ async fn certain_evidence(
             &s.server,
             &viewer(pool, agent).await,
             UpdateWithEvidenceParams {
+                submission_id: None,
                 claim_id: claim.to_string(),
                 canonical_name: None,
                 step_index: None,

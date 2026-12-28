@@ -225,6 +225,7 @@ async fn viewer(pool: &PgPool, agent: Uuid) -> Viewer {
 
 fn evidence_params(claim: Uuid, labels: &[&str]) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         claim_id: claim.to_string(),
         canonical_name: None,
         step_index: None,
@@ -1106,6 +1107,7 @@ async fn a_body_attached_before_469_is_not_counted_again_after_it(pool: PgPool) 
     let claim = public_team_claim(&pool, w.human, w.team, "across").await;
     let body = format!("bc68d4f8 one body {}", Uuid::new_v4());
     let params = || UpdateWithEvidenceParams {
+        submission_id: None,
         evidence_data: body.clone(),
         ..evidence_params(claim, &[])
     };

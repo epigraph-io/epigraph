@@ -473,7 +473,7 @@ async fn casefold_runbook_folds_legacy_rows_and_its_undo_restores_them(pool: PgP
         .await
         .unwrap();
     // A row whose target no longer exists: planted with the reference check
-    // off, exactly the state an UPDATE-time `edges_validate_refs` would abort on.
+    // off, the state `edges_validate_refs` aborted any UPDATE on before 530.
     sqlx::query("ALTER TABLE edges DISABLE TRIGGER edges_validate_refs")
         .execute(&pool)
         .await

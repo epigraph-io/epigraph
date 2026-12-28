@@ -221,7 +221,8 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
         "EventRepository::insert",
         1,
         "`publish_event`. `events` is not a claim-derived tier-A table and takes no \
-         `owner_group_id`, so there is no `WITH CHECK` for a stamp to satisfy. Registered because \
+         `owner_group_id`, and its INSERT policy (538) admits every session, so there is no \
+         `WITH CHECK` for a stamp to satisfy. Registered because \
          the inherited inventory listed it and a reader deserves to know why it is not a defect.",
     ),
     (

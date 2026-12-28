@@ -140,6 +140,7 @@ pub mod retention;
 pub mod retraction_cascade;
 pub mod rule_comparison;
 pub mod scoped_belief;
+pub mod sealed_bba;
 pub mod sheaf;
 pub mod silence_alarm;
 pub mod source_dependence;

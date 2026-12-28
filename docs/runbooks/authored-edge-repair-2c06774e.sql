@@ -141,7 +141,7 @@
 --   no_original  cause `unknown`;
 --   dangling     an endpoint (source, moved target or original) no longer
 --                validates (`validate_edge_reference`); `edges_validate_refs`
---                fires on every UPDATE and would abort the batch;
+--                may refuse its UPDATE (before 530: any) and abort the batch;
 --   reserved_marker  a `restore` whose moved row carries a key or label only
 --                its owning act may write (the dedup identity record, the
 --                ingest record and authorship keys, the ingest-written

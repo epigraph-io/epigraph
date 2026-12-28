@@ -36,7 +36,7 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_db::{DbError, GroupMembershipRepository};
+use epigraph_db::{AddMemberOutcome, DbError, GroupMembershipRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -129,7 +129,7 @@ async fn add_as_admin(
     group: Uuid,
     agent: Uuid,
     role: &'static str,
-) -> Result<Uuid, DbError> {
+) -> Result<AddMemberOutcome, DbError> {
     fixture::as_role(pool, "epigraph_app", |mut c| async move {
         sqlx::query(
             "SELECT set_config('epigraph.principal_id', $1, false), \
@@ -163,13 +163,21 @@ async fn a_group_admin_on_the_app_role_cannot_add_the_reader_to_its_group(pool: 
     fixture::grant_app_privileges(&pool, "epigraph_app").await;
     let reader = reader_id(&pool).await.expect("241 creates the reader row");
     let (admin, group) = fixture::seed_agent_with_group(&pool, "rdr-admin").await;
+    // The member route's write needs a current key epoch, which a personal
+    // group is made without.
+    sqlx::query("INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active')")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("plant epoch 0");
 
     // CALIBRATION: the same stamped session admits another agent, so the
     // refusal below is not row security, a grant or a stamp the test got wrong.
     let other = plain_agent(&pool).await;
-    add_as_admin(&pool, admin, group, other, "reader")
+    let added = add_as_admin(&pool, admin, group, other, "reader")
         .await
         .expect("CALIBRATION: the group's admin adds another agent");
+    assert!(matches!(added, AddMemberOutcome::Added { .. }), "{added:?}");
     assert_eq!(live_memberships(&pool, other).await, 1);
 
     for role in ["reader", "writer", "admin"] {

@@ -1,0 +1,16 @@
+-- ===================================================================
+-- 533-undo.sql: take migration 533 (`idx_claim_neighborhood_membership_claim`)
+-- back out, on the migration (superuser or table-owner) DSN.
+--
+-- ORDER: none. No binary needs the index to run; without it
+-- a seal, an owner or visibility change and a delete of a claim each read the whole table.
+--
+-- WHAT IT DOES: drops the index, CONCURRENTLY (run it outside a transaction
+-- block, as its own statement), so writes to `claim_neighborhood_membership` are
+-- not blocked.
+--
+-- WHAT IT LEAVES: every row; 533's `_sqlx_migrations` row, so
+-- `epigraph-migrate` does not run 533 again. To put the index back, apply
+-- `migrations/533_idx_claim_neighborhood_membership_claim.sql` by hand.
+-- ===================================================================
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_claim_neighborhood_membership_claim;

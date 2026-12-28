@@ -73,8 +73,8 @@ enum Class {
     /// Runs before any viewer exists: token, login, registration and passkey
     /// ceremonies, and the resolution of the viewer itself.
     PreViewer,
-    /// Writes only tables that carry no row security, so a stamp decides
-    /// nothing.
+    /// Writes only tables that carry no row security, or whose INSERT policy
+    /// admits every session (`events`, 538), so a stamp decides nothing.
     NoRowSecurity,
     /// Builds, probes or hands over the pool at process start or in tests.
     Wiring,
@@ -148,7 +148,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
     ("routes/agent_keys.rs", "list_agent_keys", 1, ReadOnly,
         "GET: `agent_keys` holds public keys and has no row security"),
     ("routes/belief.rs", "submit_evidence", 17, NoRowSecurity,
-        "the alias serves reads and the best-effort `events` inserts after the commit; `events` has no row security, and every other write is on a stamped transaction"),
+        "the alias serves reads and the best-effort `events` inserts after the commit; `events` accepts an insert from every session (538), and every other write is on a stamped transaction"),
     ("routes/claims.rs", "create_claim_core", 4, ReadsBeforeTheStamp,
         "reads the author's row, resolves the write's visibility through SECURITY DEFINER functions for the author, and re-resolves the viewer when that minted its home group; the claim and its edges are written on `begin_claim_write`"),
     ("routes/elevate.rs", "anchored", 2, PreViewer, CEREMONY),
@@ -160,11 +160,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
     ("routes/elevate.rs", "live", 2, PreViewer, CEREMONY),
     ("routes/elevate.rs", "pending_of", 2, PreViewer, CEREMONY),
     ("routes/events.rs", "create_event", 2, NoRowSecurity,
-        "`events` has no row security; readers are filtered by payload, and `no_unscoped_pool.rs` says why this file must not be converted"),
-    ("routes/events.rs", "graph_snapshot", 2, ReadOnly,
-        "GET: `events` has no row security; `EventRepository::list_query` applies the viewer to each payload"),
-    ("routes/events.rs", "list_events", 1, ReadOnly,
-        "GET: `events` has no row security; `EventRepository::list_query` applies the viewer to each payload"),
+        "`events` accepts an insert from every session (538) and returns nothing; the version echoed is the whole log's, from a SECURITY DEFINER function"),
     ("routes/hypothesis.rs", "create_hypothesis", 4, ReadsBeforeTheStamp,
         "resolves the author's default owner group through a SECURITY DEFINER function, which may mint it; the write is stamped with a viewer that holds that group"),
     ("routes/papers.rs", "create_paper", 1, ReadsBeforeTheStamp,
@@ -206,7 +202,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
 ];
 
 /// The sum of the register. It only falls.
-const HIGH_WATER: usize = 165;
+const HIGH_WATER: usize = 162;
 
 fn src_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")

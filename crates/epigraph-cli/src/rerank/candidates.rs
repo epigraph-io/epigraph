@@ -66,7 +66,8 @@ pub const VALID_RELATIONSHIPS: &[&str] = &[
 ///   [`Self::RelationshipOutOfVocabulary`], [`Self::StrengthOutOfRange`],
 ///   [`Self::ContradictoryEntries`]) — the discarded entry named an in-range
 ///   `pair_index`, so we know whose entry it was.
-/// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::AnswerRefused`],
+/// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::RateLimited`],
+///   [`Self::AnswerRefused`],
 ///   [`Self::AnswerUnreadable`], [`Self::ResponseNotArray`],
 ///   [`Self::UnattributableEntry`], [`Self::PairIndexOutOfBounds`],
 ///   [`Self::ScopeCheckFailed`]) — we know
@@ -75,10 +76,14 @@ pub const VALID_RELATIONSHIPS: &[&str] = &[
 ///   this pair's own entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscardReason {
-    /// The LLM call for this batch failed outright (after the rate-limit
-    /// retry), so no response was ever parsed. Batch-scoped: applies to every
+    /// The LLM call for this batch failed outright, so no response was ever
+    /// parsed. Batch-scoped: applies to every
     /// pair in the batch, and none of them were ever answered.
     BatchCallFailed,
+    /// The provider rate limited this batch for longer than the run may wait
+    /// ([`crate::rerank::RerankConfig::rate_limit`]), or an earlier batch, after
+    /// which no call is made. It says nothing about the pairs. Batch-scoped.
+    RateLimited,
     /// The batch's claims could not be read again just before its model call,
     /// so the call was not made. Batch-scoped.
     ScopeCheckFailed,
@@ -133,6 +138,9 @@ impl DiscardReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BatchCallFailed => "the LLM call for this batch failed",
+            Self::RateLimited => {
+                "this batch was rate limited, or left out after an earlier rate limit"
+            }
             Self::ScopeCheckFailed => {
                 "the claims of this batch could not be checked before its call"
             }
