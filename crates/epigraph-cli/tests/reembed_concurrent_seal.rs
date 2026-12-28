@@ -246,3 +246,72 @@ async fn a_claim_sealed_while_its_write_waits_is_skipped_and_the_batch_continues
         "rows_written counts the two unsealed rows, not the sealed one"
     );
 }
+
+/// An evidence row left open under a claim whose seal commits while the row's
+/// write waits gets no vector, and the rest of the batch does. The write takes
+/// the claim's lock before the evidence row's, so it waits for that seal, which
+/// locks no evidence row that another group holds.
+///
+/// Mutation: the claim's `FOR SHARE` dropped from `update_embedding_3072` ->
+/// the row is written before the seal commits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_of_a_claim_sealed_while_its_write_waits_is_skipped(pool: PgPool) {
+    let (agent, group) = seed_owner(&pool).await;
+    let mut rows: Vec<(Uuid, Uuid)> = Vec::new();
+    for n in 0..3 {
+        let claim = seed_claim(&pool, agent, group, &format!("reembed race claim {n}")).await;
+        let evidence: Uuid = sqlx::query_scalar(
+            "INSERT INTO evidence (claim_id, evidence_type, content_hash, raw_content) \
+             VALUES ($1, 'document', sha256($2::bytea), $2) RETURNING id",
+        )
+        .bind(claim)
+        .bind(format!("reembed race evidence {n}"))
+        .fetch_one(&pool)
+        .await
+        .expect("seed evidence");
+        rows.push((evidence, claim));
+    }
+    // The run writes in id order: the victim's row is the middle one.
+    rows.sort();
+    let (held, victim) = rows[1];
+
+    let provider = Arc::new(SealingProvider {
+        inner: MockProvider::new(EmbeddingConfig::openai(3072)),
+        pool: pool.clone(),
+        victim,
+        group,
+        fired: AtomicBool::new(false),
+        committer: Mutex::new(None),
+    });
+    let outcome = run(
+        &pool,
+        ReembedConfig {
+            target: ReembedTarget::Evidence,
+            batch_size: 10,
+            embedding_provider: provider.clone(),
+            checkpoint_path: None,
+            send_held: Vec::new(),
+        },
+    )
+    .await;
+    let handle = provider
+        .committer
+        .lock()
+        .expect("committer lock")
+        .take()
+        .expect("calibration: the seal was opened inside the batch window");
+    let waited = handle.await.expect("the committer task");
+
+    let written: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM evidence WHERE embedding_3072 IS NOT NULL ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("read the vectors");
+    assert_eq!(
+        written,
+        [rows[0].0, rows[2].0],
+        "every row but {held}, whose claim was being sealed"
+    );
+    assert!(waited, "no write waited on the claim's lock");
+    assert_eq!(outcome.expect("the run goes on").rows_written, 2);
+}

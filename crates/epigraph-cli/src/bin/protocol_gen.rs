@@ -667,4 +667,58 @@ mod tests {
             Some("# the generated protocol")
         );
     }
+
+    /// Gives `hypothesis` to the group `to` while the model answers.
+    struct ChangesHands {
+        pool: PgPool,
+        hypothesis: Uuid,
+        to: Uuid,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ChangesHands {
+        fn name(&self) -> &str {
+            "changes-hands"
+        }
+        fn model_name(&self) -> &str {
+            "changes-hands"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
+            sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+                .bind(self.hypothesis)
+                .bind(self.to)
+                .execute(&self.pool)
+                .await
+                .expect("the hypothesis changes hands");
+            Ok(serde_json::json!({ "protocol_markdown": "# the generated protocol" }))
+        }
+    }
+
+    /// The gate is asked again after the model call: a hypothesis that changed
+    /// hands meanwhile gets no protocol. It has no experiment, so no row's own
+    /// policy can refuse in the gate's place.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_hypothesis_that_changes_hands_during_the_call_gets_no_protocol(pool: PgPool) {
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-before").await;
+        let (_, to) = fixture::seed_agent_with_group(&pool, "pg-after").await;
+        let hypothesis =
+            fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: moving").await;
+        let client = ChangesHands {
+            pool: pool.clone(),
+            hypothesis,
+            to,
+        };
+        let file = output();
+        let refused = generate(&pool, agent, &client, hypothesis, &file, false).await;
+        assert!(!file.exists(), "a refused run writes no file");
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("holds no admin or writer membership")),
+            "{refused:?}"
+        );
+    }
 }
