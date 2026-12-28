@@ -184,7 +184,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // act's caller is told nothing of it.
     (
         "admin_cascade.rs",
-        "apply_after_widening",
+        "walk_after_widening",
         &["failed", "failed", "record_belief"],
     ),
     (
@@ -546,8 +546,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "DivergenceRepository::delete_for_claim",
             "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::is_operator_move",
             "admin_cascade::reverted_and_showing_their_cache",
             "admin_cascade::reverted_plan",
+            "admin_cascade::showing_their_cache",
             "admin_cascade::unchanged_while_held",
             "admin_cascade::widening_act",
             "scoped_belief::lock_community_scopes",
@@ -700,8 +702,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "visibility_act.rs",
         "before_operator_move",
         &[
-            "admin_cascade::reverted_and_showing_their_cache",
-            "compound_write_guard::is_compound",
+            "admin_cascade::showing_their_cache",
+            "claim_role::compounds_among_by_definer",
+            "may_count",
         ],
     ),
     (
@@ -712,12 +715,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ScopedBeliefRepository::delete_folds_of_claim",
             "admin_cascade::record_operator_move",
             "admin_cascade::unchanged_while_held",
+            "may_count",
         ],
-    ),
-    (
-        "visibility_act.rs",
-        "may_count",
-        &["DerivationScopeRepository::cache_admissible"],
     ),
     // session: clears, then reads, the transaction setting migration 476's act
     // leaves its author report in. The names it adds are read on the caller's

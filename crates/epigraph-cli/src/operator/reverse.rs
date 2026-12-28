@@ -663,8 +663,8 @@ pub struct Report {
     /// Restrict, regroup and reown-workflows manifests: clustering rows written
     /// since the act that followed their claim (`tables::CLUSTERING_TABLES`).
     pub clustering_followed: usize,
-    /// Restrict and regroup manifests: claims whose belief was refolded for the
-    /// readers a claim has again, counted per batch.
+    /// Restrict and regroup manifests: claims whose belief follows the readers a
+    /// claim has again, counted per batch.
     pub beliefs_refolded: usize,
     pub batch_failures: Vec<(usize, String)>,
     /// Hide manifests: rows unpinned and put back on their prior tenancy.
@@ -739,6 +739,34 @@ pub(super) fn created_at(
         .ok_or_else(|| anyhow!("{}: header has no created_at", path.display()))?;
     Ok(chrono::DateTime::parse_from_rfc3339(at)
         .with_context(|| format!("{}: created_at {at:?}", path.display()))?
+        .with_timezone(&chrono::Utc))
+}
+
+/// The database's clock now, for a manifest's `database_time`.
+///
+/// # Errors
+/// A failed query.
+pub(super) async fn database_now(
+    conn: &mut PgConnection,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    Ok(sqlx::query_scalar("SELECT now()").fetch_one(conn).await?)
+}
+
+/// A moment before the manifest's run moved a claim, by the database's clock
+/// (header `database_time`), which its fold times are compared with. A manifest
+/// written before that was recorded has only this machine's ([`created_at`]).
+///
+/// # Errors
+/// The header has no such time.
+pub(super) fn database_time(
+    m: &manifest::Manifest,
+    path: &Path,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    let Some(at) = m.header.get("database_time").and_then(|v| v.as_str()) else {
+        return created_at(m, path);
+    };
+    Ok(chrono::DateTime::parse_from_rfc3339(at)
+        .with_context(|| format!("{}: database_time {at:?}", path.display()))?
         .with_timezone(&chrono::Utc))
 }
 
@@ -1051,7 +1079,8 @@ pub async fn run(
         )?;
     }
     if report.beliefs_refolded > 0 {
-        writeln!(out, "  beliefs refolded: {}", report.beliefs_refolded)?;
+        let what = if opts.apply { "refolded" } else { "to refold" };
+        writeln!(out, "  beliefs {what}: {}", report.beliefs_refolded)?;
     }
     if report.clustering_followed > 0 {
         writeln!(

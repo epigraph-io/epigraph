@@ -2509,7 +2509,7 @@ own advisory lock (a concurrent run does nothing), and
 read-only for the staleness alert. `unwalked` counts the publicize and share
 acts, the batches of a privatization plan's revert
 (`cascade.plan_reverted`), and those of `restrict-claims`, `regroup-claims` and
-their reversal that refolded a belief (`cascade.operator_moved`), that the replay
+their reversal that change what a belief may count (`cascade.operator_moved`), that the replay
 has not finished following up
 (`share-with-team.md`, section 4.6); they are not among `pending`. The replay repairs up to 2,000 claims of an
 act per run. An act that reaches more goes on in the next run from where the

@@ -1183,6 +1183,38 @@ pub async fn apply_after_widening(
     trigger: &CascadeTrigger,
     limit: usize,
 ) -> CascadeStatus {
+    walk_after_widening(admin, admin_viewer, trigger, limit, false).await
+}
+
+/// The most claims one transaction of [`follow_operator_move`] locks and
+/// refolds, fewer than a replay's ([`crate::retraction_cascade::MAX_REPLAY_DOWNSTREAM`]):
+/// writers of those claims wait for it.
+const MAX_FOLLOW_DOWNSTREAM: usize = 250;
+
+/// Refold at once what the operator's batch recorded as `act_event_id` left to
+/// refold ([`audit::record_operator_move`]), with the claims downstream: the
+/// replay's own passes ([`apply_after_widening`]), one after the other. Call it
+/// on the maintenance connection right after the batch has committed, outside any
+/// transaction. What it does not finish, or a command that dies before it leaves,
+/// is the scheduled replay's: the record is the same.
+pub async fn follow_operator_move(
+    admin: &mut sqlx::PgConnection,
+    admin_viewer: &Viewer,
+    act_event_id: Uuid,
+) -> CascadeStatus {
+    let trigger = CascadeTrigger::new(CascadeCause::Widening, None, None, act_event_id, None);
+    walk_after_widening(admin, admin_viewer, &trigger, MAX_FOLLOW_DOWNSTREAM, true).await
+}
+
+/// [`apply_after_widening`]; with `all_passes`, a pass that leaves something is
+/// followed by the next one.
+async fn walk_after_widening(
+    admin: &mut sqlx::PgConnection,
+    admin_viewer: &Viewer,
+    trigger: &CascadeTrigger,
+    limit: usize,
+    all_passes: bool,
+) -> CascadeStatus {
     let mut report = CascadeReport::default();
     loop {
         let (more, reason) = match walk_once(admin, admin_viewer, trigger, limit).await {
@@ -1191,6 +1223,10 @@ pub async fn apply_after_widening(
                 break;
             }
             Ok((pass, WalkEnd::Again)) => {
+                add_pass(&mut report, pass);
+                continue;
+            }
+            Ok((pass, WalkEnd::Part)) if all_passes => {
                 add_pass(&mut report, pass);
                 continue;
             }
@@ -1334,6 +1370,11 @@ async fn walk_once(
         // After a change they are listed once it is committed.
         writers: (part || !round_again).then_some(open_at_start),
         waiting: !part && !round_again,
+        shown: (so_far.shown.into_iter())
+            .filter(|(id, _)| pass.refold.contains(id))
+            .collect(),
+        refold: pass.refold,
+        rescope: Vec::new(),
     };
     record_progress(&mut tx, trigger, &progress, Some(&pass.report)).await?;
     tx.commit().await?;
