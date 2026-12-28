@@ -76,8 +76,8 @@ const DERIVED_CLUSTER: &str = "derived clustering / theme / neighbourhood state,
     jobs and the clusters routes; no credential or authority content";
 const OPERATIONAL: &str = "an operational record the request path writes on the application \
     role through its repository; owner-scoped RLS is a follow-up";
-const EXECUTION: &str = "INSERT and UPDATE kept for WorkflowExecutionRepository; DELETE is \
-    revoked by 506, because no code deletes an execution";
+const EXECUTION: &str = "INSERT kept for WorkflowExecutionRepository, and UPDATE of the state and \
+    progress columns it sets (538); DELETE is revoked by 506, because no code deletes an execution";
 const REGISTRY: &str = "a shared registry the request path extends on the application role \
     (entity/method/paper/type upserts)";
 const SCRIPT_UPSERT: &str = "upserted by the clustering scripts (cluster_claims.py, \
@@ -89,8 +89,11 @@ const MATCH: &str = "UPDATE kept for the matcher upsert and decide; 118's \
 const COMMUNITY: &str = "rows written by 106's community definer; removal deletes in the \
     caller's statement because the maintenance role holds no DELETE (106)";
 
+const ACTIVITY: &str = "INSERT, and UPDATE of the two columns ActivityRepository::complete sets \
+    (537), which revoked DELETE; row security needs an owner on each row and is a follow-up";
+
 const ALLOWLIST: &[(&str, &str)] = &[
-    ("activities", OPERATIONAL),
+    ("activities", ACTIVITY),
     ("agent_spans", OPERATIONAL),
     ("claim_themes", DERIVED_CLUSTER),
     ("cluster_centroids", SCRIPT_UPSERT),
@@ -210,6 +213,7 @@ const NO_WRITE: &[&str] = &[
     // Migration 416: the SQL mirror of the Rust relation registry, written
     // only by migration; the application role holds SELECT only.
     "relation_registry",
+    // 118; maintenance-only since 537 (row security shows the application none).
     "source_artifacts",
     // Migration 485: its routes are deleted and nothing else writes it; the
     // application role holds SELECT only (and row security shows it nothing).
@@ -293,11 +297,12 @@ fn db_err_code(e: &epigraph_db::DbError) -> Option<String> {
     }
 }
 
+/// `has_any_column_privilege`: a column-level UPDATE grant (537, 538) counts as one.
 async fn violating_tables(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar::<_, String>(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
           WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relrowsecurity \
-            AND (has_table_privilege('epigraph_app', c.oid, 'UPDATE') \
+            AND (has_any_column_privilege('epigraph_app', c.oid, 'UPDATE') \
                  OR has_table_privilege('epigraph_app', c.oid, 'DELETE'))",
     )
     .fetch_all(pool)

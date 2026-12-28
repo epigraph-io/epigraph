@@ -194,6 +194,7 @@ async fn create_group_then_add_member_then_get_member_role_round_trips(pool: PgP
         Some(json!({
             "agent_id": newcomer,
             "wrapped_key_share": wrapped_share("share-1"),
+            "expected_epoch": 0,
             "role": "writer",
         })),
     )
@@ -333,6 +334,7 @@ async fn role_omitted_defaults_to_reader_and_does_not_500(pool: PgPool) {
         Some(json!({
             "agent_id": newcomer,
             "wrapped_key_share": wrapped_share("share-role"),
+            "expected_epoch": 0,
             // role deliberately omitted
         })),
     )
@@ -364,6 +366,7 @@ async fn role_member_is_rejected_with_400(pool: PgPool) {
         Some(json!({
             "agent_id": newcomer,
             "wrapped_key_share": wrapped_share("share-member"),
+            "expected_epoch": 0,
             "role": "member",
         })),
     )
@@ -513,6 +516,7 @@ async fn an_admin_can_be_removed_once_a_second_admin_exists(pool: PgPool) {
         Some(json!({
             "agent_id": second,
             "wrapped_key_share": wrapped_share("share-duo"),
+            "expected_epoch": 0,
             "role": "admin",
         })),
     )
@@ -640,6 +644,7 @@ async fn group_writes_require_their_scopes(pool: PgPool) {
         Some(json!({
             "agent_id": other,
             "wrapped_key_share": wrapped_share("share-scope"),
+            "expected_epoch": 0,
         })),
     )
     .await;
@@ -654,6 +659,7 @@ async fn group_writes_require_their_scopes(pool: PgPool) {
         Some(json!({
             "agent_id": other,
             "wrapped_key_share": wrapped_share("share-scope2"),
+            "expected_epoch": 0,
         })),
     )
     .await;
@@ -709,7 +715,9 @@ async fn group_writes_by_a_token_without_an_agent_are_401(pool: PgPool) {
         (
             Method::POST,
             format!("/api/v1/groups/{group_id}/members"),
-            Some(json!({ "agent_id": other, "wrapped_key_share": wrapped_share("agentless") })),
+            Some(
+                json!({ "agent_id": other, "expected_epoch": 0, "wrapped_key_share": wrapped_share("agentless") }),
+            ),
         ),
         (
             Method::DELETE,
@@ -762,7 +770,7 @@ async fn add_member_rejects_a_wrapped_share_that_is_not_60_bytes(pool: PgPool) {
             Method::POST,
             &uri,
             Some(&admin),
-            Some(json!({ "agent_id": newcomer, "wrapped_key_share": share })),
+            Some(json!({ "agent_id": newcomer, "expected_epoch": 0, "wrapped_key_share": share })),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "wrapped_key_share {label}");
@@ -774,7 +782,7 @@ async fn add_member_rejects_a_wrapped_share_that_is_not_60_bytes(pool: PgPool) {
         Method::POST,
         &uri,
         Some(&admin),
-        Some(json!({ "agent_id": newcomer, "wrapped_key_share": "zzzz" })),
+        Some(json!({ "agent_id": newcomer, "expected_epoch": 0, "wrapped_key_share": "zzzz" })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -802,6 +810,7 @@ async fn adding_an_existing_member_twice_is_409_not_500(pool: PgPool) {
     let payload = json!({
         "agent_id": newcomer,
         "wrapped_key_share": wrapped_share("share-dup"),
+        "expected_epoch": 0,
         "role": "reader",
     });
 
@@ -842,6 +851,7 @@ async fn adding_an_unknown_agent_is_404_not_500(pool: PgPool) {
         Some(json!({
             "agent_id": Uuid::new_v4(),
             "wrapped_key_share": wrapped_share("share-fk"),
+            "expected_epoch": 0,
             "role": "reader",
         })),
     )
@@ -911,6 +921,7 @@ async fn two_concurrent_admin_removals_cannot_strand_a_group(pool: PgPool) {
         Some(json!({
             "agent_id": b,
             "wrapped_key_share": wrapped_share("share-race"),
+            "expected_epoch": 0,
             "role": "admin",
         })),
     )
@@ -1046,6 +1057,7 @@ async fn the_guard_waits_for_the_admin_rows_its_decision_reads(pool: PgPool) {
         Some(json!({
             "agent_id": b,
             "wrapped_key_share": wrapped_share("share-wait"),
+            "expected_epoch": 0,
             "role": "admin",
         })),
     )
@@ -1143,6 +1155,7 @@ async fn the_lock_set_covers_every_live_member_not_only_the_admins(pool: PgPool)
             Some(json!({
                 "agent_id": agent,
                 "wrapped_key_share": wrapped_share(seed),
+                "expected_epoch": 0,
                 "role": role,
             })),
         )
@@ -1239,6 +1252,7 @@ async fn two_concurrent_removals_of_different_members_both_succeed(pool: PgPool)
             Some(json!({
                 "agent_id": agent,
                 "wrapped_key_share": wrapped_share(seed),
+                "expected_epoch": 0,
                 "role": role,
             })),
         )
@@ -1300,6 +1314,7 @@ async fn count_live_admins_excluding_ignores_the_excluded_and_the_revoked(pool: 
             Some(json!({
                 "agent_id": agent,
                 "wrapped_key_share": wrapped_share(seed),
+                "expected_epoch": 0,
                 "role": role,
             })),
         )

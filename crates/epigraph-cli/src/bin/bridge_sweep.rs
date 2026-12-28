@@ -18,6 +18,7 @@ use epigraph_cli::bridge::candidates::{
 };
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
 use epigraph_cli::bridge::spine::{compute_spine_destination, SpineUmbrella};
+use epigraph_cli::enrichment::rate_limit::RateLimitBudget;
 use epigraph_cli::rerank::{
     find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig, RerankReport,
 };
@@ -405,6 +406,8 @@ async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
         out
     };
 
+    // One budget for the whole sweep: a rate limit outlasts a component.
+    let rate_limit = RateLimitBudget::default();
     let total = sweep_indices.len();
     let mut component_reports: Vec<ComponentReport> = Vec::with_capacity(total);
 
@@ -426,8 +429,16 @@ async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
             total = total,
         );
 
-        let block =
-            process_component(pool, args, component, target, &table_name, comp_started).await;
+        let block = process_component(
+            pool,
+            args,
+            &rate_limit,
+            component,
+            target,
+            &table_name,
+            comp_started,
+        )
+        .await;
         component_reports.push(block);
     }
 
@@ -455,6 +466,7 @@ async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
 async fn process_component(
     pool: &PgPool,
     args: &Args,
+    rate_limit: &RateLimitBudget,
     component: &ComponentSummary,
     target: &ComponentSummary,
     table_name: &str,
@@ -546,6 +558,7 @@ async fn process_component(
         scope: ClaimScope::PublicCurrent,
         limit: args.limit,
         verbose: false,
+        rate_limit: rate_limit.clone(),
     };
 
     // Steps 2–4a run in ONE transaction, because the candidate table is a TEMP
@@ -648,4 +661,102 @@ async fn spine_in_savepoint(
     let spine = compute_spine_destination(&mut savepoint, table_name, 5).await?;
     savepoint.commit().await?;
     Ok(spine)
+}
+
+#[cfg(test)]
+#[path = "../../../epigraph-db/tests/viewer_fixture.rs"]
+mod viewer_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer_fixture as fixture;
+    use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Rate limited on every call, for longer than any budget.
+    #[derive(Default)]
+    struct Limited(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for Limited {
+        fn name(&self) -> &str {
+            "always-limited"
+        }
+        fn model_name(&self) -> &str {
+            "always-limited"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(&self, _: &str) -> Result<serde_json::Value, LlmError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(LlmError::RateLimited {
+                retry_after_secs: u64::MAX,
+            })
+        }
+    }
+
+    /// A public level-3 claim, `jitter` off the axis all of them share.
+    async fn atom(pool: &PgPool, agent: Uuid, text: &str, jitter: f32) -> Uuid {
+        let id = fixture::seed_public_claim(pool, agent, text).await;
+        sqlx::query(
+            "UPDATE claims SET properties = COALESCE(properties, '{}'::jsonb) \
+                 || '{\"level\": 3}' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut v = vec!["0".to_string(); 1536];
+        v[0] = "1".into();
+        v[1] = jitter.to_string();
+        fixture::set_claim_embedding(pool, id, &format!("[{}]", v.join(","))).await;
+        id
+    }
+
+    /// The rate limit met in the first component also ends the asking in the
+    /// second: the components share one budget.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_components_share_one_budget(pool: PgPool) {
+        let (agent, _) = fixture::seed_agent_with_group(&pool, "bridge-sweep").await;
+        let giant = atom(&pool, agent, "giant one", 0.0).await;
+        let other = atom(&pool, agent, "giant two", 0.01).await;
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'CORROBORATES')",
+        )
+        .bind(giant)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+        atom(&pool, agent, "small one", 0.02).await;
+        atom(&pool, agent, "small two", 0.03).await;
+
+        let model = Arc::new(Limited::default());
+        epigraph_interfaces::register_llm_provider(model.clone());
+        let args = Args {
+            components: None,
+            all: true,
+            min_component_size: 1,
+            target: None,
+            min_similarity: 0.5,
+            top_k: 5,
+            batch_size: 10,
+            provider: "always-limited".into(),
+            model: None,
+            apply: false,
+            keep_tables: false,
+            report_out: None,
+            limit: None,
+        };
+        let report = run_sweep(&pool, &args).await.unwrap();
+        assert_eq!(report.components.len(), 2);
+        for c in &report.components {
+            assert!(c.rerank.is_some() && c.failed(), "{:?}", c.error);
+        }
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    }
 }

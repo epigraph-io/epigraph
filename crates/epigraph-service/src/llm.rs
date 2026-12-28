@@ -622,7 +622,7 @@ impl LlmProvider for AnthropicClient {
 
         if status.as_u16() == 429 {
             return Err(LlmError::RateLimited {
-                retry_after_secs: 60,
+                retry_after_secs: stated_wait_secs(response.headers(), chrono::Utc::now()),
             });
         }
 
@@ -690,6 +690,46 @@ impl LlmProvider for AnthropicClient {
 // =============================================================================
 // HELPERS
 // =============================================================================
+
+/// The wait a `retry-after` header states, in seconds: a number of them, or an
+/// HTTP date in any of the three forms of RFC 9110, counted from `now` and
+/// rounded up. A number too large for the type is the largest one. 0 when the
+/// header is absent, is neither, or names a time that has passed. Not capped:
+/// the caller decides whether it can wait that long.
+fn stated_wait_secs(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> u64 {
+    let Some(value) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return 0;
+    };
+    if let Ok(secs) = value.parse() {
+        return secs;
+    }
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return u64::MAX;
+    }
+    http_date(value).map_or(0, |at| {
+        let left = at.signed_duration_since(now).num_milliseconds();
+        u64::try_from(left).unwrap_or(0).div_ceil(1000)
+    })
+}
+
+/// An HTTP date: the preferred form, or one of the two obsolete ones (RFC 850
+/// and `asctime`) that a recipient still has to accept.
+fn http_date(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc2822(value) {
+        return Some(at.to_utc());
+    }
+    ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+        .iter()
+        .find_map(|form| chrono::NaiveDateTime::parse_from_str(value, form).ok())
+        .map(|at| at.and_utc())
+}
 
 /// Extract JSON from text that may contain markdown code blocks
 fn extract_json_from_text(text: &str) -> String {
@@ -1239,7 +1279,7 @@ mod tests {
         async fn a_refused_sign_in_and_a_rate_limit_keep_their_words() {
             for (status, wanted) in [
                 (401, "LLM API request failed: HTTP 401 Unauthorized: "),
-                (429, "LLM rate limited, retry after 60s"),
+                (429, "LLM rate limited, no wait stated"),
             ] {
                 let body = serde_json::json!({"error": {"message": "quokka"}});
                 let said = complete_against_status(status, body)
@@ -1248,6 +1288,66 @@ mod tests {
                     .to_string();
                 assert!(said.starts_with(wanted), "{said}");
                 assert!(!said.contains("quokka"), "{said}");
+            }
+        }
+
+        /// A 429 carries the wait the API states, however long, and 0 when it
+        /// states none. The same header on a 401 changes nothing: a refused
+        /// login is not a rate limit.
+        #[tokio::test]
+        async fn a_rate_limit_carries_the_stated_wait_and_a_refused_login_does_not() {
+            for (status, header, wanted) in [
+                (429, Some("7"), Some(7)),
+                (429, Some("18000"), Some(18_000)),
+                (429, Some("soon"), Some(0)),
+                (429, None, Some(0)),
+                (401, Some("7"), None),
+            ] {
+                let server = MockServer::start().await;
+                let mut answer = ResponseTemplate::new(status);
+                if let Some(value) = header {
+                    answer = answer.insert_header("retry-after", value);
+                }
+                Mock::given(method("POST"))
+                    .respond_with(answer)
+                    .mount(&server)
+                    .await;
+                let client = AnthropicClient::new("test-key".to_string(), Some("m".to_string()))
+                    .unwrap()
+                    .with_base_url(&server.uri());
+                let err = client.complete_json("prompt").await.unwrap_err();
+                match (&err, wanted) {
+                    (LlmError::RateLimited { retry_after_secs }, Some(secs)) => {
+                        assert_eq!(*retry_after_secs, secs, "{header:?}");
+                    }
+                    (LlmError::RequestFailed { message }, None) => {
+                        assert!(message.starts_with("HTTP 401 Unauthorized"), "{message}");
+                    }
+                    _ => panic!("{status} {header:?}: {err:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn a_retry_after_header_is_read_in_every_form() {
+            let now = chrono::DateTime::parse_from_rfc3339("2026-01-05T10:00:00.5Z")
+                .unwrap()
+                .to_utc();
+            for (value, wanted) in [
+                ("Mon, 05 Jan 2026 10:02:00 GMT", 120),
+                ("Mon, 05 Jan 2026 09:59:00 GMT", 0),
+                ("Monday, 05-Jan-26 10:02:00 GMT", 120),
+                ("Mon Jan  5 10:02:00 2026", 120),
+                ("18446744073709551615", u64::MAX),
+                ("18446744073709551616", u64::MAX),
+                ("-5", 0),
+                ("1.5", 0),
+                ("soon", 0),
+                ("", 0),
+            ] {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+                assert_eq!(stated_wait_secs(&headers, now), wanted, "{value}");
             }
         }
 

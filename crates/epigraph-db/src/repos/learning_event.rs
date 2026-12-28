@@ -57,8 +57,9 @@ impl LearningEventRepository {
     /// of the three that is given selects the rows; with none, the newest.
     ///
     /// `lesson` and `resolution` are free text about a challenge over two
-    /// claims, and the table has no tenancy columns or row security of its
-    /// own, so this predicate is the only control on the read. A row is
+    /// claims, and the table has no tenancy columns. Its row policy (538) and
+    /// this predicate state the same rule, the policy for the session's groups,
+    /// so `executor` must be stamped with `viewer`. A row is
     /// returned only when `viewer` can read its challenge, the challenged
     /// claim, and each conflict claim it names (a NULL one names nothing). It
     /// filters before the `LIMIT`, so a hidden row takes no slot.

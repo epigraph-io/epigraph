@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::bridge::candidates::public_current;
 use crate::enrichment::llm_client::{create_llm_client, LlmError, LlmProvider};
+use crate::enrichment::rate_limit::RateLimitBudget;
 use crate::rerank::candidates::{CandidatePair, DiscardReason, ValidationResult};
 use crate::rerank::errors::RerankError;
 use crate::rerank::prompt::{build_validation_prompt, parse_validation_response};
@@ -68,6 +69,9 @@ pub struct RerankConfig {
     /// Print per-batch progress to stdout. Binary sets true; library callers
     /// that just want a summary should leave false.
     pub verbose: bool,
+    /// How long the calls may wait for rate limits in all. Clones share it, so
+    /// one config, or copies of one, is one budget.
+    pub rate_limit: RateLimitBudget,
 }
 
 impl Default for RerankConfig {
@@ -81,6 +85,7 @@ impl Default for RerankConfig {
             limit: None,
             scope: ClaimScope::default(),
             verbose: false,
+            rate_limit: RateLimitBudget::default(),
         }
     }
 }
@@ -111,7 +116,7 @@ pub struct RerankSummary {
     /// verdict in it, or an entry in it that names no pair of the batch. No
     /// verdict of such a batch is acted on.
     pub batches_lost: usize,
-    /// Model calls made, the one repeated after a rate limit included.
+    /// Model calls made, those repeated after a rate limit included.
     pub model_calls: usize,
     /// Wall-clock duration of the rerank loop.
     pub duration_ms: u128,
@@ -258,12 +263,12 @@ pub(crate) struct BatchInterpretation {
     pub lost: bool,
 }
 
-/// No list of verdicts came back for this batch: the LLM call itself failed
-/// (after the one rate-limit retry) or was not made, or the model declined, or
-/// its answer was not JSON.
+/// No list of verdicts came back for this batch: the LLM call itself failed or
+/// was not made, or the model declined, or its answer was not JSON.
 ///
 /// Every pair is unanswered and every one carries `reason`
-/// ([`DiscardReason::BatchCallFailed`], [`DiscardReason::ScopeCheckFailed`],
+/// ([`DiscardReason::BatchCallFailed`], [`DiscardReason::RateLimited`],
+/// [`DiscardReason::ScopeCheckFailed`],
 /// [`DiscardReason::AnswerRefused`] or [`DiscardReason::AnswerUnreadable`]).
 /// Without this, a failed call left all
 /// `batch_size` pairs looking exactly like pairs the model *answered about and
@@ -741,7 +746,7 @@ async fn rerank_inner(
 
         // From here on `batch` is what the last prompt described: every
         // `pair_index` the model answers with is an index into it.
-        let (batch, answer) = ask(pool, &*llm, config.scope, batch, &mut summary).await;
+        let (batch, answer) = ask(pool, &*llm, config, batch, &mut summary).await;
         let batch = &batch[..];
         if batch.is_empty() {
             continue;
@@ -988,20 +993,16 @@ fn control_pairs() -> [CandidatePair; 2] {
 }
 
 /// Ask the model about `pairs` as they are, in the prompt of any other batch and
-/// with one more try after a rate limit. Returns the number of pairs with a
-/// usable verdict, or the reason there is no answer, and the model calls made.
+/// with the waits `budget` allows after rate limits. Returns the number of pairs
+/// with a usable verdict, or the reason there is no answer, and the model calls
+/// made.
 async fn ask_as_given(
     llm: &dyn LlmProvider,
+    budget: &RateLimitBudget,
     pairs: &[CandidatePair],
 ) -> (Result<usize, DiscardReason>, usize) {
     let prompt = build_validation_prompt(pairs);
-    let mut calls = 1;
-    let mut answer = llm.complete_json(&prompt).await;
-    if let Err(LlmError::RateLimited { retry_after_secs }) = answer {
-        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
-        calls += 1;
-        answer = llm.complete_json(&prompt).await;
-    }
+    let (answer, calls) = budget.call(|| llm.complete_json(&prompt)).await;
     let usable = match answer {
         Ok(json) => Ok(interpret_batch_response(pairs, &json).verdicts.len()),
         Err(e) => Err(report_no_answer("a check question", pairs, &e)),
@@ -1013,6 +1014,7 @@ fn why_no_answer(e: &LlmError) -> DiscardReason {
     match e {
         LlmError::Refusal { .. } => DiscardReason::AnswerRefused,
         LlmError::MalformedResponse { .. } => DiscardReason::AnswerUnreadable,
+        LlmError::RateLimited { .. } => DiscardReason::RateLimited,
         _ => DiscardReason::BatchCallFailed,
     }
 }
@@ -1050,7 +1052,7 @@ fn report_no_answer(asked: &str, pairs: &[CandidatePair], e: &LlmError) -> Disca
 pub(crate) async fn ask_control(config: &RerankConfig) -> Result<(bool, usize), RerankError> {
     let llm = client(config)?;
     let pairs = control_pairs();
-    let (usable, calls) = ask_as_given(&*llm, &pairs).await;
+    let (usable, calls) = ask_as_given(&*llm, &config.rate_limit, &pairs).await;
     Ok((usable == Ok(pairs.len()), calls))
 }
 
@@ -1074,24 +1076,31 @@ pub(crate) async fn ask_about_claim(
     pair.source_doi = doi;
     let llm = client(config)?;
     let pairs = [pair];
-    let (mut usable, mut model_calls) = ask_as_given(&*llm, &pairs).await;
+    let budget = &config.rate_limit;
+    let (mut usable, mut model_calls) = ask_as_given(&*llm, budget, &pairs).await;
     let refused = usable == Err(DiscardReason::AnswerRefused);
-    if usable != Ok(1) && !refused && !usable.is_err_and(DiscardReason::is_call_missing) {
-        let (second, calls) = ask_as_given(&*llm, &pairs).await;
+    let limited = |usable| usable == Err(DiscardReason::RateLimited);
+    if usable != Ok(1)
+        && !refused
+        && !limited(usable)
+        && !usable.is_err_and(DiscardReason::is_call_missing)
+    {
+        let (second, calls) = ask_as_given(&*llm, budget, &pairs).await;
         usable = second;
         model_calls += calls;
     }
     let call_failed = usable.is_err_and(DiscardReason::is_call_missing);
     Ok(ClaimCheck {
-        declined: usable != Ok(1) && !call_failed,
+        declined: usable != Ok(1) && !call_failed && !limited(usable),
         model_calls,
         call_failed,
     })
 }
 
-/// Ask the model about `batch`, with one more try after a rate limit.
+/// Ask the model about `batch`, again after each wait that
+/// [`RerankConfig::rate_limit`] allows. Once that is used up nothing is sent.
 ///
-/// The claims are read just before each send, the second one included, and the
+/// The claims are read just before each send, a repeated one included, and the
 /// prompt is written from that read. Pairs that have left the scope are dropped
 /// and counted in [`RerankSummary::out_of_scope`].
 ///
@@ -1101,14 +1110,17 @@ pub(crate) async fn ask_about_claim(
 async fn ask(
     pool: &PgPool,
     llm: &dyn LlmProvider,
-    scope: ClaimScope,
+    config: &RerankConfig,
     batch: &[CandidatePair],
     summary: &mut RerankSummary,
 ) -> (Vec<CandidatePair>, Result<serde_json::Value, DiscardReason>) {
     let mut pairs = batch.to_vec();
-    let mut may_wait = true;
+    let budget = &config.rate_limit;
     loop {
-        match read_again(pool, scope, &pairs).await {
+        if budget.is_used_up() {
+            return (pairs, Err(DiscardReason::RateLimited));
+        }
+        match read_again(pool, config.scope, &pairs).await {
             Ok(read) => {
                 let dropped = pairs.len() - read.len();
                 summary.out_of_scope += dropped;
@@ -1125,13 +1137,15 @@ async fn ask(
         }
         summary.model_calls += 1;
         match llm.complete_json(&build_validation_prompt(&pairs)).await {
-            Ok(json) => return (pairs, Ok(json)),
-            Err(LlmError::RateLimited { retry_after_secs }) if may_wait => {
-                eprintln!("  Rate limited, waiting {retry_after_secs}s before retry...");
-                tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
-                may_wait = false;
+            Ok(json) => {
+                budget.answered();
+                return (pairs, Ok(json));
+            }
+            Err(LlmError::RateLimited { retry_after_secs }) => {
+                budget.wait(retry_after_secs).await;
             }
             Err(e) => {
+                budget.answered();
                 let reason = report_no_answer("a batch", &pairs, &e);
                 return (pairs, Err(reason));
             }
@@ -1241,6 +1255,7 @@ mod tests {
         }
         for r in [
             DiscardReason::BatchCallFailed,
+            DiscardReason::RateLimited,
             DiscardReason::AnswerRefused,
             DiscardReason::AnswerUnreadable,
             DiscardReason::ScopeCheckFailed,
@@ -1329,6 +1344,7 @@ mod tests {
         }
         for reason in [
             DiscardReason::BatchCallFailed,
+            DiscardReason::RateLimited,
             DiscardReason::AnswerRefused,
             DiscardReason::AnswerUnreadable,
             DiscardReason::ScopeCheckFailed,

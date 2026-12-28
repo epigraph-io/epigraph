@@ -49,6 +49,7 @@ async fn update_with_evidence_adds_labels_without_dropping_existing(pool: PgPool
         &server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

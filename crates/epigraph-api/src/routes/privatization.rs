@@ -443,8 +443,14 @@ pub const SEAL_STAYS_PLAINTEXT: &[&str] = &[
     "a seal covers the rows of a claim that its owning group holds. Evidence and provenance-log \
      rows that a former group of the claim still holds stay as they are, readable to that group",
     "the properties of the edges to and from a sealed claim, and the provenance-log rows about \
-     those edges, stay as they are, readable to whoever can read them now; on an edge the \
-     cross-source matcher wrote they include its words about both claims",
+     those edges, stay as they are, readable to whoever can read them now. An edge added while \
+     the claim is sealed keeps its properties in plaintext too, and on an edge the cross-source \
+     matcher wrote they include its words about both claims",
+    "the truth value and the belief of a sealed claim, and the belief inputs behind them (their \
+     numbers, evidence type and locality tag, who gave them, and the reason given when one is \
+     retracted), stay as they are, readable to whoever can read the claim. Its writers can still \
+     change them: evidence is added without text (a type from a fixed list, for or against, and \
+     a strength), and evidence with text is refused until the claim is unsealed",
     "text that people or programs wrote elsewhere, in other claims, comments, reasons, events or \
      workflow runs, is not searched for words of a sealed claim and stays as it is",
     "the audit record of an admin edit made before the seal keeps the claim's labels and \

@@ -158,6 +158,7 @@ fn sde(claim: Uuid, frame: Uuid, index: i32, masses: serde_json::Value) -> Submi
 
 fn uwe(claim: Uuid, data: &str, supports: bool, strength: f64) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         canonical_name: None,
         step_index: None,
         claim_id: claim.to_string(),

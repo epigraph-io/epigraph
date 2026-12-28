@@ -138,7 +138,7 @@ COUNT_CLAIMS = [
     ("elevated_read", r"`<table>_elevated_read` for `epigraph_app` on (\d+) tables"),
     ("elevated_no_write", r"refuse an elevated write on (\d+) tables"),
     ("read_arm_only",
-     r"The (\d+) tables with the read arm and no write arms, `(\w+)` and `(\w+)`"),
+     r"The (\d+) tables with the read arm and no write arms, `(\w+)`, `(\w+)` and `(\w+)`"),
 ]
 
 

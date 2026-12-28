@@ -479,6 +479,15 @@ pub async fn assess_claim(
     // writer of this claim's belief waits, and folds this assessment too
     // (backlog a9fb90d0).
     epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, &viewer, claim_id).await?;
+    // A sealed claim takes no words of the caller's own: 409 `claim_sealed` for
+    // a type outside the calibration's list.
+    epigraph_engine::sealed_bba::refuse_unlisted_words_on_sealed_claim(
+        &mut tx,
+        claim_id,
+        stored_evidence_type.as_deref(),
+        "unknown",
+    )
+    .await?;
     let replaced = |row: &epigraph_db::MassFunctionRow, retired: bool| {
         let old = MassFunction::from_json_masses(ds_frame.clone(), &row.masses).ok();
         ReplacedAssessment {

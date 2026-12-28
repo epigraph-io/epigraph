@@ -1215,9 +1215,10 @@ async fn backfill_agent_keyed(
 /// its own row, [`MET_ENDPOINTS`]).
 ///
 /// An edge that also names an endpoint which no longer exists is SKIPPED and
-/// counted: an UPDATE of `edges` fires `edges_validate_refs` on every row it
-/// writes, so writing one would abort the statement and leave every other edge
-/// unsettled (as [`REGISTRY_EDGE_DANGLING`]).
+/// counted: an UPDATE that changes an edge's audience makes
+/// `edges_validate_refs` check both ends (530), so writing one would abort the
+/// statement and leave every other edge unsettled (as
+/// [`REGISTRY_EDGE_DANGLING`]).
 ///
 /// `apply` writes; otherwise the same rows are only counted, which is what
 /// `verify` fails on and what a full dry run reports: the check and the repair
@@ -1461,8 +1462,8 @@ fn endpoint_side_sql(column: &str, side_alias: &str, arms: OracleArms) -> String
 const REGISTRY_EDGE_HELD: &str = "held: needs three groups";
 
 /// The label of an edge [`registry_edge_remeet`] skips because its other
-/// endpoint no longer exists: an UPDATE of `edges` fires `edges_validate_refs`
-/// on every row it writes, so writing it would abort the whole statement
+/// endpoint no longer exists: `edges_validate_refs` checks both ends of an edge
+/// whose audience changes, so writing it would abort the whole statement
 /// (migration 175's header; 258 section 4 skips the same rows). Takes
 /// precedence over [`REGISTRY_EDGE_HELD`].
 const REGISTRY_EDGE_DANGLING: &str = "skipped: dangling endpoint";
@@ -3586,6 +3587,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `groups`; under a non-member owner it returns NULL and the gauge shows
     // -1, not measured (no request is affected).
     ("epigraph_groups_reseal_overdue", 504),
+    // 538: the two answers about the whole FORCEd event log. Under a non-member
+    // owner both read only the rows about no private claim or edge, with no
+    // error: the latest version comes out too low, so the snapshot route refuses
+    // a version that exists, and an `after` page counts its scan budget over
+    // those rows alone, so one request may scan far more than the budget. No
+    // row is disclosed or skipped (quiet, fail CLOSED), which only these entries
+    // report.
+    ("epigraph_events_latest_version", 538),
+    ("epigraph_event_log_bounds", 538),
     // 542: stores a match candidate without the verifier's words when a claim of
     // the pair is sealed. It reads the FORCEd `claim_encryption`: under a
     // non-member owner a claim whose ciphertext the owner cannot see reads as
@@ -5754,6 +5764,18 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_groups_reseal_overdue()",
         true,
     ),
+    // 538: the event routes and MCP `list_events` call both as the request DSN;
+    // without EXECUTE every snapshot and every `after` page fails (42501).
+    (
+        "epigraph_events_latest_version",
+        "public.epigraph_events_latest_version()",
+        true,
+    ),
+    (
+        "epigraph_event_log_bounds",
+        "public.epigraph_event_log_bounds(xid8, bigint, uuid)",
+        true,
+    ),
 ];
 
 /// The registered signatures whose installing migration is not the one
@@ -6695,6 +6717,11 @@ mod definer_register_tests {
         "epigraph_workflow_plan_claims",
         // 517: the same for a paper merge, read by 406's revert definer.
         "epigraph_paper_merge_reasons",
+        // 538: the rule of the `events` read policies. It runs as the session
+        // that reads; what each uuid names it asks the tenancy lookups by ids,
+        // which are registered above.
+        "epigraph_event_subjects_readable",
+        "epigraph_event_edge_exists",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

@@ -25,6 +25,10 @@
 --   No binary reads the table or calls the functions; the binary that skips
 --   the record for an identical re-assessment runs unchanged without them.
 --
+-- RUN `538-undo.sql` FIRST where 538 is applied: its policy on `events` calls
+-- `epigraph_event_type_norm(text)`, so this file fails (2BP01, nothing changed)
+-- while that policy exists.
+--
 -- WHAT IT LEAVES: 250's `_sqlx_migrations` row. Re-introducing any of this is
 -- a NEW migration, never a re-run of 250.
 -- ===================================================================
