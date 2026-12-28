@@ -22,7 +22,7 @@ DECLARE
 BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_match_candidate_sealed_words()');
-    IF v_got IS NOT NULL AND v_got IS DISTINCT FROM '551d7fae1cb5a73d685422f83006c003' THEN
+    IF v_got IS NOT NULL AND v_got IS DISTINCT FROM '213cbd5b155caafcabbc18f326b87e28' THEN
         RAISE EXCEPTION '542-undo: epigraph_match_candidate_sealed_words (prosrc md5 %) is not '
                         '542''s body: a later migration re-stated it. Undo that migration first; '
                         'nothing was changed', v_got

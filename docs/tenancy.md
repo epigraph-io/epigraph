@@ -2995,10 +2995,12 @@ plaintext is one `pg_dump` away.
   and to instance admins (where admin scopes are armed, only while elevated). The
   seal preview says so in `side_effects.stays_plaintext`.
 - **The cross-source matcher's words go from its candidates, not from its links.**
-  A seal clears the verifier's rationale and its three notes from every
-  `match_candidates` row of the claims it seals, and migration 542's trigger
-  stores no new ones while a claim of the pair is sealed; a sealed claim is not
-  offered to the matcher or to a rerank run. An unseal does not bring them back.
+  A seal clears the verifier's rationale, and what its notes hold that is made
+  from the text, from every `match_candidates` row of the claims it seals, and
+  migration 542's trigger stores none while a claim of the pair is sealed. That
+  the verifier declined or failed on the pair stays noted, and a promotion is
+  refused for it as before. A sealed claim is not offered to the matcher or to a
+  rerank run. An unseal does not bring the words back.
   A link the matcher wrote before the seal keeps its properties, as every link of
   the claim does; the preview says so.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored

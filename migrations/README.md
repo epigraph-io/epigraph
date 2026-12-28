@@ -8505,10 +8505,12 @@ the commit that closes it. No block is open.
 
 - **542**: `matcher_words_of_sealed_claims` (follow-up audit row 250d). A BEFORE trigger on
   `match_candidates` (`epigraph_match_candidate_sealed_words`, a definer body owned by
-  `epigraph_maintenance`) stores a candidate without the verifier's rationale and its three notes
-  when either claim is sealed, after waiting for a seal in progress; one UPDATE clears them from the
-  candidates of claims sealed already. The write itself goes through: verdict, score, status and the
-  scorer's features are stored. A seal clears the words itself
+  `epigraph_maintenance`) stores a candidate without the verifier's rationale and without the text
+  digests in its notes when either claim is sealed, after waiting for a seal in progress; one UPDATE
+  does the same to the candidates of claims sealed already, and changes nothing on a second run.
+  `declined_basis` and `failed_basis` stay, with an empty digest, so a promotion is refused as before.
+  The write itself goes through: verdict, score, status and the scorer's features are stored. A seal
+  clears the words itself
   (`MatchCandidateRepo::clear_words_of_sealed_conn`). Pinned by
   `epigraph-db/tests/matcher_text_of_sealed_claims.rs`. Undo: `docs/runbooks/542-undo.sql`
   (md5-guarded, idempotent); it brings no words back. **Deploy order:** none against the binaries;
