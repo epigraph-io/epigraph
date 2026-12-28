@@ -1470,6 +1470,33 @@ fn run_drain(database_url: &str, maintenance_url: Option<&str>) -> Run {
     }
 }
 
+/// A belief-mode flag that is not Unicode stops the run before a connection
+/// (the DSNs name a port nothing listens on), by name.
+#[cfg(unix)]
+#[test]
+fn the_binary_refuses_a_belief_mode_flag_that_is_not_unicode() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dsn = "postgres://nobody:nothing@127.0.0.1:1/unreachable";
+    let out = Command::new(BIN)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DATABASE_URL", dsn)
+        .env("MAINTENANCE_DATABASE_URL", dsn)
+        .env(
+            "EPIGRAPH_COMPOUND_WRITE_GUARD",
+            std::ffi::OsStr::from_bytes(b"refuse\xff"),
+        )
+        .current_dir(std::env::temp_dir())
+        .output()
+        .expect("run drain_jobs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("EPIGRAPH_COMPOUND_WRITE_GUARD is set, but its value is not valid Unicode"),
+        "{stderr}"
+    );
+}
+
 /// The binary's three refusals and its two successes, on real logins:
 ///
 /// * unset `MAINTENANCE_DATABASE_URL` (the application login as

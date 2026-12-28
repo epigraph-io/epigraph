@@ -172,14 +172,21 @@ const ENV_READERS: &[&str] = &[
 ];
 
 /// `(repo-relative file, identifier, count)`: every production-code use of the
-/// two functions that hold the `server`'s D9 read, so that read stays a
+/// three functions that hold the `server`'s D9 read, so that read stays a
 /// request-serving process's boot refusal. `check_env_gates_from` is defined
-/// and called once (by `check_env_gates`, with the process environment), and
+/// and called once (by `check_env_gates_from_os`, which refuses a value that is
+/// not Unicode), that one is defined and called once (by `check_env_gates`,
+/// with the process environment), and
 /// `check_env_gates` is defined and called once (by `boot::boot`, the startup
 /// the `server` main and an embedding program share, before any connection). A new caller (a route, a second binary) fails here.
 const BOOT_GATE_CALLS: &[(&str, &str, usize)] = &[
     ("crates/epigraph-api/src/boot.rs", "check_env_gates", 1),
     ("crates/epigraph-api/src/boot.rs", "check_env_gates_from", 2),
+    (
+        "crates/epigraph-api/src/boot.rs",
+        "check_env_gates_from_os",
+        2,
+    ),
     (
         "crates/epigraph-api/src/boot/start.rs",
         "check_env_gates",
@@ -434,7 +441,7 @@ fn the_servers_d9_read_is_reached_only_from_its_main() {
          calls that, before any connection. If the new caller is a request-serving main's own \
          boot, update BOOT_GATE_CALLS with the reason."
     );
-    // The one `check_env_gates_from` call outside its definition is
+    // The one `check_env_gates_from_os` call outside its definition is
     // `check_env_gates`'s, with the process environment.
     let boot = sources()
         .into_iter()
@@ -442,8 +449,8 @@ fn the_servers_d9_read_is_reached_only_from_its_main() {
         .map(|(_, code)| code)
         .expect("boot.rs is scanned");
     assert!(
-        boot.contains("check_env_gates_from(|name| std::env::var(name).ok()"),
-        "`check_env_gates` no longer hands `check_env_gates_from` the process environment"
+        boot.contains("check_env_gates_from_os(|name| std::env::var_os(name)"),
+        "`check_env_gates` no longer hands the gates the process environment"
     );
 }
 

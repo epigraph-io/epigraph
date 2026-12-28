@@ -10,6 +10,7 @@
 -- fails (`function validate_edge_reference(..) does not exist`) and nothing is
 -- written. If this file already ran, run 491-undo now: that ends the failure.
 -- IF MIGRATION 447 IS APPLIED, run docs/runbooks/447-undo.sql FIRST too (its ORDER note says what fails otherwise).
+-- IF MIGRATION 541 IS APPLIED, run docs/runbooks/541-undo.sql FIRST: this file leaves its two bodies on 541's path, which is safe, but 541-undo then puts 271's path back on them.
 --
 -- READ FIRST: no binary depends on 271, so nothing needs rolling back first.
 -- Undoing it RE-OPENS the defect 271 closes: the nine functions below whose

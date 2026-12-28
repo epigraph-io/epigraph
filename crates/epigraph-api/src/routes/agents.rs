@@ -316,6 +316,32 @@ pub async fn create_agent(
         }
     };
 
+    // A key computed from the name or ORCID this agent is registered under
+    // proves nothing: anyone can compute it. Refused before any lookup, so the
+    // answer is the same whether or not an agent holds the key.
+    if !seed_derived
+        && [
+            request.display_name.clone(),
+            request.display_name.as_ref().map(|n| format!("org:{n}")),
+        ]
+        .iter()
+        .any(|name| {
+            epigraph_db::repos::agent_lookup::derived_key_evidence(
+                &public_key,
+                name.as_deref(),
+                request.orcid.as_deref(),
+            ) != (false, false)
+        })
+    {
+        return Err(ApiError::ValidationError {
+            field: "public_key".to_string(),
+            reason: "this public key is derived from the agent's own name or ORCID, so anyone can \
+                     compute it; register the agent under a key of its own, or declare key_kind \
+                     `seed-derived`"
+                .to_string(),
+        });
+    }
+
     if seed_derived {
         check_key_kind_proof(
             &public_key,
@@ -874,6 +900,9 @@ pub struct AuthorNamingParams {
     /// Full git commit hashes, separated by commas (at most
     /// [`MAX_COMMIT_HASHES`]), to learn which claims name them.
     pub commit_hashes: Option<String>,
+    /// Whether the packet carries `claim.labels`, which need a scope of their
+    /// own.
+    pub labels: Option<bool>,
 }
 
 /// How many commits one `GET /api/v1/agents/author-naming` may ask about.
@@ -954,7 +983,10 @@ pub struct AuthorNamingResponse {
 /// caller of the first run was another.
 ///
 /// It answers for the author alone. A submit also checks the packet itself:
-/// its signature, where the server requires one, and its content.
+/// its signature, where the server requires one, and its content. Of the packet
+/// it is told only, with `labels=true`, that it carries labels; it takes it to
+/// have evidence, so where agent scopes are enforced it can refuse a caller
+/// whose packet has none.
 ///
 /// Same scope as the submit it stands for (`claims:write`).
 #[cfg(feature = "db")]
@@ -1006,7 +1038,14 @@ pub async fn author_naming(
     let verdict = if agent_id.is_none() && params.agent_id.is_some() {
         "no_such_agent"
     } else {
-        author_verdict(&mut tx, &viewer, caller, agent_id).await?
+        author_verdict(
+            &mut tx,
+            &viewer,
+            caller,
+            agent_id,
+            params.labels.unwrap_or(false),
+        )
+        .await?
     };
     drop(tx);
     Ok(Json(AuthorNamingResponse {
@@ -1028,6 +1067,7 @@ async fn author_verdict(
     viewer: &epigraph_db::Viewer,
     caller: Uuid,
     author: Option<Uuid>,
+    labels: bool,
 ) -> Result<&'static str, ApiError> {
     // The nil id is no agent's, so it has no binding, as a new agent has none.
     let id = author.unwrap_or_else(Uuid::nil);
@@ -1041,7 +1081,7 @@ async fn author_verdict(
         epigraph_db::AuthorNaming::Unbound => "unbound",
         epigraph_db::AuthorNaming::OtherHuman => "other_human",
         epigraph_db::AuthorNaming::Admitted => match author {
-            Some(author) => match default_write(conn, viewer, caller, author).await {
+            Some(author) => match default_write(conn, viewer, caller, author, labels).await {
                 Ok(true) => "admitted",
                 Ok(false) => "not_writable",
                 Err(epigraph_db::DbError::OperatorLinkRequired { .. }) => "unbound",
@@ -1067,13 +1107,14 @@ async fn author_verdict(
 
 /// Whether `caller` writes the group that a claim by `author` naming no
 /// visibility goes to: the submit's resolution, its stamp, then the claims
-/// trigger's checks of the writer.
+/// trigger's checks of the writer and the agent scopes its rows need.
 #[cfg(feature = "db")]
 async fn default_write(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::Viewer,
     caller: Uuid,
     author: Uuid,
+    labels: bool,
 ) -> Result<bool, epigraph_db::DbError> {
     let resolved = epigraph_db::ClaimRepository::resolve_write_decl(
         conn,
@@ -1099,6 +1140,7 @@ async fn default_write(
         return Ok(false);
     }
     AgentRepository::require_writer_authority(conn, author, Some(caller), group).await?;
+    AgentRepository::require_submit_scopes(conn, group, labels).await?;
     Ok(true)
 }
 
@@ -1585,19 +1627,17 @@ pub struct UpdateAgentRequest {
 /// PUT /api/v1/agents/:id
 ///
 /// Updates mutable fields on an agent. The public key is immutable.
-/// Caller must be the target agent (auth.agent_id == :id) or have `claims:admin`.
+/// Caller must be the target agent (auth.agent_id == :id): row security
+/// (`agents_self_update`) lets an agent's record be changed by that agent only,
+/// so `claims:admin` adds nothing here.
 ///
 /// # Errors
 ///
 /// - 401 Unauthorized: Missing or invalid Bearer token
-/// - 403 Forbidden: Missing scope or caller is not the target agent. Also a
-///   `claims:admin` caller editing another agent on a deployment whose request
-///   connection is the application role: row security (`agents_self_update`)
-///   admits an agent's own row only.
-/// - 404 Not Found: Agent does not exist
+/// - 403 Forbidden: Missing scope or caller is not the target agent, whether or
+///   not that agent exists
 ///
-/// `profile_visibility` (`"public"` | `"group"`) is self only: 403 when `:id`
-/// is not the caller, even for `claims:admin`, and 403 (PVS05) when the caller
+/// `profile_visibility` (`"public"` | `"group"`): 403 (PVS05) when the caller
 /// is not a person; 400 for another value. A request carrying only that field
 /// writes nothing else.
 #[cfg(feature = "db")]
@@ -1615,22 +1655,15 @@ pub async fn update_agent(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["agents:write"])?;
-    // Caller must be the target agent OR have claims:admin
-    if !auth.has_scope("claims:admin") && auth.agent_id != Some(id) {
+    if auth.agent_id != Some(id) {
         return Err(ApiError::Forbidden {
             reason: "can only mutate your own agent record".into(),
         });
     }
 
-    // The profile opt-in is the person's own act ("set BY H"): no admin arm.
     // Checked before anything is written.
     let profile = match request.profile_visibility.as_deref() {
         None => None,
-        Some(_) if auth.agent_id != Some(id) => {
-            return Err(ApiError::Forbidden {
-                reason: "profile_visibility is set only on your own record, by you".into(),
-            });
-        }
         Some(raw) => Some(epigraph_db::ProfileVisibility::parse(raw).ok_or_else(|| {
             ApiError::ValidationError {
                 field: "profile_visibility".to_string(),

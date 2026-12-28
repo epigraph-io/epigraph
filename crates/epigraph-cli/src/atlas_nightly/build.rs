@@ -6,7 +6,9 @@ use std::path::Path;
 
 use anyhow::{ensure, Context};
 use epigraph_atlas::atlas_flow::weigh_leaf_edges;
-use epigraph_atlas_contract::{Hierarchy, LevelDocument, SCHEMA_VERSION};
+use epigraph_atlas_contract::{
+    agent_label, Hierarchy, LevelDocument, Node, PlainNode, SCHEMA_VERSION,
+};
 use epigraph_db::repos::atlas_leaf::{
     assemble_leaf, AtlasLeafRepository, LeafNodeKind, LeafOutcome,
 };
@@ -567,6 +569,10 @@ async fn unplaced_only(
 /// check, not equality, so the skeleton leaves of an operator build (claims
 /// only, no edges) carry on the first night too; what arrived since is
 /// simply not in the carried levels.
+///
+/// An agent's label is not carried: it is the name the agent is shown under
+/// to the map's audience now, as in a leaf built tonight. A name may be
+/// changed or withdrawn while the agent stays on the map.
 async fn carry_theme(
     tx: &mut PgConnection,
     viewer: &Viewer,
@@ -617,7 +623,37 @@ async fn carry_theme(
             l.level_id
         );
     }
+    relabel_agents(tx, viewer, map, &mut docs).await?;
     Ok(docs)
+}
+
+/// Label every agent of `docs` with the name it is shown under to `map`'s
+/// audience now.
+async fn relabel_agents(
+    tx: &mut PgConnection,
+    viewer: &Viewer,
+    map: AtlasMap,
+    docs: &mut [LevelDocument],
+) -> anyhow::Result<()> {
+    let mut nodes: Vec<&mut PlainNode> = docs
+        .iter_mut()
+        .filter_map(|d| match d {
+            LevelDocument::Leaf(l) => Some(l),
+            LevelDocument::Group(_) => None,
+        })
+        .flat_map(|l| &mut l.nodes)
+        .filter_map(|n| match n {
+            Node::Agent(a) => Some(a),
+            Node::Claim(_) | Node::Evidence(_) => None,
+        })
+        .collect();
+    let ids: BTreeSet<Uuid> = nodes.iter().map(|a| a.id).collect();
+    let ids: Vec<Uuid> = ids.into_iter().collect();
+    let (names, _) = AtlasLeafRepository::node_labels(tx, viewer, map, &ids, &[]).await?;
+    for a in &mut nodes {
+        a.label = agent_label(a.id, names.get(&a.id).map(String::as_str));
+    }
+    Ok(())
 }
 
 /// The stored row of `doc`.
@@ -1160,6 +1196,35 @@ async fn enqueue_rebuild(conn: &mut PgConnection) -> Value {
     }
 }
 
+/// The steps that rebuild what a theme split leaves stale, in order:
+/// `theme_cap_split.py`'s `REBUILD_STEPS`.
+pub const REBUILD_STEPS: [&str; 4] = [
+    r#"enqueue_job --job '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}' --unique"#,
+    "drain_jobs",
+    "python3 scripts/label_themes_llm.py --neighborhoods",
+    "atlas_layout --apply",
+];
+
+/// The summary's `themes.rebuild`: the splits no clustering run has covered
+/// yet (its neighbourhoods included, `split_parts_without_newer_run`),
+/// whichever night or operator made them, or `None` when there is none.
+/// It is read from the database, so it is reported every night until the run
+/// exists and not only on the night of the split.
+async fn rebuild_still_needed(conn: &mut PgConnection) -> anyhow::Result<Option<Value>> {
+    let parts = ClaimThemeRepository::split_parts_without_newer_run(conn).await?;
+    let Some((_, _, since)) = parts.first() else {
+        return Ok(None);
+    };
+    let touched: BTreeSet<String> = parts
+        .iter()
+        .flat_map(|(part, parent, _)| [part.to_string(), parent.clone()])
+        .collect();
+    Ok(Some(json!({"status": "needed",
+                   "since": since,
+                   "touched_theme_ids": touched,
+                   "rebuild_next": REBUILD_STEPS})))
+}
+
 /// `(theme, members)` rows as the summary lists them.
 fn listed(themes: &[(Uuid, i64)]) -> Vec<Value> {
     themes
@@ -1336,6 +1401,15 @@ pub async fn run_night(
                  (--offbox-command, --theme-cap-split) or run W1's theme_cap_split \
                  (operator, off-box compute)"
             );
+        }
+    }
+    // 1c. What an earlier split, or tonight's, still needs.
+    match rebuild_still_needed(conn).await {
+        Ok(Some(rebuild)) => themes["rebuild"] = rebuild,
+        Ok(None) => {}
+        Err(e) => {
+            ok = false;
+            themes["rebuild_error"] = json!(format!("{e:#}"));
         }
     }
 

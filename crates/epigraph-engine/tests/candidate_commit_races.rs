@@ -547,6 +547,58 @@ async fn a_link_commit_locks_its_target_before_any_edge(pool: PgPool) {
     assert_eq!(w.wired(edge, target).await, (1, 1));
 }
 
+/// Both commits take the pair lock of a symmetric link before any claim's row:
+/// while one waits for the pair, which another writer of the fact holds, that
+/// writer can still lock the target.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_commit_waits_for_a_symmetric_pair_before_it_holds_a_claim(pool: PgPool) {
+    let w = world(pool).await;
+    for of_claim in [true, false] {
+        let source = w
+            .claim(if of_claim { "candidate" } else { "committed" })
+            .await;
+        let target = w.claim("committed").await;
+        let edge = if of_claim {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            let edge = w.link(&mut tx, Writer::CreateOrGet, source, target).await;
+            tx.commit().await.expect("commit the link");
+            edge
+        } else {
+            w.staged_link(source, target).await
+        };
+        // The copy that makes the wire ask.
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', 'corroborates')",
+        )
+        .bind(target)
+        .bind(source)
+        .execute(&w.pool)
+        .await
+        .expect("store the link the other way round");
+
+        let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+        EdgeRepository::lock_symmetric_pairs_conn(&mut first, &[(target, source, "corroborates")])
+            .await
+            .expect("hold the pair");
+        let commit = async {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            if of_claim {
+                w.commit_claim(&mut tx, source).await;
+            } else {
+                w.commit_link(&mut tx, edge).await;
+            }
+            tx.commit().await.expect("commit");
+        };
+        while_waiting(&w, "the commit", first, commit, |mut first| async move {
+            lock_row(&mut first, "claims", target).await;
+            first
+        })
+        .await;
+        assert_eq!(w.wired(edge, target).await.0, 1, "of_claim: {of_claim}");
+    }
+}
+
 /// The order `lock_claims_for_commit` states: claims are locked in id order,
 /// as every link writer locks its two ends. While the commit waits for the
 /// lower claim it does not hold the higher one.

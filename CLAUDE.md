@@ -676,7 +676,8 @@ FROM claims;
 -- Keyed on the ROW's own ciphertext (`evidence_encryption`), not on its
 -- claim's: a seal covers only the evidence its claim's owner holds, so a
 -- sealed claim can keep another group's plaintext row, whose vector is
--- legitimate. Same predicate as `epigraph-cli reembed`'s sealed filter.
+-- legitimate. An existing vector stays; `epigraph-cli reembed` gives such a
+-- row no new one while the claim is sealed.
 SELECT COUNT(*) FROM evidence e
  WHERE (e.embedding IS NOT NULL OR e.embedding_3072 IS NOT NULL)
    AND EXISTS (SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id);

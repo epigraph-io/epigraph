@@ -148,6 +148,7 @@ use axum::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use epigraph_crypto::log_tag;
 use epigraph_db::{
     record_standing_refusal, ActConfirmation, AdminActCeremony, AssertedCredential, CeremonyAct,
     CeremonyEnrollment, CeremonyTicket, Confirmation, DbError, ElevationCeremony, EnrollmentAnchor,
@@ -242,7 +243,7 @@ async fn audited_standing_refusal(
             tracing::error!(
                 target: "elevate",
                 ceremony = ceremony.as_str(),
-                id = %id,
+                id = %log_tag(id),
                 code = refusal.code(),
                 error = %e,
                 "a standing refusal could not be audited; the assertion is refused"
@@ -265,7 +266,7 @@ fn unmatched_assertion(target: &'static str, id: Uuid) -> Response {
     tracing::error!(
         target: "elevate",
         ceremony = target,
-        id = %id,
+        id = %log_tag(id),
         "the verified assertion's credential is not among the served passkeys"
     );
     json_error(
@@ -440,8 +441,8 @@ async fn anchored(
         Err(refusal) => {
             tracing::warn!(
                 target: "elevate.enroll",
-                enrollment = %id,
-                act = %anchor.act_id,
+                enrollment = %log_tag(id),
+                act = %log_tag(anchor.act_id),
                 refusal = refusal.code(),
                 "the enrollment's act does not anchor an unattested passkey; the ceremony is \
                  attested"
@@ -714,7 +715,7 @@ pub async fn enroll_finish(
         Err(err) => {
             tracing::warn!(
                 target: "elevate.enroll",
-                enrollment = %id,
+                enrollment = %log_tag(id),
                 anchored = anchor.is_some(),
                 error = %err,
                 "passkey registration refused"
@@ -763,7 +764,7 @@ pub async fn enroll_finish(
             Ok(()) => {
                 tracing::info!(
                     target: "elevate.enroll",
-                    enrollment = %id,
+                    enrollment = %log_tag(id),
                     format = %registered.attestation_format,
                     fingerprint = %fingerprint,
                     "anchored registration held pending; awaiting the anchor's confirmation"
@@ -801,12 +802,12 @@ pub async fn enroll_finish(
         Ok(passkey_id) => {
             tracing::info!(
                 target: "elevate.enroll",
-                enrollment = %id,
+                enrollment = %log_tag(id),
                 passkey = %passkey_id,
                 aaguid = %registered.aaguid,
                 format = %registered.attestation_format,
                 anchored = anchor.is_some(),
-                anchored_by = ?anchored_by,
+                anchored_by = ?anchored_by.map(log_tag),
                 "passkey registered"
             );
             harden(
@@ -961,8 +962,8 @@ pub async fn enroll_anchor_finish(
         Err(err) => {
             tracing::warn!(
                 target: "elevate.enroll",
-                enrollment = %id,
-                act = %anchor.act_id,
+                enrollment = %log_tag(id),
+                act = %log_tag(anchor.act_id),
                 error = %err,
                 "anchor confirmation refused"
             );
@@ -992,8 +993,8 @@ pub async fn enroll_anchor_finish(
             // a cloned anchor, or a race with another use) and audited it.
             tracing::warn!(
                 target: "elevate.enroll",
-                enrollment = %id,
-                act = %anchor.act_id,
+                enrollment = %log_tag(id),
+                act = %log_tag(anchor.act_id),
                 counter = a.counter,
                 "anchor confirmation refused: the anchor's signature counter did not advance"
             );
@@ -1009,11 +1010,11 @@ pub async fn enroll_anchor_finish(
             let anchored_by = (pending.attestation_format == "none").then_some(anchor.act_id);
             tracing::info!(
                 target: "elevate.enroll",
-                enrollment = %id,
+                enrollment = %log_tag(id),
                 passkey = %passkey_id,
                 aaguid = %pending.aaguid,
                 format = %pending.attestation_format,
-                anchored_by = ?anchored_by,
+                anchored_by = ?anchored_by.map(log_tag),
                 "pending passkey admitted on its anchor's confirmation"
             );
             harden(
@@ -1211,8 +1212,8 @@ fn confirmation_response(id: Uuid, mode: &str, c: &Confirmation) -> Response {
     if c.outcome == "confirmed" {
         tracing::info!(
             target: "elevate.ticket",
-            ticket = %id,
-            session = ?c.session_id,
+            ticket = %log_tag(id),
+            session = ?c.session_id.map(log_tag),
             "elevation confirmed"
         );
         let next = if mode == "connector" {
@@ -1234,7 +1235,7 @@ fn confirmation_response(id: Uuid, mode: &str, c: &Confirmation) -> Response {
     } else {
         tracing::warn!(
             target: "elevate.ticket",
-            ticket = %id,
+            ticket = %log_tag(id),
             refusal = ?c.refusal,
             code = ?c.code,
             "elevation refused"
@@ -1329,7 +1330,7 @@ pub async fn ticket_assert(
             Err(err) => {
                 tracing::warn!(
                     target: "elevate.ticket",
-                    ticket = %id,
+                    ticket = %log_tag(id),
                     error = %err,
                     "assertion refused by the WebAuthn library"
                 );
@@ -1355,7 +1356,7 @@ pub async fn ticket_assert(
         {
             tracing::warn!(
                 target: "elevate.ticket",
-                ticket = %id,
+                ticket = %log_tag(id),
                 code = refusal.code(),
                 reason = %refusal,
                 "assertion refused: the passkey's attestation is not in good standing"
@@ -1412,7 +1413,7 @@ pub async fn ticket_assert(
         let _ = tx.rollback().await;
         tracing::error!(
             target: "elevate.ticket",
-            ticket = %id,
+            ticket = %log_tag(id),
             "an unverified assertion would have been confirmed; rolled back"
         );
         return json_error(
@@ -1635,7 +1636,7 @@ fn bound_ceremony(
     let unbound = || {
         tracing::warn!(
             target: "elevate.act",
-            act = %id,
+            act = %log_tag(id),
             "the stored confirmation ceremony does not commit to this act; refused"
         );
         Box::new(json_error(
@@ -1662,7 +1663,7 @@ fn bound_ceremony(
 /// The response to a confirm definer's answer for an act.
 fn act_confirmation_response(id: Uuid, kind: &str, c: &ActConfirmation) -> Response {
     if c.outcome == "confirmed" {
-        tracing::info!(target: "elevate.act", act = %id, "admin act confirmed");
+        tracing::info!(target: "elevate.act", act = %log_tag(id), "admin act confirmed");
         harden(
             (
                 StatusCode::OK,
@@ -1680,7 +1681,7 @@ fn act_confirmation_response(id: Uuid, kind: &str, c: &ActConfirmation) -> Respo
     } else {
         tracing::warn!(
             target: "elevate.act",
-            act = %id,
+            act = %log_tag(id),
             refusal = ?c.refusal,
             code = ?c.code,
             "admin act refused"
@@ -1786,7 +1787,7 @@ pub async fn act_assert(
             Err(err) => {
                 tracing::warn!(
                     target: "elevate.act",
-                    act = %id,
+                    act = %log_tag(id),
                     error = %err,
                     "act assertion refused by the WebAuthn library"
                 );
@@ -1808,7 +1809,7 @@ pub async fn act_assert(
         {
             tracing::warn!(
                 target: "elevate.act",
-                act = %id,
+                act = %log_tag(id),
                 code = refusal.code(),
                 reason = %refusal,
                 "act assertion refused: the passkey's attestation is not in good standing"
@@ -1861,7 +1862,7 @@ pub async fn act_assert(
         let _ = tx.rollback().await;
         tracing::error!(
             target: "elevate.act",
-            act = %id,
+            act = %log_tag(id),
             "an unverified act assertion would have been confirmed; rolled back"
         );
         return json_error(

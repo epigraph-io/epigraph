@@ -1136,3 +1136,117 @@ async fn only_the_targets_are_locked_while_the_factors_are_written(pool: PgPool)
     let locked = locked_while_waiting(&pool, "targets", doc, gate).await;
     assert_eq!(locked, ['B', 'C']);
 }
+
+/// A document's link that is stored twice has one factor. Whichever copy holds
+/// it, a re-ingest adds none to the other and reports none missing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_stored_twice_keeps_one_factor(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let doc = document("twice", &between_atoms(&[('A', 'B')]));
+    let first = ingest(&server, &viewer, &doc).await;
+    assert_eq!(first["edges_missing_factor"], 0, "{first}");
+    let source = id_of(&pool, &atom("twice", 'A')).await;
+    let target = id_of(&pool, &atom("twice", 'B')).await;
+    let link: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+                                AND relationship = 'supports'",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("the document's link");
+    let copy: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("store the link again");
+    for (holder, other) in [(link, copy), (copy, link)] {
+        sqlx::query(
+            "UPDATE mass_functions SET slot_id = $1 WHERE slot_kind = 'edge' AND slot_id = $2",
+        )
+        .bind(holder)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("move the factor");
+        let before = ds_state(&pool).await;
+        let again = ingest(&server, &viewer, &doc).await;
+        assert_eq!(again["edges_missing_factor"], 0, "{again}");
+        assert_eq!(ds_state(&pool).await, before, "{again}");
+    }
+}
+
+/// The factors of a document's symmetric links are written under the pair's
+/// lock, taken before any target's row: while the ingest waits for a pair, the
+/// other writer of that fact can lock every claim of the document.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_symmetric_pair_is_locked_before_any_target(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let mut value = document_json("pair", &between_atoms(&[('A', 'B')]));
+    value["relationships"][0]["relationship"] = "contradicts".into();
+    let doc: DocumentExtraction = parsed(value);
+    let first = ingest(&server, &viewer, &doc).await;
+    assert_eq!(first["edges_missing_factor"], 0, "{first}");
+    let source = id_of(&pool, &atom("pair", 'A')).await;
+    let target = id_of(&pool, &atom("pair", 'B')).await;
+    // The same fact the other way round, and neither copy counted.
+    for sql in [
+        "DELETE FROM mass_functions WHERE slot_kind = 'edge' AND claim_id IN ($1, $2)",
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'contradicts')",
+    ] {
+        sqlx::query(sql)
+            .bind(target)
+            .bind(source)
+            .execute(&pool)
+            .await
+            .expect("store the copy, drop the factor");
+    }
+    let mut held = pool.begin().await.expect("begin");
+    epigraph_db::EdgeRepository::lock_symmetric_pairs_conn(
+        &mut held,
+        &[(target, source, "contradicts")],
+    )
+    .await
+    .expect("hold the pair");
+    let task = tokio::spawn(async move { ingest(&server, &viewer, &doc).await });
+    let mut waiting = false;
+    for _ in 0..600 {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the waits");
+        if waiting || task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(waiting, "the ingest waits for the pair");
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
+        .bind([source, target])
+        .execute(&mut *held)
+        .await
+        .expect("the waiting ingest holds neither claim");
+    held.commit().await.expect("release");
+    let again = task.await.expect("the ingest finishes");
+    assert_eq!(again["edges_missing_factor"], 0, "{again}");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mass_functions WHERE slot_kind = 'edge' AND claim_id IN ($1, $2)",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("count the factors");
+    assert_eq!(stored, 1);
+}

@@ -196,10 +196,20 @@ impl MaintenanceDsnSource {
 /// residual is stated rather than papered over.
 ///
 /// # Errors
-/// `DbError::InvalidData` if either DSN is unparseable, or if the two name
-/// different databases.
+/// `DbError::InvalidData` if either DSN is unparseable, if the two name
+/// different databases, or if the variable is not Unicode.
 pub fn maintenance_database_url(app_url: &str) -> Result<(String, MaintenanceDsnSource), DbError> {
-    let configured = std::env::var(MAINTENANCE_DATABASE_URL).ok();
+    let configured = match std::env::var(MAINTENANCE_DATABASE_URL) {
+        Ok(url) => Some(url),
+        Err(std::env::VarError::NotPresent) => None,
+        // Passed over, it would put the maintenance writes on the
+        // application DSN.
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(DbError::InvalidData {
+                reason: format!("{MAINTENANCE_DATABASE_URL} is set, but is not valid Unicode"),
+            })
+        }
+    };
     resolve_maintenance_url(app_url, configured.as_deref())
 }
 

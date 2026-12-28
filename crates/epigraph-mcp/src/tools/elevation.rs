@@ -255,7 +255,7 @@ pub async fn sudo(
         .map_err(|e| internal("sudo", "commit the ticket", &e))?;
     tracing::info!(
         target: "elevation",
-        ticket = %ticket,
+        ticket = %epigraph_crypto::log_tag(ticket),
         principal = ?auth.agent_id,
         client = %auth.client_id,
         "elevation ticket opened (connector mode)"
@@ -387,7 +387,7 @@ pub async fn propose_admin_act(
     };
     tracing::info!(
         target: "elevation.act",
-        act = %act,
+        act = %epigraph_crypto::log_tag(act),
         kind,
         principal = ?auth.agent_id,
         "admin act proposed (MCP)"

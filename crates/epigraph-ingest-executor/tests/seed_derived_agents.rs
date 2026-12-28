@@ -2,12 +2,12 @@
 //! `key_kind = 'seed-derived'` (backlog bfc2eff8, migration 230), and no
 //! signature verifier accepts their keys:
 //!
-//! * a workflow's author node, `did_key_for_author(None, name)`: the key of
-//!   `BLAKE3("author:{name}")`;
+//! * a workflow's author node, `group_author_key(None, name)`: a hash of the
+//!   name, which no private key is known for;
 //! * on an unregistered, unarmed database, the legacy `workflow-ingest-system`
 //!   agent, `did_key_for_author(None, "workflow-ingest-system")`.
 //!
-//! Anyone who knows the name holds either private key. Before 230 both rows
+//! Neither key proves anything about who holds it. Before 230 both rows
 //! took the column default `ed25519`, so `AgentRepository::public_key_if_signer`
 //! handed the key to the packet-signature verifier.
 
@@ -82,7 +82,7 @@ async fn the_author_and_legacy_system_agents_are_seed_derived(pool: PgPool) {
     for (what, key) in [
         (
             "the author node",
-            epigraph_crypto::did_key::did_key_for_author(None, name).1,
+            epigraph_crypto::did_key::group_author_key(None, name),
         ),
         (
             "the legacy workflow-ingest-system agent",
@@ -92,7 +92,7 @@ async fn the_author_and_legacy_system_agents_are_seed_derived(pool: PgPool) {
         let (kind, verifier) = kind_and_verifier(&pool, &key).await;
         assert_eq!(
             kind, "seed-derived",
-            "{what}: its key is derived from a public name and must not be stored as a verifier"
+            "{what}: its key is computed from a public name and must not be stored as a verifier"
         );
         assert_eq!(
             verifier, None,

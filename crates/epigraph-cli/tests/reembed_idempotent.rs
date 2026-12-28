@@ -113,6 +113,7 @@ async fn reembed_is_idempotent(pool: PgPool) {
             batch_size: 2,
             embedding_provider: provider.clone(),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await
@@ -132,6 +133,7 @@ async fn reembed_is_idempotent(pool: PgPool) {
             batch_size: 2,
             embedding_provider: provider.clone(),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await

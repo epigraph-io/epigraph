@@ -314,6 +314,9 @@ WALKERS = {
     # No retired OAuth scope literal in any crate's src outside the two
     # RETIRED_SCOPES lists (backlog 7b2e8e26).
     "crates/epigraph-api/tests/retired_scopes.rs": ("crates/*/src/*",),
+    # The one repository file it reads is named in full; it lists a temporary
+    # directory only.
+    "crates/epigraph-cli/tests/atlas_nightly.rs": (),
     # Every `<name>.timer` named under crates/*/src must have its unit file in
     # deploy/systemd/, which it also walks (backlog 21be383b).
     "crates/epigraph-cli/tests/maintenance_units.rs": ("crates/*/src/*", "deploy/systemd/*"),
@@ -339,8 +342,12 @@ WALKERS = {
     # Every member's manifest: crates/ and tests/engine-integration.
     "crates/epigraph-core/tests/workspace_layout.rs": ("crates/*/Cargo.toml", "tests/*/Cargo.toml"),
     "crates/epigraph-crypto/tests/entity_signing_sites.rs": ("crates/*/src/*",),
-    # Every read of agent identity columns in every crate's src.
-    "crates/epigraph-db/tests/agent_name_disclosure_lint.rs": ("crates/*/src/*",),
+    # Every read of agent identity columns in every crate's src, and every write
+    # of `agents.properties` there and in the migrations.
+    "crates/epigraph-db/tests/agent_name_disclosure_lint.rs": (
+        "crates/*/src/*",
+        "migrations/*",
+    ),
     # No crate's src may name the session setting migration 440 retired.
     "crates/epigraph-db/tests/borrow_is_only_the_record.rs": ("crates/*/src/*",),
     # Every older undo script, against the order 475-undo.sql states.
@@ -349,6 +356,8 @@ WALKERS = {
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/elevated_access.rs": ("migrations/*",),
+    # Every undo script, for one that takes away what migration 538 uses.
+    "crates/epigraph-db/tests/event_log_row_security_538.rs": ("docs/runbooks/*-undo.sql",),
     # Every production source that could call the content-lineage hull.
     # It also reads tools/, not declared: no other test reads the Python there,
     # so such a change runs no shard. A call there is caught by a full run.
@@ -382,6 +391,13 @@ WALKERS = {
     # (four crates' src, 47576915).
     "crates/epigraph-db/tests/rust_source/mod.rs": ("crates/*.rs", "tests/*.rs"),
     "crates/epigraph-db/tests/schema_contract.rs": (),
+    # Every source file that handles the matcher's words about a claim.
+    "crates/epigraph-db/tests/matcher_text_of_sealed_claims.rs": (
+        "crates/*/src/*",
+        "services/*/src/*",
+        "scripts/*",
+        "experiments/*",
+    ),
     # Every vector writer in every crate's src.
     "crates/epigraph-db/tests/sealed_vector_writer_ratchet.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/system_agent_single_resolver.rs": ("crates/*/src/*",),

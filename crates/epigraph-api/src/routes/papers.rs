@@ -292,8 +292,9 @@ pub struct PaginatedPaperResponse {
 /// Registers a PUBLIC paper under the canonical document key
 /// (`epigraph_db::repos::paper::canonical_document_key`), or returns the
 /// existing public row of that document found under any spelling of the key,
-/// filling title/journal only where the stored value is NULL (an existing
-/// value is never overwritten; backlog 62ce37ca). A team's or agent's private
+/// filling title/journal only where the stored value is NULL and the caller
+/// writes the paper's owner group (an existing value is never overwritten;
+/// backlog 62ce37ca). The answer gives the row as it is stored. A team's or agent's private
 /// copy of the document (a non-public ingest's row, migration 246) is neither
 /// returned nor touched. An empty DOI, or a placeholder such as `"unknown"`,
 /// also behind a resolver prefix or with a trailing `/` (`doi:unknown`,

@@ -401,7 +401,7 @@ impl ElevationCeremony {
     /// # Errors
     /// `DbError::QueryFailed` if the call fails (for instance on a database
     /// without migration 125; the caller degrades that to "not elevated").
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, elv))]
     pub async fn live(
         conn: &mut sqlx::PgConnection,
         elv: Option<Uuid>,
@@ -424,7 +424,7 @@ impl ElevationCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the call fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, session))]
     pub async fn end(
         conn: &mut sqlx::PgConnection,
         session: Uuid,

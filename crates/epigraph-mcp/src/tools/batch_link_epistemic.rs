@@ -446,6 +446,16 @@ pub async fn batch_link_epistemic(
     EdgeRepository::lock_link_facts(&mut tx, &facts)
         .await
         .map_err(internal_error)?;
+    // Then the pairs of the symmetric rows, also before any target's row: a row
+    // that finds its link stored asks under its pair's lock whether the fact is
+    // counted already.
+    let pairs: Vec<(Uuid, Uuid, &str)> = links
+        .iter()
+        .map(|link| (link.source_id, link.target_id, link.relationship.as_str()))
+        .collect();
+    EdgeRepository::lock_symmetric_pairs_conn(&mut tx, &pairs)
+        .await
+        .map_err(internal_error)?;
     for v in write_order(&links).into_iter().map(|i| &valid[i]) {
         // `per_edge` writes each row in its own SAVEPOINT so a refused row
         // rolls back alone. `all_or_nothing` writes on the transaction itself:

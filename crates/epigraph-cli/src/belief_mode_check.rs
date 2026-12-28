@@ -147,6 +147,8 @@ pub fn check_writing_run(
 /// The refusal text; the caller prints it and exits with
 /// [`MODE_CHECK_REFUSED_EXIT`].
 pub async fn enforce(bin: &str, intent: RunIntent, allow_skew: bool) -> Result<(), String> {
+    // `--allow-mode-skew` does not lift this: which mode was meant is unknown.
+    epigraph_engine::belief_modes::check_unicode().map_err(|e| format!("{bin}: {e}"))?;
     // Every run reports a typo'd flag of its own, dry runs included: a CLI bin
     // may install no log subscriber, so stderr is where the operator sees it.
     let unrecognised = epigraph_engine::belief_modes::unrecognised();

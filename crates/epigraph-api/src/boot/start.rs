@@ -278,11 +278,9 @@ pub async fn boot(extensions: Vec<RouterExtension>) -> Result<(Router, BootHandl
     // request-signing middleware (`middleware::require_signature`) was deleted;
     // transport authentication is OAuth2 Bearer, unconditionally.
     //
-    // The operator-facing env var name is deliberately unchanged.
-    let require_packet_signatures = std::env::var("EPIGRAPH_REQUIRE_SIGNATURES")
-        .ok()
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+    // The operator-facing env var name is deliberately unchanged
+    // (EPIGRAPH_REQUIRE_SIGNATURES, read by the gates).
+    let require_packet_signatures = env.require_packet_signatures;
     // Public HTTPS base URL this API is reachable at externally (no trailing
     // slash), used to build OAuth discovery documents and consent/redirect
     // links. Defaults to localhost for local dev/CI (read by the gates).
@@ -328,7 +326,8 @@ pub async fn boot(extensions: Vec<RouterExtension>) -> Result<(Router, BootHandl
     // provider that owns `claims.embedding` may, the rule the
     // `embedding_generation` job handler in the `drain_jobs` timer (D9)
     // already applies. A non-owning provider still serves query embedding.
-    let (embedding_service, provider_kind) = crate::embedding_restore::embedding_service_from_env();
+    let (embedding_service, provider_kind) =
+        crate::embedding_restore::embedding_service_from_env().map_err(BootRefusal::NotUnicode)?;
     if !provider_kind.may_restore_claim_embeddings() {
         tracing::warn!(
             provider = provider_kind.as_str(),
@@ -390,9 +389,12 @@ pub async fn boot(extensions: Vec<RouterExtension>) -> Result<(Router, BootHandl
     .map_err(BootRefusal::EdgeSigner)?;
     let edge_signer = crate::edge_signer::boot(
         scoped.inner(),
-        std::env::var(crate::edge_signer::ENV_KEY_FILE)
-            .ok()
-            .as_deref(),
+        crate::unicode_value(
+            crate::edge_signer::ENV_KEY_FILE,
+            std::env::var_os(crate::edge_signer::ENV_KEY_FILE),
+        )
+        .map_err(BootRefusal::NotUnicode)?
+        .as_deref(),
         expected_signer,
         crate::edge_signer::BorrowedSigner::from_env_value(
             std::env::var(crate::edge_signer::ENV_ALLOW_BORROWED_SIGNER)

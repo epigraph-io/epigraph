@@ -799,13 +799,18 @@ async fn objects(pool: &PgPool) -> (String, Vec<String>, Vec<String>, Vec<String
 
 /// `docs/runbooks/450-undo.sql` puts 260's body back and drops what 450 added,
 /// twice over; recorded declarations stay, and 450 re-applies. It is refused
-/// while 470, whose triggers rely on 450's guard, is applied.
+/// while 470, whose triggers rely on 450's guard, is applied, and while 538 is
+/// (`event_log_row_security_538.rs`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
     let w = world(&pool).await;
     let c = fixture::seed_group_claim(&pool, w.a, w.g, "private to G").await;
     let edge = declare(&pool, (c, w.p), w.g, None).await.expect("declare");
     let undo = repo_file("docs/runbooks/450-undo.sql");
+    sqlx::raw_sql(&repo_file("docs/runbooks/538-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("538's undo");
     let mut conn = pool.acquire().await.expect("acquire");
     let e = sqlx::raw_sql(&undo)
         .execute(&mut *conn)

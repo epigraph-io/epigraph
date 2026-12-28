@@ -20,6 +20,10 @@
 -- Also the two names in `docs/runbooks/079-undo.sql`, where `NO FORCE` on a
 -- table that is not FORCEd is a no-op.
 --
+-- ORDER: before `125-undo.sql`, `250-undo.sql`, `450-undo.sql`, `499-undo.sql`
+-- and `530-undo.sql`. Each takes away something 538 uses, and each is refused
+-- while 538 is applied.
+--
 -- Refuses (55000, nothing changed) when either table carries a policy that is
 -- not 538's: undo the later migration first.
 --

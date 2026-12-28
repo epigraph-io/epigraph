@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{bail, Context};
 use epigraph_atlas::atlas_flow::weigh_leaf_edges;
 use epigraph_atlas_contract::{
-    is_relationship_name, ClaimNode, Edge, LeafLevel, Node, NodeKind, PlainNode, MAX_LEAF_EDGES,
-    MAX_RELATIONSHIP_CHARS,
+    agent_label, is_relationship_name, ClaimNode, Edge, LeafLevel, Node, NodeKind, PlainNode,
+    MAX_LEAF_EDGES, MAX_RELATIONSHIP_CHARS,
 };
 use epigraph_db::repos::atlas_flow::FlowInputs;
 use epigraph_db::repos::atlas_leaf::{
@@ -34,12 +34,6 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::atlas_meaning::docs::claim_label;
-
-/// The label of an agent with no display name.
-#[must_use]
-pub fn agent_fallback(id: Uuid) -> String {
-    format!("Agent {}", &id.simple().to_string()[..8])
-}
 
 /// The label of an evidence row the label read did not return.
 pub const EVIDENCE_FALLBACK: &str = "Evidence";
@@ -132,9 +126,7 @@ pub fn fill_leaf(
             }),
             LeafNodeKind::Agent => Node::Agent(PlainNode {
                 id: n.id,
-                label: agents
-                    .get(&n.id)
-                    .map_or_else(|| agent_fallback(n.id), |s| claim_label(s)),
+                label: agent_label(n.id, agents.get(&n.id).map(String::as_str)),
                 x: 0.0,
                 y: 0.0,
             }),
@@ -365,7 +357,9 @@ mod tests {
     #[test]
     fn labels_are_never_empty_and_never_longer_than_the_contract_allows() {
         let a = Uuid::from_u128(0xabcd_ef01_0000_4000_8000_0000_0000_0001);
-        assert_eq!(agent_fallback(a), "Agent abcdef01");
+        assert_eq!(agent_label(a, None), "Agent abcdef01");
+        assert_eq!(agent_label(a, Some(" \n")), "Agent abcdef01");
+        assert_eq!(agent_label(a, Some("A\nName")), "A Name");
         let long = "word ".repeat(100);
         assert!(claim_label(&long).chars().count() <= epigraph_atlas_contract::MAX_LABEL_CHARS);
         assert_eq!(claim_label("  a\n b  "), "a b");
@@ -418,7 +412,7 @@ mod tests {
         );
         assert!(leaf.nodes.iter().all(|n| match n {
             Node::Claim(c) => c.label == "the claim",
-            Node::Agent(a) => a.label == agent_fallback(ag),
+            Node::Agent(a) => a.label == agent_label(ag, None),
             Node::Evidence(e) => e.label == EVIDENCE_FALLBACK,
         }));
         epigraph_atlas_contract::LevelDocument::Leaf(leaf)

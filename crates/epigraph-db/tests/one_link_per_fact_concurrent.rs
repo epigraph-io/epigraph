@@ -307,6 +307,41 @@ async fn a_batch_locks_its_links_in_one_order(pool: PgPool) {
     }
 }
 
+/// Storing a symmetric link and giving its reverse a belief entry are under one
+/// lock: `lock_link_facts` and `lock_symmetric_pairs_conn` name it alike, so the
+/// entry's writer waits for the create, and a writer that has it from the create
+/// takes no second one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_symmetric_links_create_and_its_reverses_entry_share_a_lock(pool: PgPool) {
+    let (a, b) = claims(&pool).await;
+    for (stored, again) in [
+        ("contradicts", "CONTRADICTS"),
+        ("corroborates", "corroborates"),
+        ("alternative_of", "alternative_of"),
+    ] {
+        let mut one = pool.begin().await.expect("begin");
+        EdgeRepository::lock_link_facts(&mut one, &[(a, b, stored)])
+            .await
+            .expect("the create's lock");
+        assert_eq!(link_locks(&mut one).await, 1, "{stored}: the create's");
+        EdgeRepository::lock_symmetric_pairs_conn(&mut one, &[(b, a, again)])
+            .await
+            .expect("the entry's lock, held already");
+        assert_eq!(link_locks(&mut one).await, 1, "{stored}");
+        let entry = async {
+            let mut two = pool.begin().await.expect("begin");
+            EdgeRepository::lock_symmetric_pairs_conn(&mut two, &[(b, a, again)])
+                .await
+                .expect("the entry's lock");
+            two.rollback().await.expect("roll back");
+        };
+        tokio::pin!(entry);
+        blocks(&pool, stored, entry.as_mut()).await;
+        one.rollback().await.expect("roll back");
+        entry.await;
+    }
+}
+
 /// How many links' own locks `conn` holds.
 async fn link_locks(conn: &mut PgConnection) -> i64 {
     sqlx::query_scalar(

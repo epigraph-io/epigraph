@@ -13,11 +13,17 @@ use uuid::Uuid;
 
 const UP: &str = include_str!("../../../migrations/499_events_written_xact.sql");
 const UNDO: &str = include_str!("../../../docs/runbooks/499-undo.sql");
+/// `list_after` reads its bounds from 538's definer, which reads the column:
+/// 538 goes before 499's undo and comes back after 499.
+const UP_538: &str = include_str!("../../../migrations/538_event_log_row_security.sql");
+const UNDO_538: &str = include_str!("../../../docs/runbooks/538-undo.sql");
 
 async fn apply_448(pool: &PgPool) {
-    let mut tx = pool.begin().await.expect("begin");
-    sqlx::raw_sql(UP).execute(&mut *tx).await.expect("499");
-    tx.commit().await.expect("commit 499");
+    for (name, file) in [("499", UP), ("538", UP_538)] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(file).execute(&mut *tx).await.expect(name);
+        tx.commit().await.expect("commit");
+    }
 }
 
 async fn event(pool: &PgPool, actor: Uuid, n: i32) -> Uuid {
@@ -84,6 +90,7 @@ async fn relfilenode(pool: &PgPool) -> i64 {
 /// migration adds.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
+    pool.execute(UNDO_538).await.expect("538-undo");
     pool.execute(UNDO).await.expect("499-undo");
     let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-upgrade").await;
     // Ids fall as `graph_version` rises, so id order cannot pass for it.
@@ -111,6 +118,7 @@ async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
     let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
     assert_eq!(log(&pool, &viewer, 7).await, expected);
 
+    pool.execute(UNDO_538).await.expect("538-undo");
     for _ in 0..2 {
         pool.execute(UNDO).await.expect("499-undo");
     }
@@ -125,7 +133,7 @@ async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
     .expect("count");
     assert_eq!(left, 0, "the undo left the column or its index");
 
-    // The logical-restore repair: undo, then 499 again. One block, same order.
+    // The logical-restore repair of 499-undo's header. One block, same order.
     apply_448(&pool).await;
     assert_eq!(log(&pool, &viewer, 7).await, expected);
 }
@@ -269,6 +277,66 @@ async fn a_page_stops_at_the_scan_budget_and_its_cursor_skips_nothing(pool: PgPo
     // A page that is full has not caught up, whatever is left.
     let full = page(&pool, &viewer, 2, EventAfter::Start).await;
     assert_eq!((full.events.len(), full.caught_up), (2, false));
+}
+
+/// A page that ends at the scan budget stays below a transaction that is still
+/// open, however many later events have committed: the event it writes is served
+/// when it commits, not passed over.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_scan_budget_does_not_pass_an_open_transaction(pool: PgPool) {
+    let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-open").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let mut open = pool.begin().await.expect("begin");
+    let late = EventRepository::insert_on(
+        &mut *open,
+        "evlog.t",
+        Some(agent),
+        &serde_json::json!({ "late": true }),
+    )
+    .await
+    .expect("insert");
+    let mine: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
+        .fetch_one(&mut *open)
+        .await
+        .expect("xid");
+    // Committed at once, in a later transaction, and more than one budget.
+    sqlx::query(
+        "INSERT INTO events (event_type, actor_id, payload, graph_version) \
+         SELECT 'evlog.other', $1, '{}', nextval('events_graph_version_seq') \
+           FROM generate_series(1, $2)",
+    )
+    .bind(agent)
+    .bind(EventRepository::LOG_SCAN_BUDGET + 10)
+    .execute(&pool)
+    .await
+    .expect("seed");
+
+    let first = page(&pool, &viewer, 10, EventAfter::Start).await;
+    let at_open: EventAfter = format!("e1.{mine}.0.{}", Uuid::nil().simple())
+        .parse()
+        .expect("token");
+    let EventAfter::Cursor(at_open) = at_open else {
+        panic!("a cursor token")
+    };
+    assert!(first.events.is_empty(), "{first:?}");
+    assert!(
+        first.next_cursor < at_open,
+        "the cursor passed the open transaction {mine}: {first:?}"
+    );
+
+    open.commit().await.expect("commit");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut after = EventAfter::Cursor(first.next_cursor);
+    loop {
+        let p = page(&pool, &viewer, 10, after).await;
+        if !p.events.is_empty() {
+            assert_eq!(p.events.iter().map(|e| e.id).collect::<Vec<_>>(), [late]);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never served: {p:?}");
+        after = EventAfter::Cursor(p.next_cursor);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// The refusal starts exactly AT the horizon: an event of the transaction

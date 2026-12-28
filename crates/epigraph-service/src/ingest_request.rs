@@ -399,9 +399,7 @@ impl PreparedIngest {
         use tracing::Instrument;
         let answer = queued_response(
             &self.doi,
-            self.stored_title
-                .as_deref()
-                .unwrap_or(&self.extraction.source.title),
+            self.stored_title.as_deref(),
             self.paper_id,
             self.atomicity.clone(),
             &self.copies,
@@ -580,7 +578,7 @@ fn extraction_atomicity(extraction: &DocumentExtraction) -> Option<serde_json::V
 /// The answer of a queued (`wait: false`) document ingest.
 fn queued_response(
     doi: &str,
-    title: &str,
+    title: Option<&str>,
     paper_id: Uuid,
     atomicity: Option<serde_json::Value>,
     copies: &[DocumentCopy],
@@ -594,7 +592,10 @@ fn queued_response(
          landed by query_paper's claim_count rising, not with check_already_ingested (over HTTP, \
          GET /api/v1/ingest/already-ingested), which is already true after \
          ingest_document_spine (POST /api/v1/ingest/document/spine) or any earlier ingest of this document. \
-         `title` is the title the papers row holds, which an earlier ingest may have set.",
+         `title` is the title the papers row holds, which an earlier ingest may have set, or \
+         the one this ingest gives it. An ingest changes no field of a paper that belongs to a \
+         group you do not write: `title` is null when such a paper has none, and a \
+         `source_digest` it does not record stays unrecorded (query_paper shows it).",
     );
     if is_synthetic_key(doi) {
         note.push_str(
@@ -771,15 +772,17 @@ mod tests {
     fn ingest_atomicity_is_added_to_the_response_body() {
         let body = queued_response(
             "10.1/b42",
-            "t",
+            Some("t"),
             Uuid::nil(),
             Some(serde_json::json!({"compound_atoms": 1})),
             &[],
         );
         assert_eq!(body["atomicity"]["compound_atoms"], 1);
         assert_eq!(body["status"], "queued");
-        assert!(queued_response("10.1/b42", "t", Uuid::nil(), None, &[])
-            .get("atomicity")
-            .is_none());
+        assert!(
+            queued_response("10.1/b42", Some("t"), Uuid::nil(), None, &[])
+                .get("atomicity")
+                .is_none()
+        );
     }
 }

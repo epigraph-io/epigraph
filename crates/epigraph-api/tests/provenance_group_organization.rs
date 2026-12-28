@@ -276,8 +276,8 @@ async fn each_group_and_the_public_have_their_own_organization_node(pool: PgPool
     assert_eq!((scope, name.as_str()), (None, ORG_NODE));
     assert_eq!(
         key,
-        did_key::keypair_from_name(ORG_NODE).public_key().to_vec(),
-        "the public node keeps the key its name derives"
+        did_key::group_organization_key(ORG).to_vec(),
+        "the public node is stored under the organization's own key"
     );
     assert_eq!(seen(&state, stranger, public_org).await, [true; 3]);
     assert!(events(&state, stranger)
@@ -401,4 +401,177 @@ async fn concurrent_requests_for_new_organizations_all_succeed(pool: PgPool) {
             .await
             .expect("nodes");
     assert_eq!(nodes, (2 * ROUNDS * ORGS) as i64, "one node a name");
+}
+
+/// Public organizations whose names differ in any letter are two nodes, each
+/// under its own name, and each is found again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn public_organizations_of_different_names_are_different_nodes(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (human, own) = viewer_fixture::seed_human_operator(&pool, "org-names-human").await;
+    operated_author(&pool, human, "Idony Farrant").await;
+    let claim = public_claim_owned_by(&pool, human, own).await;
+    let mut nodes = Vec::new();
+    for (name, stored) in [
+        (
+            "\u{5317}\u{4eac}\u{5927}\u{5b66}",
+            "org:\u{5317}\u{4eac}\u{5927}\u{5b66}",
+        ),
+        (
+            "\u{4eac}\u{90fd}\u{5927}\u{5b66}",
+            "org:\u{4eac}\u{90fd}\u{5927}\u{5b66}",
+        ),
+        ("M\u{fc}ller Labs", "org:m\u{fc}ller_labs"),
+        ("M\u{f6}ller Labs", "org:m\u{f6}ller_labs"),
+        ("Mller Labs", "org:mller_labs"),
+    ] {
+        let (node, created) = affiliate(&state, human, claim, "Idony Farrant", name).await;
+        assert!(created, "{name}: a node of its own");
+        let second = public_claim_owned_by(&pool, human, own).await;
+        assert_eq!(
+            affiliate(&state, human, second, "Idony Farrant", name).await,
+            (node, false),
+            "{name}: found again"
+        );
+        let shown: String = sqlx::query_scalar("SELECT display_name FROM agents WHERE id = $1")
+            .bind(node)
+            .fetch_one(&pool)
+            .await
+            .expect("name");
+        assert_eq!(shown, stored);
+        nodes.push(node);
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    assert_eq!(nodes.len(), 5);
+}
+
+/// The holder of the key derived from `org:<name>`, where such nodes used to be
+/// stored, is the organization only as an identifier labelled so, of this name.
+/// Nor is a row somebody registered under the organization's own key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_organization_is_the_node_stored_for_that_name(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (human, own) = viewer_fixture::seed_human_operator(&pool, "org-held-human").await;
+    operated_author(&pool, human, "Idony Farrant").await;
+    // An organization of its own for each case.
+    let org = &["organization"][..];
+    let ror = Some("042nb2s44");
+    let orcid = Some("0000-0002-1825-0097");
+    for (n, (own_key, same_name, kind, labels, ror, orcid, taken)) in [
+        (false, true, "seed-derived", org, None, None, true),
+        (false, false, "seed-derived", org, None, None, false),
+        (false, true, "ed25519", org, None, None, false),
+        (false, true, "seed-derived", &["person"], None, None, false),
+        (
+            false,
+            true,
+            "seed-derived",
+            &["organization", "x"],
+            None,
+            None,
+            false,
+        ),
+        (false, true, "seed-derived", org, ror, None, false),
+        (false, true, "seed-derived", org, None, orcid, false),
+        (true, true, "ed25519", org, None, None, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let org_name = format!("{ORG} {n}");
+        let node = format!("{ORG_NODE}_{n}");
+        let key = if own_key {
+            did_key::group_organization_key(&org_name)
+        } else {
+            did_key::keypair_from_name(&node).public_key()
+        };
+        let name = if same_name { &node } else { "org:another" };
+        let held: Uuid = sqlx::query_scalar(
+            "INSERT INTO agents (public_key, display_name, key_kind, labels, ror_id, orcid) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        )
+        .bind(key.as_slice())
+        .bind(name)
+        .bind(kind)
+        .bind(labels)
+        .bind(ror)
+        .bind(orcid)
+        .fetch_one(&pool)
+        .await
+        .expect("a holder");
+        let claim = public_claim_owned_by(&pool, human, own).await;
+        let (org, created) = affiliate(&state, human, claim, "Idony Farrant", &org_name).await;
+        assert_eq!(
+            (org == held, created),
+            (taken, !taken),
+            "{name} {kind} {labels:?} {ror:?} {orcid:?}"
+        );
+    }
+}
+
+/// An organization whose own key a row of somebody else's holds is one node all
+/// the same: every later claim, and requests at one time, name the node made
+/// for it first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_organization_whose_key_is_held_is_one_node(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (human, own) = viewer_fixture::seed_human_operator(&pool, "org-one-human").await;
+    operated_author(&pool, human, "Idony Farrant").await;
+    let hold = |org_name: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO agents (public_key, display_name, key_kind, labels) \
+                 VALUES ($1, $2, 'ed25519', ARRAY['organization']) RETURNING id",
+            )
+            .bind(did_key::group_organization_key(&org_name).as_slice())
+            .bind(format!("holder of {org_name}"))
+            .fetch_one(&pool)
+            .await
+            .expect("a holder")
+        }
+    };
+
+    let org_name = format!("{ORG} in turn");
+    let held = hold(org_name.clone()).await;
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        let claim = public_claim_owned_by(&pool, human, own).await;
+        nodes.push(affiliate(&state, human, claim, "Idony Farrant", &org_name).await);
+    }
+    let first = nodes[0].0;
+    assert_ne!(first, held);
+    assert_eq!(
+        nodes,
+        [
+            (first, true),
+            (first, false),
+            (first, false),
+            (first, false)
+        ]
+    );
+    // Another organization is not that node, whatever holds its key.
+    let other = format!("{ORG} other");
+    hold(other.clone()).await;
+    let claim = public_claim_owned_by(&pool, human, own).await;
+    let (node, created) = affiliate(&state, human, claim, "Idony Farrant", &other).await;
+    assert!(created && node != first);
+
+    for round in 0..5 {
+        let org_name = format!("{ORG} at once {round}");
+        hold(org_name.clone()).await;
+        let mut claims = Vec::new();
+        for _ in 0..3 {
+            claims.push(public_claim_owned_by(&pool, human, own).await);
+        }
+        let (a, b, c) = tokio::join!(
+            affiliate(&state, human, claims[0], "Idony Farrant", &org_name),
+            affiliate(&state, human, claims[1], "Idony Farrant", &org_name),
+            affiliate(&state, human, claims[2], "Idony Farrant", &org_name),
+        );
+        assert_eq!([b.0, c.0], [a.0, a.0], "round {round}");
+        let created = [a.1, b.1, c.1].into_iter().filter(|c| *c).count();
+        assert_eq!(created, 1, "round {round}");
+    }
 }
