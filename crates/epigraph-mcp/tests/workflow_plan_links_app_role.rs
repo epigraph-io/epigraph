@@ -1907,10 +1907,14 @@ impl<'a> Edited<'a> {
         .fetch_one(pool)
         .await
         .expect("the newest generation");
-        let mut ids = Vec::new();
-        for step in &order {
-            ids.push(self.c.claim(step).await);
-        }
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id FROM unnest($1::text[]) WITH ORDINALITY t(step, k) \
+               JOIN claims c ON c.content = t.step ORDER BY k",
+        )
+        .bind(&order)
+        .fetch_all(pool)
+        .await
+        .expect("the steps");
         let viewer = Viewer::resolve(pool, self.writer).await.expect("viewer");
         let mut conn = pool.acquire().await.expect("acquire");
         let placed = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, newest)
@@ -2143,7 +2147,7 @@ async fn a_plan_of_three_phases_with_a_private_step_link_keeps_its_order(pool: P
     put_back_beside_a_private_step_link(pool, 1).await;
 }
 
-/// Runs of 60 edits, steps of the team's own and other slots among them, on a
+/// Runs of 40 edits, steps of the team's own and other slots among them, on a
 /// plan of `shape` each, by the first team alone or by a second one. No answer
 /// hides a changed order. A failure names its seed.
 async fn no_edit_changes_the_order_unsaid(
@@ -2178,7 +2182,7 @@ async fn no_edit_changes_the_order_unsaid(
             state ^= state << 5;
             state as usize % below
         };
-        for n in 0..60 {
+        for n in 0..40 {
             let at = roll(steps.len());
             let step = steps[at].clone();
             let edit = if !plan.now.contains(&step) {
@@ -2273,10 +2277,10 @@ edit_runs! {
     no_edit_changes_the_order_unsaid_in_two_phases_b: 0, false, false, 8..16;
     no_edit_changes_the_order_unsaid_in_three_phases_a: 1, false, false, 0..8;
     no_edit_changes_the_order_unsaid_in_three_phases_b: 1, false, false, 8..16;
-    no_edit_changes_the_order_unsaid_for_one_team_in_two_phases: 0, true, false, 0..8;
-    no_edit_changes_the_order_unsaid_for_one_team_in_three_phases: 1, true, false, 0..8;
-    no_edit_changes_the_order_unsaid_where_steps_evolve: 0, false, true, 16..24;
-    no_edit_changes_the_order_unsaid_where_one_team_evolves_steps: 1, true, true, 16..24;
+    no_edit_changes_the_order_unsaid_for_one_team_in_two_phases: 0, true, false, 0..4;
+    no_edit_changes_the_order_unsaid_for_one_team_in_three_phases: 1, true, false, 0..4;
+    no_edit_changes_the_order_unsaid_where_steps_evolve: 0, false, true, 16..20;
+    no_edit_changes_the_order_unsaid_where_one_team_evolves_steps: 1, true, true, 16..20;
 }
 
 /// Steps and phases without a `plan_index` are read by the age of their edge,

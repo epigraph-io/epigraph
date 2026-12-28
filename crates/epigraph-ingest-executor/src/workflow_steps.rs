@@ -1348,6 +1348,34 @@ mod tests {
         assert_eq!(plan_placement(true, &plan(Some(u32::MAX), true)), None);
     }
 
+    /// A step put back takes an ordinal it had in the plan, the last retired
+    /// first, only where that ordinal is free and lies between its neighbours'.
+    #[test]
+    fn a_step_put_back_takes_its_old_index_only_at_its_old_place() {
+        let v = ids(4);
+        let plan = |all_public| PlanEdges {
+            // The third step is unindexed; an operation holds index 5.
+            by_target: [
+                (v[0], Some(2)),
+                (v[1], Some(7)),
+                (v[2], None),
+                (v[3], Some(5)),
+            ]
+            .into(),
+            max_index: Some(7),
+            all_public,
+        };
+        let at = |had: &[i64], position| restored_placement(had, position, &v[..3], &plan(true));
+        assert_eq!(at(&[4], 1), Some(4));
+        assert_eq!(at(&[6, 4], 1), Some(6), "the last retired first");
+        assert_eq!(at(&[4], 0), None, "above the step after it");
+        assert_eq!(at(&[4], 2), None, "below a step before it");
+        assert_eq!(at(&[5], 1), None, "taken");
+        assert_eq!(at(&[5, 4], 1), Some(4), "taken, then free");
+        assert_eq!(at(&[], 1), None);
+        assert_eq!(restored_placement(&[4], 1, &v[..3], &plan(false)), None);
+    }
+
     fn ids(n: u128) -> Vec<Uuid> {
         (1..=n).map(Uuid::from_u128).collect()
     }
