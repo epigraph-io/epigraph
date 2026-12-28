@@ -56,6 +56,9 @@ use uuid::Uuid;
 
 /// A word only the refused text carries.
 const WORD: &str = "tribromide";
+/// What a retry is told that finds the claim sealed, or unsealed, since.
+const CHECK_FIRST: &str = "check the claim first (list_claim_bbas): the claim may have been \
+                           sealed or unsealed in between";
 /// The claims' authored truth: not 0.5, where the truth-value seed is vacuous.
 const TRUTH: f64 = 0.7;
 
@@ -511,7 +514,8 @@ fn assert_repeat(err: &McpError, filed: &Value, what: &str) {
     assert_eq!(data["rule"], "submission_id_already_recorded", "{what}");
     assert!(filed.is_string(), "{what}: {filed}");
     assert_eq!(&data["mass_function_id"], filed, "{what}: {err:?}");
-    let next = "A new observation takes a new submission_id";
+    let next = "Your first call was recorded and counted; do not send it again. Use a new \
+                submission_id only for a different observation";
     assert!(err.message.contains(next), "{what}: {err:?}");
 }
 
@@ -747,6 +751,7 @@ async fn no_text_reaches_a_sealed_claim(pool: PgPool) {
             for part in [
                 format!("Send it again without {field}: ").as_str(),
                 "evidence_type, supports, strength and a submission_id (a UUID) are enough",
+                CHECK_FIRST,
             ] {
                 assert!(err.message.contains(part), "{field}: {err:?}");
             }
@@ -965,6 +970,7 @@ async fn an_open_claim_still_needs_evidence_data(pool: PgPool) {
             .expect_err("no text on an open claim");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
         assert!(err.message.contains("evidence_data is required"), "{err:?}");
+        assert!(err.message.contains(CHECK_FIRST), "{err:?}");
         assert_eq!(
             (belief(&pool, w.open).await, rows(&pool, w.open).await),
             before

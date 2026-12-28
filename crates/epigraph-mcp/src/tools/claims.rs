@@ -1831,7 +1831,7 @@ pub async fn update_with_evidence(
         if !has_evidence_data {
             return Err(invalid_params(format!(
                 "evidence_data is required: claim {claim_id} is not sealed, and only a sealed \
-                 claim takes evidence without text; nothing was written"
+                 claim takes evidence without text; nothing was written. {CHECK_BEFORE_A_RETRY}"
             )));
         }
         ds_auto::EvidenceSource::Row(evidence.id.as_uuid())
@@ -2811,6 +2811,13 @@ fn evidence_data_already_on_claim(claim_id: Uuid) -> McpError {
 /// The `data.rule` of [`submission_already_recorded`].
 pub const SUBMISSION_ID_ALREADY_RECORDED_RULE: &str = "submission_id_already_recorded";
 
+/// Said by the two refusals a retry meets when the claim was sealed or unsealed
+/// since the first call: an open claim knows a repeat by its text and a sealed
+/// one by its `submission_id`, and neither sees the other's record.
+const CHECK_BEFORE_A_RETRY: &str = "If this is a retry of a call whose answer you did not get, \
+     check the claim first (list_claim_bbas): the claim may have been sealed or unsealed in \
+     between, and evidence already recorded would then count twice";
+
 /// The caller's `submission_id` for evidence on a sealed claim. Its value is
 /// never repeated: a UUID's bytes are the caller's own.
 fn submission_id_of(claim_id: Uuid, given: Option<&str>) -> Result<Uuid, McpError> {
@@ -2840,7 +2847,8 @@ fn submission_already_recorded(
         claim_id,
         format!(
             "claim {claim_id} already holds the evidence sent with this submission_id, as BBA \
-             {}{}; nothing was written. A new observation takes a new submission_id",
+             {}{}; nothing was written. Your first call was recorded and counted; do not send it \
+             again. Use a new submission_id only for a different observation",
             filed.id,
             if filed.retracted {
                 ", which was retracted since"
@@ -2973,7 +2981,7 @@ fn sealed_claim_takes_no_text(claim_id: Uuid, fields: &[&str]) -> McpError {
             "{}: claim {claim_id} is sealed, and evidence on a sealed claim carries no readable \
              text; nothing was written. Send it again without {}: evidence_type, supports, \
              strength and a submission_id (a UUID) are enough, and they move the claim's \
-             truth_value as on a claim that is not sealed",
+             truth_value as on a claim that is not sealed. {CHECK_BEFORE_A_RETRY}",
             epigraph_db::refusal_codes::EVIDENCE_UNDER_SEAL_REFUSED,
             fields.join(", "),
         ),

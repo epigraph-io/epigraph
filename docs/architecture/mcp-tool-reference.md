@@ -1911,6 +1911,11 @@ operator writes it, and under armed agent scopes only with `evidence_write` and
   claim, agent and id is stored. A call without one, or with one that is not a
   UUID, is `INVALID_PARAMS` and writes nothing. On a claim that is not sealed the
   field is ignored.
+- A retry can count twice if the claim was sealed or unsealed between the two
+  calls: an open claim knows a repeat by its `evidence_data`, a sealed one by
+  its `submission_id`. If the answer to a call was lost and its retry is refused
+  with `EVS01` or with "evidence_data is required", look at the claim first
+  (`list_claim_bbas`) and send it again only if the first call is not there.
 - Undo a submission with `retract_bba` on its `mass_function_id`; the reason
   given there is stored readable.
 - On a claim that is not sealed `evidence_data` is required, and a call without
