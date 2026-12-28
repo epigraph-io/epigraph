@@ -1590,6 +1590,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped: `PaperRepository::find_in_scope` (backlog 1b1e16a5): the `papers` row of the
     // ingest's own declared scope, on the walk's stamped transaction before the row is written,
     // so the viewer-threaded other-scope copy read can leave it out; it returns an id, no row.
+    //
+    // write (locks): `lock_links_between_stored`, advisory locks on the plan's links between
+    // claims this walk converged on; it reads nothing.
     (
         "epigraph-service/src/ingest_walk.rs",
         "walk_document",
@@ -1617,6 +1620,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_ingest_executor::record_caller_authorship",
             "ingest_plan_for_scope",
             "label_resolved_claim",
+            "lock_links_between_stored",
             "persist_planned_claim",
             "record_source_digest",
             "resolve_ingest_visibility",

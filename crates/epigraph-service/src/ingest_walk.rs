@@ -2867,6 +2867,7 @@ async fn walk_document(
     // A converged claim that is waiting for review (migration 417) stays a
     // candidate and is never given belief here; it is reported.
     lock_waiting_link_ends(&mut tx, viewer, &plan.edges, &id_map, &converged_ids).await?;
+    lock_links_between_stored(&mut tx, &plan.edges, &id_map, &converged_ids).await?;
     let mut waiting_candidates =
         waiting_candidates_of(&mut tx, viewer, &converged_ids, &[]).await?;
     converged_atoms.retain(|a| {
@@ -3263,6 +3264,49 @@ async fn lock_waiting_link_ends(
     .map(|(_, id)| id)
     .collect();
     EdgeRepository::lock_link_endpoints_shared(conn, &waiting)
+        .await
+        .map_err(internal_error)
+}
+
+/// Before a walk writes the links of `edges`: the link's own lock
+/// (`EdgeRepository::lock_link_facts`) on each one between two claims of
+/// `converged`, to the end of the walk. Another ingest or a link tool may be
+/// storing the same link; the one that comes second then finds it. Nobody else
+/// can link a claim this walk creates before it commits.
+///
+/// All at once and in one order, so that two documents that state the same links
+/// wait for each other here and not at the links' factors, which they write in
+/// their own order. `decomposes_to` is left out: two ingests of one document
+/// wait for each other at its paper's row, and a large one has very many.
+async fn lock_links_between_stored(
+    conn: &mut sqlx::PgConnection,
+    edges: &[epigraph_ingest::common::plan::PlannedEdge],
+    id_map: &HashMap<Uuid, Uuid>,
+    converged: &[Uuid],
+) -> Result<(), ServiceError> {
+    let converged: HashSet<Uuid> = converged.iter().copied().collect();
+    let stored = |planned: &Uuid| {
+        id_map
+            .get(planned)
+            .copied()
+            .filter(|id| converged.contains(id))
+    };
+    let links: Vec<(Uuid, Uuid, &str)> = edges
+        .iter()
+        .filter(|e| {
+            e.source_type == "claim"
+                && e.target_type == "claim"
+                && e.relationship != "decomposes_to"
+        })
+        .filter_map(|e| {
+            Some((
+                stored(&e.source_id)?,
+                stored(&e.target_id)?,
+                e.relationship.as_str(),
+            ))
+        })
+        .collect();
+    EdgeRepository::lock_link_facts(conn, &links)
         .await
         .map_err(internal_error)
 }

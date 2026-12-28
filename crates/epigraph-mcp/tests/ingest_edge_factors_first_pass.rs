@@ -744,6 +744,106 @@ async fn a_lock_conflict_that_does_not_end_stops_the_wiring(pool: PgPool) {
     assert_eq!(factor_mass(&pool, b, c).await, None);
 }
 
+/// `document(tag)` as another paper: its atoms are the same claims.
+fn twin(tag: &str, n: u32, supports: &[(String, String)]) -> DocumentExtraction {
+    let mut json = document_json(tag, supports);
+    json["source"]["title"] = format!("Twin {n} of {tag}").into();
+    json["source"]["doi"] = format!("10.9999/twin-{n}-{tag}").into();
+    json["thesis"] = format!("The thesis of twin {n} of {tag}.").into();
+    json["sections"][0]["paragraphs"][0]["text"] =
+        format!("The paragraph of twin {n} of {tag}.").into();
+    parsed(json)
+}
+
+/// Two documents that state the same links between stored atoms, in opposite
+/// orders, ingested at the same time: each link is stored and counted once, and
+/// neither ingest fails. The second waits before it writes any of them. No lock
+/// is taken for a link of a new atom, nor for the document's own structure.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_documents_that_state_one_link_store_it_once(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    ingest(&server, &viewer, &document("shared", &[])).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_gate() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock_shared(777); RETURN NEW; END $$; \
+         CREATE TRIGGER zz_test_gate AFTER INSERT ON edges FOR EACH ROW \
+         WHEN (NEW.relationship = 'supports' AND NEW.source_type = 'claim') \
+         EXECUTE FUNCTION test_gate()",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the gate");
+    // Sessions that wait for a lock, and links' own locks that are held.
+    let waits = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'), \
+                    (SELECT count(*) FROM pg_locks \
+                      WHERE granted AND locktype = 'advisory' AND objsubid = 2 \
+                        AND database = (SELECT oid FROM pg_database \
+                                         WHERE datname = current_database()) \
+                        AND classid::int8 = \
+                            (hashtext('epigraph.link_fact')::int8 & 4294967295))",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the locks")
+    };
+    let pairs = [('A', 'B'), ('B', 'C'), ('C', 'D')];
+    let reversed = [('C', 'D'), ('B', 'C'), ('A', 'B')];
+    let new = document("unshared", &between_atoms(&pairs));
+    let twins = [
+        twin("shared", 1, &between_atoms(&pairs)),
+        twin("shared", 2, &between_atoms(&reversed)),
+    ];
+    let mut grown = pairs.to_vec();
+    grown.push(('A', 'D'));
+    let grown = document("unshared", &between_atoms(&grown));
+    for (docs, locks) in [(&[new][..], 0), (&[grown][..], 4), (&twins[..], 3)] {
+        let mut gate = pool.begin().await.expect("begin");
+        sqlx::query("SELECT pg_advisory_xact_lock(777)")
+            .execute(&mut *gate)
+            .await
+            .expect("close the gate");
+        let all = futures::future::join_all(docs.iter().map(|d| ingest(&server, &viewer, d)));
+        tokio::pin!(all);
+        let parked = async {
+            loop {
+                let (waiting, held) = waits().await;
+                if waiting == i64::try_from(docs.len()).expect("few") {
+                    return held;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let held = tokio::select! {
+            _ = &mut all => panic!("no ingest met the gate"),
+            held = parked => held,
+        };
+        assert_eq!(held, locks, "the links' locks held");
+        gate.rollback().await.expect("open the gate");
+        for response in all.await {
+            assert_eq!(response["edges_missing_factor"], 0, "{response}");
+        }
+    }
+    let [a, b, c, d] = ids_of(&pool, "shared").await;
+    for (source, target) in [(a, b), (b, c), (c, d)] {
+        // (`edge_between` expects one row)
+        let links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'supports'",
+        )
+        .bind(source)
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("count the links");
+        assert_eq!(links, 1);
+        assert_eq!(wired_once(&pool, source, target).await, (1, 1));
+    }
+}
+
 /// A factor is taken once. When a re-ingest completes a belief that factors
 /// were already taken from, it says how many: those behind the atom or the
 /// edge it wired, and no other.
