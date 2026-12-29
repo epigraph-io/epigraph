@@ -52,6 +52,11 @@ pub struct IngestWorkflowResponse {
     pub claims_skipped_dedup: usize,
     pub executes_edges: usize,
     pub relationships_created: usize,
+    /// The links this call wrote that say what a reviewer rejected: the new
+    /// link, the rejected one (which stays rejected) and their claims. Absent
+    /// when there is none the caller can read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restores_rejected_links: Vec<epigraph_db::RestoredLink>,
     pub already_ingested: bool,
     /// Whether THIS call's row insert created the `workflows` row
     /// (`WorkflowIngestExecutionResult::row_created`). Not part of the
@@ -117,6 +122,7 @@ impl IngestWorkflowResponse {
             claims_skipped_dedup: 0,
             executes_edges: 0,
             relationships_created: 0,
+            restores_rejected_links: Vec::new(),
             already_ingested: false,
             row_created: false,
             embed_opt_out: false,
@@ -576,6 +582,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
         claims_skipped_dedup: result.claims_skipped_dedup,
         executes_edges: result.executes_edges_created,
         relationships_created: result.relationship_edges_created,
+        restores_rejected_links: result.restored_links.clone(),
         already_ingested: result.already_ingested,
         row_created: result.row_created,
         embed_opt_out,
@@ -815,6 +822,7 @@ pub async fn do_ingest_workflow_via_pool(
         claims_skipped_dedup: result.claims_skipped_dedup,
         executes_edges: result.executes_edges_created,
         relationships_created: result.relationship_edges_created,
+        restores_rejected_links: result.restored_links.clone(),
         already_ingested: result.already_ingested,
         row_created: result.row_created,
         // The unstamped fixture records no opt-out and embeds nothing.

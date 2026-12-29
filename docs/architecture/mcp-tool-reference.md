@@ -624,6 +624,12 @@ their `executes` edges take one tenancy.
   is refused and writes nothing. A step has the id derived from its text
   usually, not always: read step ids with `get_workflow_plan`, do not compute
   them.
+- A plan may state a link that a reviewer rejected. The new link is in force,
+  the rejected one stays rejected, and the response lists both in
+  `restores_rejected_links` (`{edge_id, rejected_edge_id, source_id,
+  target_id, relationship}`), as far as you can read the rejected one. The same
+  list is kept as the audit event `workflows.rejected_link_restated`. A link
+  that still waits for review is not listed.
 
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.

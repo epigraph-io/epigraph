@@ -3122,6 +3122,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          session.",
     ),
     (
+        "security_event.rs",
+        "rejected_link_restated",
+        "WRITE of one `security_events` row, attributed to the session principal as 077's \
+         `security_events_append` requires: the links a plan wrote where a reviewer had rejected \
+         the same one, on the ingest's own transaction. There is no read to filter; the links \
+         are the ones that transaction just wrote.",
+    ),
+    (
         "person_team_group.rs",
         "accept_conn",
         "WRITE through migration 263's principal-bound app-callable definer \

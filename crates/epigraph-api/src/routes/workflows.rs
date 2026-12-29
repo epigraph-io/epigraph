@@ -789,8 +789,10 @@ pub async fn store_workflow(
 /// Say in a workflow write's answer where what it created landed
 /// (`visibility`, `owner_group_id`, in the `tenancy` parameter's words) and,
 /// when nothing was declared and it fell back to private, why
-/// (`visibility_note`). Nothing is added when nothing was created. The MCP
-/// twins return the same three fields.
+/// (`visibility_note`). Nothing is added when nothing was created. Then the
+/// links it wrote where a reviewer had rejected the same one
+/// (`restores_rejected_links`), when there are any. The MCP twins return the
+/// same fields.
 #[cfg(feature = "db")]
 fn report_workflow_tenancy(
     body: &mut serde_json::Value,
@@ -802,6 +804,9 @@ fn report_workflow_tenancy(
     }
     if let Some(note) = &result.visibility_note {
         body["visibility_note"] = note.as_str().into();
+    }
+    if !result.restored_links.is_empty() {
+        body["restores_rejected_links"] = serde_json::json!(result.restored_links);
     }
 }
 

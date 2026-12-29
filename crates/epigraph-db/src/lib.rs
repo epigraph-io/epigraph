@@ -140,7 +140,7 @@ pub use repos::{
 };
 pub use repos::{
     candidate_state, CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository,
-    DecidedEdge, LiveTwin, UncommittedRows,
+    DecidedEdge, LiveTwin, RestoredLink, UncommittedRows,
 };
 pub use repos::{
     carries_dedup_identity_key, claim_is_sealed_conn, claim_sealed_code, either_sealed_conn,
