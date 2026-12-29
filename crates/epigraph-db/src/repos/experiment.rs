@@ -34,6 +34,13 @@ pub struct ExperimentResultRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// A public experiment that carries a protocol, and its hypothesis.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct PublishedProtocol {
+    pub experiment_id: Uuid,
+    pub hypothesis_id: Uuid,
+}
+
 pub struct ExperimentRepository;
 
 impl ExperimentRepository {
@@ -103,6 +110,36 @@ impl ExperimentRepository {
         .fetch_all(executor)
         .await?;
         Ok(rows)
+    }
+
+    /// The PUBLIC experiments of `hypothesis_ids` with a protocol (its text or
+    /// its source), among those the viewer reads, at most `limit`, by id. An
+    /// experiment has its hypothesis's visibility (migration 426), so a preview
+    /// asks this after its trial published the hypotheses.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a database failure.
+    pub async fn public_protocols_of<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        hypothesis_ids: &[Uuid],
+        limit: i64,
+    ) -> Result<Vec<PublishedProtocol>, DbError> {
+        let sql = viewer.splice(
+            "SELECT x.id AS experiment_id, x.hypothesis_id FROM experiments x \
+              WHERE x.hypothesis_id = ANY($1) AND x.visibility = 'public' \
+                AND (x.protocol <> '' OR x.protocol_source IS NOT NULL) \
+                    /* {VISIBILITY:x} */ \
+              ORDER BY x.id LIMIT $2",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, PublishedProtocol>(&sql)
+            .bind(hypothesis_ids)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
     }
 
     /// The hypothesis an experiment tests, read through `viewer`: its id and

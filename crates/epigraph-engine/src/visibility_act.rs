@@ -430,8 +430,8 @@ use epigraph_db::repos::claim_role;
 use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::{
     AuthorOutcome, ClaimRepository, DbError, DivergenceRepository, EdgeRepository,
-    EvidenceRepository, HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
-    WorkflowRepository, WorkflowRowOutcome,
+    EvidenceRepository, ExperimentRepository, HypothesisRepository, PublishedProtocol,
+    ScopedBeliefRepository, VisibilityActOutcome, WorkflowRepository, WorkflowRowOutcome,
 };
 pub use epigraph_db::{NarrowOutcome, NarrowRun, NarrowTo};
 use uuid::Uuid;
@@ -2100,8 +2100,13 @@ pub struct PlanEffects {
     /// Evidence rows that stay where they are (pinned private, migration
     /// 110).
     pub evidence_kept: Vec<PlannedEvidence>,
-    /// More than [`MAX_EFFECT_ROWS`] incident edges or evidence rows: the
-    /// lists cover the first of them by id only.
+    /// A publicize only: the experiments whose protocol becomes public with
+    /// their hypothesis, among those the caller reads. A protocol is text of
+    /// its own, which may restate claims that stay private.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub protocols_published: Vec<PublishedProtocol>,
+    /// More than [`MAX_EFFECT_ROWS`] incident edges, evidence rows or
+    /// protocols: the lists cover the first of them by id only.
     pub truncated: bool,
     /// Saved revisions of the planned claims, among those the caller reads,
     /// that would stay in their group, so the new audience could not open
@@ -2175,6 +2180,21 @@ pub struct ActReport {
     /// A dry run whose act would go ahead; `false` when it would be refused
     /// or has nothing to move, and after an act.
     would_act: bool,
+    /// Whether the act is a publicize.
+    publishes: bool,
+}
+
+/// The parts of a publicize preview's next step, whichever apply.
+macro_rules! publish_step {
+    (protocols) => {
+        "Publishing also publishes the protocols of the experiments in \
+         plan.effects.protocols_published. A protocol may restate claims that stay private: \
+         read each one first. "
+    };
+    () => {
+        "Everyone will be able to read what is published, its earlier values included, not only \
+         the current text. To go ahead, make the same call with dry_run: false."
+    };
 }
 
 impl ActReport {
@@ -2199,7 +2219,20 @@ impl ActReport {
             return None;
         }
         let workflow = self.plan.as_ref().is_some_and(|p| p.workflow.is_some());
-        Some(if self.would_act && workflow {
+        let protocols = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.effects.as_ref())
+            .is_some_and(|e| !e.protocols_published.is_empty());
+        Some(if self.would_act && self.publishes && protocols {
+            concat!(
+                "Nothing was changed: this is a preview. ",
+                publish_step!(protocols),
+                publish_step!()
+            )
+        } else if self.would_act && self.publishes {
+            concat!("Nothing was changed: this is a preview. ", publish_step!())
+        } else if self.would_act && workflow {
             "Nothing was changed: this is a preview. Before sharing with a team, know that it \
              will be able to read the earlier values of everything shared, not only the \
              current text. A workflow is always shared with the earlier versions of its steps. \
@@ -2312,6 +2345,7 @@ async fn done(
         workflows,
         authors,
         would_act: false,
+        publishes: act == WideningAct::Publicize,
     })
 }
 
@@ -2668,6 +2702,7 @@ pub async fn act(
         }
         return Ok(ActReport {
             would_act,
+            publishes: act == WideningAct::Publicize,
             plan: Some(planned),
             results: Vec::new(),
             undo: None,
@@ -2802,6 +2837,7 @@ async fn trial(
         workflows,
         authors,
         undo_ids,
+        mut protocols,
     } = ran?;
 
     let mut out = PlanEffects {
@@ -2809,9 +2845,13 @@ async fn trial(
         undo: undo_of(act, &undo_ids, &workflows),
         unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&workflows),
         workflows,
-        truncated: edges_before.len() > MAX_EFFECT_ROWS || evidence_before.len() > MAX_EFFECT_ROWS,
+        truncated: edges_before.len() > MAX_EFFECT_ROWS
+            || evidence_before.len() > MAX_EFFECT_ROWS
+            || protocols.len() > MAX_EFFECT_ROWS,
         ..PlanEffects::default()
     };
+    protocols.truncate(MAX_EFFECT_ROWS);
+    out.protocols_published = protocols;
     // Classified on the stored values, THEN stripped of every group id the
     // caller is not in.
     let own = own_groups(viewer);
@@ -2888,6 +2928,7 @@ struct Trial {
     workflows: Vec<WorkflowRowOutcome>,
     authors: Vec<AuthorOutcome>,
     undo_ids: Vec<Uuid>,
+    protocols: Vec<PublishedProtocol>,
 }
 
 /// [`trial`]'s act on `ids` and its reads of `movers` after, inside the
@@ -2911,6 +2952,11 @@ async fn trial_body(
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, movers, true).await?;
     let undo_ids = undo_claims(&mut *conn, viewer, movers, &applied.workflows).await?;
+    let protocols = if act == WideningAct::Publicize {
+        ExperimentRepository::public_protocols_of(&mut *conn, viewer, movers, limit).await?
+    } else {
+        Vec::new()
+    };
     Ok(Trial {
         edges,
         evidence,
@@ -2918,6 +2964,7 @@ async fn trial_body(
         workflows: applied.workflows,
         authors: applied.authors,
         undo_ids,
+        protocols,
     })
 }
 
@@ -2968,6 +3015,7 @@ mod tests {
             workflows: Vec::new(),
             authors: Vec::new(),
             would_act: false,
+            publishes: false,
         };
         let hint = |capped| report(capped).next_step(true).expect("a dry run");
         assert!(hint(true).contains("plan.capped"), "{}", hint(true));
@@ -2988,6 +3036,7 @@ mod tests {
             workflows: Vec::new(),
             authors: Vec::new(),
             would_act: true,
+            publishes: false,
         };
         let text = preview.next_step(true).expect("a dry run");
         for part in [
@@ -3023,6 +3072,7 @@ mod tests {
             workflows: Vec::new(),
             authors: Vec::new(),
             would_act: true,
+            publishes: false,
         };
         let text = preview.next_step(true).expect("a dry run");
         assert!(!text.contains("hull"), "{text}");

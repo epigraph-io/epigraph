@@ -3592,7 +3592,7 @@ pub struct PublicizeClaimsParams {
     pub selection: Option<SelectionParams>,
 
     #[schemars(
-        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, revisions_left_behind, undo), measured by running it and rolling it back. false: do it. Show the person the preview before you send false."
+        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, protocols_published, revisions_left_behind, undo), measured by running it and rolling it back. protocols_published names the experiments whose protocol text becomes public with their hypothesis: read each one first, it may restate claims that stay private. false: do it. Show the person the preview before you send false."
     )]
     #[serde(default)]
     pub dry_run: Option<bool>,

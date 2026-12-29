@@ -609,7 +609,12 @@ claims' edges and evidence, as far as the caller can read them (`plan.effects`):
 `edges_kept` (still requiring every group it required: an edge to a claim that stays behind, a
 declared edge), each with its `before` and `after` tenancy (`after` is `null` for an edge the
 caller can no longer read after the act, reported kept); `evidence_moved` (a count) and
-`evidence_kept` (rows that stay behind, such as evidence pinned private by migration 110). The
+`evidence_kept` (rows that stay behind, such as evidence pinned private by migration 110). A
+publicize's preview also has `protocols_published` (`{experiment_id, hypothesis_id}`) when it
+publishes a hypothesis whose experiments have a protocol: an experiment has its hypothesis's
+visibility (migration 426), and a protocol is text that may restate claims that stay private. It
+names them without their text, and `next_step` asks to read them first. Their results become public
+too. The
 act's own cascade decides all of it, so the report cannot drift from the act. Lists stop at
 5,000 rows each (`truncated`).
 

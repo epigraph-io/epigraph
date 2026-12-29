@@ -651,6 +651,118 @@ async fn a_publicize_selection_stops_at_a_claim_the_caller_does_not_administer(p
     assert_eq!(audited_ids(&rows[0].1), set(&[r, a]), "{rows:?}");
 }
 
+/// The preview of a publicize names each experiment whose protocol becomes
+/// public with its hypothesis, and asks the caller to read it first. An
+/// experiment without a protocol, one of a claim that does not move, and a
+/// share are not such a case.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_preview_names_the_protocols_that_go_with_it(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "protocol-team").await;
+    let (eve, home) = fixture::seed_human_operator(&pool, "sel-protocols").await;
+    add_member(&pool, t, eve, "admin").await;
+    let experiment = |hypothesis: Uuid, protocol: Option<&'static str>, source: bool| {
+        let pool = pool.clone();
+        async move {
+            epigraph_db::ExperimentRepository::create(
+                &pool,
+                hypothesis,
+                eve,
+                None,
+                protocol,
+                source.then(|| serde_json::json!({"steps": 1})).as_ref(),
+            )
+            .await
+            .expect("experiment")
+        }
+    };
+    let hypothesis = claim(&pool, eve, t, "group", "the hypothesis").await;
+    let stays = claim(&pool, eve, t, "group", "another hypothesis").await;
+    let public = claim(&pool, eve, t, "public", "a public hypothesis").await;
+    let text = experiment(hypothesis, Some("restates a private claim"), false).await;
+    let source = experiment(hypothesis, None, true).await;
+    experiment(hypothesis, None, false).await;
+    experiment(hypothesis, Some(""), false).await;
+    experiment(stays, Some("stays"), false).await;
+    experiment(public, Some("public already"), false).await;
+
+    let ask = |claims: Vec<Uuid>, dry_run: bool| {
+        let (pool, s) = (&pool, &s);
+        async move {
+            let v = viewer(pool, eve).await;
+            let params = PublicizeClaimsParams {
+                claim_ids: claims.iter().map(ToString::to_string).collect(),
+                dry_run: Some(dry_run),
+                reason: "a test".to_string(),
+                ..PublicizeClaimsParams::default()
+            };
+            let out = publicize_claims(&s.server, &v, params, Some(&token(eve)))
+                .await
+                .expect("publicize");
+            first_text(&out)
+        }
+    };
+    let named = |body: &serde_json::Value| -> BTreeSet<(String, String)> {
+        body["plan"]["effects"]["protocols_published"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .map(|p| {
+                (
+                    p["experiment_id"].as_str().expect("id").to_string(),
+                    p["hypothesis_id"].as_str().expect("id").to_string(),
+                )
+            })
+            .collect()
+    };
+    let body = ask(vec![hypothesis, public], true).await;
+    assert_eq!(
+        named(&body),
+        BTreeSet::from([
+            (text.to_string(), hypothesis.to_string()),
+            (source.to_string(), hypothesis.to_string()),
+        ]),
+        "{body}"
+    );
+    assert!(
+        !body.to_string().contains("restates a private claim"),
+        "it names them and repeats no text: {body}"
+    );
+    let next = body["next_step"].as_str().expect("next step");
+    assert!(next.contains("plan.effects.protocols_published"), "{next}");
+    let visible = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT id::text, hypothesis_id::text FROM experiments \
+              WHERE visibility = 'public' AND hypothesis_id = $1 \
+                AND (protocol <> '' OR protocol_source IS NOT NULL)",
+        )
+        .bind(hypothesis)
+        .fetch_all(&pool)
+        .await
+        .expect("experiments")
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+    };
+    assert!(visible().await.is_empty(), "a preview publishes nothing");
+
+    let bare = claim(&pool, eve, t, "group", "no experiment").await;
+    let without = ask(vec![bare], true).await;
+    assert!(named(&without).is_empty(), "{without}");
+    let next = without["next_step"].as_str().expect("next step");
+    assert!(!next.contains("protocol"), "{next}");
+    assert!(!next.contains("team"), "a publicize is no share: {next}");
+
+    let own = claim(&pool, eve, home, "group", "a private hypothesis").await;
+    experiment(own, Some("shared, not published"), false).await;
+    let shared = share(&pool, &s, eve, selection(own), t, true)
+        .await
+        .expect("a share's preview");
+    assert!(named(&shared).is_empty(), "{shared}");
+
+    ask(vec![hypothesis, public], false).await;
+    assert_eq!(visible().await, named(&body), "the act does what it said");
+}
+
 /// A dry run names no group the caller is not in (review of 02d9e9a1).
 ///
 /// Carol administers team CT and owns two public claims, P and Q, with an

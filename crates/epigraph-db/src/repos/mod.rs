@@ -300,6 +300,7 @@ pub use evidence::{
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
+    PublishedProtocol,
 };
 pub use external_identity::{
     ClaimImport, EdgeImport, ExternalEdgeImport, ExternalIdMatch, ExternalIdentityRepository,
