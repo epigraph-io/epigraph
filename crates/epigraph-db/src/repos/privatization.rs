@@ -3422,6 +3422,18 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// The lock on `workflows` that writing a row takes, before a step locks anything
+    /// else: `reown-workflows` locks that table against writers first and its links
+    /// after. A row lock does not wait for that command, so a step without this would
+    /// hold links by the time its write does.
+    async fn lock_workflows_for_writes_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query("LOCK TABLE public.workflows IN ROW EXCLUSIVE MODE")
+            .execute(&mut *conn)
+            .await
+            .map(|_| ())
+            .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// Lock the PUBLIC `workflows` rows that execute any of `claim_ids`, in id
     /// order, before the batch locks a claim.
     ///
@@ -3437,6 +3449,7 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
     ) -> Result<(), DbError> {
+        Self::lock_workflows_for_writes_conn(conn).await?;
         sqlx::query(
             "SELECT 1 FROM public.workflows w \
               WHERE w.visibility = 'public' \
@@ -4065,7 +4078,9 @@ impl PrivatizationRepository {
         correlation_id: Option<&str>,
         target_group_id: Uuid,
     ) -> Result<u64, DbError> {
-        // Every row the statement below can put back is one of these.
+        // Every row the statement below can put back is one of these, locked before
+        // their links, as a plan edit locks them.
+        Self::lock_workflows_for_writes_conn(conn).await?;
         let rows: Vec<Uuid> = sqlx::query_scalar(
             r#"
             SELECT w.id FROM public.workflows w
@@ -4081,6 +4096,7 @@ impl PrivatizationRepository {
                                  WHERE e.source_type = 'workflow' AND e.target_type = 'claim'
                                    AND e.relationship = 'executes'))
              ORDER BY w.id
+               FOR UPDATE OF w
             "#,
         )
         .bind(plan_id)

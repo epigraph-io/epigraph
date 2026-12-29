@@ -1948,6 +1948,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "lock_workflows_for_writes_conn",
+        "`LOCK TABLE workflows` in the mode a plan job's own writes take: it reads no row and returns \
+         nothing.",
+    ),
+    (
+        "privatization.rs",
         "lock_public_plans_of_claims_conn",
         "LOCKING READ of `workflows` and `edges` (`SELECT 1 ... ORDER BY w.id FOR UPDATE OF w`), \
          returning nothing: `restrict_plan_items_conn` takes the public plans that execute the \
@@ -2109,6 +2115,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "remeet_conn",
         "The statement of `recompute_boundary_meet_conn` and `give_back_boundary_meet_conn`: \
          same table, same maintenance transaction and the same reason.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "lock_edges_for_writes_conn",
+        "`LOCK TABLE edges` in the mode a plan job's own writes take: it reads no row and returns \
+         nothing.",
     ),
     (
         "plan_kept_link.rs",
