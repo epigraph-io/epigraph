@@ -709,3 +709,59 @@ async fn a_retraction_on_a_sealed_claim_takes_only_a_fixed_reason(pool: PgPool) 
         mass_function::ASSESSMENT_SUPERSEDED_REASON
     );
 }
+
+/// Who may challenge a sealed claim is read from a membership that stands: one
+/// that was revoked opens nothing, neither with its key share nor for the
+/// member who created the group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revoked_membership_does_not_open_a_sealed_claim_to_a_challenge(pool: PgPool) {
+    let (founder, _) = fixture::seed_agent_with_group(&pool, "team-founder").await;
+    let (holder, _) = fixture::seed_agent_with_group(&pool, "team-holder").await;
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_by_agent_id) \
+         VALUES ($1, 'keyed team', 'did:epigraph:test-team:' || $1::text, $2, 'team', $3)",
+    )
+    .bind(team)
+    .bind(team.as_bytes().repeat(2))
+    .bind(founder)
+    .execute(&pool)
+    .await
+    .expect("seed the team");
+    for (agent, share, role) in [
+        (founder, vec![], "admin"),
+        (holder, vec![7_u8; 60], "writer"),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, $3, 0, $4)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(share)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .expect("seed a member");
+    }
+    let claim = fixture::seed_group_claim(&pool, founder, team, "to be sealed").await;
+    let mut tx = pool.begin().await.expect("begin");
+    seal(&mut tx, claim, team).await;
+    for (who, what) in [(holder, "a holder"), (founder, "the founder")] {
+        epigraph_db::refuse_challenge_of_unopened_conn(&mut tx, claim, who)
+            .await
+            .unwrap_or_else(|e| panic!("CONTROL: {what} may challenge: {e}"));
+        let revoked = sqlx::query(
+            "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+        )
+        .bind(team)
+        .bind(who)
+        .execute(&mut *tx)
+        .await
+        .expect("revoke")
+        .rows_affected();
+        assert_eq!(revoked, 1, "{what}");
+        let out = epigraph_db::refuse_challenge_of_unopened_conn(&mut tx, claim, who).await;
+        assert_sealed(out, claim, what);
+    }
+}

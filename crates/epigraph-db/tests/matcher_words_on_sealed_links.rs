@@ -208,27 +208,45 @@ async fn is_an_end(pool: &PgPool, link: Uuid, claim: Uuid) -> bool {
 }
 
 /// The matcher's links about four claims: one whose link stayed, one that was
-/// superseded and one that was merged since, and one that stays open.
+/// superseded and one that was merged since, and one that stays open. The first
+/// claim of a candidate is the lower id: `first` says for the superseded and the
+/// merged claim whether it is that one.
 struct Moved {
     group: Uuid,
     subjects: [Uuid; 3],
-    links: [Uuid; 3],
+    links: Vec<Uuid>,
     open: Uuid,
 }
 
-async fn moved(pool: &PgPool) -> Moved {
+async fn moved(pool: &PgPool, first: bool) -> Moved {
     let (agent, group) = fixture::seed_agent_with_group(pool, "moved").await;
     let mut claims = Vec::new();
     for i in 0..9 {
         claims.push(fixture::seed_group_claim(pool, agent, group, &format!("claim {i}")).await);
     }
+    // Pairs 1-4 and 2-5 are the ones that move; each in the order asked for.
+    for (subject, far) in [(1, 4), (2, 5)] {
+        if (claims[subject] < claims[far]) != first {
+            claims.swap(subject, far);
+        }
+    }
     let [stays, superseded, merged] = [claims[0], claims[1], claims[2]];
-    let links = [
+    let links = vec![
         matched(pool, agent, stays, claims[3]).await,
         matched(pool, agent, superseded, claims[4]).await,
         matched(pool, agent, merged, claims[5]).await,
     ];
     let open = matched(pool, agent, claims[6], claims[7]).await;
+    for subject in [superseded, merged] {
+        let is_first: bool = sqlx::query_scalar(
+            "SELECT claim_a = $1 FROM match_candidates WHERE $1 IN (claim_a, claim_b)",
+        )
+        .bind(subject)
+        .fetch_one(pool)
+        .await
+        .expect("one candidate");
+        assert_eq!(is_first, first, "CONTROL: the side of the candidate");
+    }
     ClaimRepository::supersede(
         pool,
         ClaimId::from_uuid(superseded),
@@ -261,19 +279,28 @@ async fn moved(pool: &PgPool) -> Moved {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_link_that_moved_loses_the_words_about_the_claim_it_was_written_for(pool: PgPool) {
-    let m = moved(&pool).await;
+async fn a_link_that_moved_loses_the_words_about_the_first_claim_of_its_candidate(pool: PgPool) {
+    loses_the_words(&pool, true).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_that_moved_loses_the_words_about_the_second_claim_of_its_candidate(pool: PgPool) {
+    loses_the_words(&pool, false).await;
+}
+
+async fn loses_the_words(pool: &PgPool, first: bool) {
+    let m = moved(pool, first).await;
     let mut conn = pool.acquire().await.expect("acquire");
     for (subject, link) in m.subjects.into_iter().zip(m.links) {
-        assert!(state(&pool, link).await.0, "CONTROL: words until the seal");
+        assert!(state(pool, link).await.0, "CONTROL: words until the seal");
         seal(&mut conn, m.group, subject).await;
         assert_eq!(
-            state(&pool, link).await,
+            state(pool, link).await,
             (false, 0),
             "neither the words nor the attestation made over them"
         );
     }
-    assert_eq!(state(&pool, m.open).await, (true, 3), "about open claims");
+    assert_eq!(state(pool, m.open).await, (true, 3), "about open claims");
 }
 
 fn repo_file(rel: &str) -> String {
@@ -287,7 +314,27 @@ fn repo_file(rel: &str) -> String {
 /// words still on the links.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_565_migration_clears_the_links_of_claims_sealed_before(pool: PgPool) {
-    let m = moved(&pool).await;
+    for first in [true, false] {
+        clears_the_links_of_claims_sealed_before(&pool, first).await;
+    }
+}
+
+async fn clears_the_links_of_claims_sealed_before(pool: &PgPool, first: bool) {
+    let mut m = moved(pool, first).await;
+    // Two more of the first claim's, which name no candidate: only the end says
+    // that they are about it.
+    let far = fixture::seed_agent_with_group(pool, "far").await;
+    for sealed_is_source in [true, false] {
+        let other = fixture::seed_group_claim(pool, far.0, far.1, "an open claim").await;
+        let (a, b) = if sealed_is_source {
+            (m.subjects[0], other)
+        } else {
+            (other, m.subjects[0])
+        };
+        let id = Uuid::new_v4().as_u128();
+        let matcher = written("cross_source_matcher");
+        m.links.push(link(pool, id, a, b, &matcher, false).await);
+    }
     let mut conn = pool.acquire().await.expect("acquire");
     // Hidden from the seal by their `source`, and given it back after.
     let set_source = "UPDATE edges SET properties = jsonb_set(properties, '{source}', $2) \
@@ -295,14 +342,14 @@ async fn the_565_migration_clears_the_links_of_claims_sealed_before(pool: PgPool
     let keep = "SELECT array_agg(signature ORDER BY id) FROM edges WHERE id = ANY($1)";
     let before: Vec<Option<Vec<u8>>> = sqlx::query_scalar(keep)
         .bind(m.links.as_slice())
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .expect("signatures");
     for source in ["hidden", "cross_source_matcher"] {
         sqlx::query(set_source)
             .bind(m.links.as_slice())
             .bind(json!(source))
-            .execute(&pool)
+            .execute(pool)
             .await
             .expect("set the source");
         if source == "hidden" {
@@ -313,7 +360,7 @@ async fn the_565_migration_clears_the_links_of_claims_sealed_before(pool: PgPool
     }
     let after: Vec<Option<Vec<u8>>> = sqlx::query_scalar(keep)
         .bind(m.links.as_slice())
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .expect("signatures");
     assert_eq!(before, after, "CONTROL: the seal left them");
@@ -335,10 +382,32 @@ async fn the_565_migration_clears_the_links_of_claims_sealed_before(pool: PgPool
     assert_eq!(again.rows_affected(), 0, "a second run changes no row");
     tx.commit().await.expect("commit");
     for run in ["565", "the undo"] {
-        for link in m.links {
-            assert_eq!(state(&pool, link).await, (false, 0), "after {run}");
+        for &link in &m.links {
+            assert_eq!(state(pool, link).await, (false, 0), "after {run}");
         }
-        assert_eq!(state(&pool, m.open).await, (true, 3), "after {run}");
-        sqlx::raw_sql(&undo).execute(&pool).await.expect("the undo");
+        assert_eq!(state(pool, m.open).await, (true, 3), "after {run}");
+        sqlx::raw_sql(&undo).execute(pool).await.expect("the undo");
     }
+}
+
+/// 565 refuses a login that row security filters: it would miss links in silence.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_565_migration_refuses_a_login_that_row_security_filters(pool: PgPool) {
+    use sqlx::Connection;
+
+    let m = moved(&pool, true).await;
+    fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let migration = repo_file("migrations/565_matcher_words_on_links_of_sealed_claims.sql");
+    let refused = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        let mut tx = conn.begin().await.expect("begin");
+        let out = sqlx::raw_sql(&migration).execute(&mut *tx).await;
+        tx.rollback().await.expect("roll back");
+        (conn, out)
+    })
+    .await
+    .expect_err("565 refuses");
+    let refused = refused.as_database_error().expect("its own refusal");
+    assert_eq!(refused.code().as_deref(), Some("55000"));
+    assert!(refused.message().starts_with("565: "), "{refused}");
+    assert_eq!(state(&pool, m.links[0]).await, (true, 3), "nothing changed");
 }
