@@ -2740,7 +2740,36 @@ async fn a_workflow_is_published_only_when_it_is_named(pool: PgPool) {
     assert_eq!(finds(&pool, &c.s, carol, name).await, 0);
     assert_eq!(audits(&pool, "workflow.publicized").await.len(), 0);
 
-    // The workflow, by one generation's id, with no claim left to publish.
+    // The workflow, by one generation's id, with no claim left to publish. A
+    // link to a claim the plan does not hold, and one from it, go with it, too.
+    let elsewhere = seed_claim(&pool, "wfp a public claim", 0.5).await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'workflow', $2, 'claim', 'relates_to'), \
+                ($2, 'claim', $1, 'workflow', 'relates_to')",
+    )
+    .bind(gen0)
+    .bind(elsewhere)
+    .execute(&pool)
+    .await
+    .expect("links of the workflow");
+    let links_of_the_rows = || async {
+        sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT id, relationship, visibility::text FROM edges \
+              WHERE (source_type = 'workflow' AND source_id = ANY($1)) \
+                 OR (target_type = 'workflow' AND target_id = ANY($1))",
+        )
+        .bind(&rows[..])
+        .fetch_all(&pool)
+        .await
+        .expect("links")
+    };
+    let private_links: BTreeSet<Uuid> = links_of_the_rows()
+        .await
+        .into_iter()
+        .filter(|l| l.2 == "group")
+        .map(|l| l.0)
+        .collect();
     let before = image(&pool).await;
     let preview = publicize(&pool, &c.s, c.alice, &[], &[gen1], true)
         .await
@@ -2752,6 +2781,14 @@ async fn a_workflow_is_published_only_when_it_is_named(pool: PgPool) {
         next.contains("other people's reports") && next.contains("does not take a published"),
         "{next}"
     );
+    assert!(next.contains("plan.effects.edges_widened"), "{next}");
+    let edge_ids = |list: &str| -> BTreeSet<Uuid> {
+        let list = effects[list].as_array().expect("a list");
+        list.iter()
+            .map(|e| parse_uuid_field(e, "edge_id"))
+            .collect()
+    };
+    let (widened, kept) = (edge_ids("edges_widened"), edge_ids("edges_kept"));
     let first = effects["workflows"]
         .as_array()
         .and_then(|w| w.iter().find(|w| w["workflow_id"] == gen0.to_string()))
@@ -2767,6 +2804,27 @@ async fn a_workflow_is_published_only_when_it_is_named(pool: PgPool) {
         .await
         .expect("publish the workflow");
     assert_eq!(done["changed"], true, "{done}");
+    let after = links_of_the_rows().await;
+    let now_public: BTreeSet<Uuid> = after
+        .iter()
+        .filter(|l| l.2 == "public" && private_links.contains(&l.0))
+        .map(|l| l.0)
+        .collect();
+    assert_eq!(widened, now_public, "the preview lists what became public");
+    let (moved, left) = (now_public.len(), private_links.difference(&now_public));
+    assert_eq!(
+        kept,
+        left.copied().collect(),
+        "and what stays: {moved} moved"
+    );
+    for relationship in ["executes", "variant_of", "relates_to"] {
+        assert!(
+            after
+                .iter()
+                .any(|l| l.1 == relationship && widened.contains(&l.0)),
+            "PRECONDITION: a {relationship} link is among them"
+        );
+    }
     for said in [effects, &done] {
         assert_eq!(said["unreadable_parts_left_out"], false, "{said}");
         for row in rows {
@@ -2990,6 +3048,13 @@ async fn a_generation_the_publisher_cannot_read_stays_unnamed(pool: PgPool) {
     )
     .await;
     let plan = plan_claims(&pool, &[wf], false).await;
+    let preview = publicize(&pool, &c.s, c.alice, &plan, &[wf], true)
+        .await
+        .expect("preview");
+    assert!(
+        !preview.to_string().contains(&hidden.to_string()),
+        "{preview}"
+    );
     let done = publicize(&pool, &c.s, c.alice, &plan, &[wf], false)
         .await
         .expect("publish");

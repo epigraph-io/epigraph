@@ -618,8 +618,12 @@ list names those experiments first, without the text, and `next_step` asks to re
 own cascade decides all of it, so the report cannot drift from the act. Lists stop at
 5,000 rows each (`truncated`).
 
+When a publicize publishes a workflow (`workflow_ids`), the two edge lists also cover the links of
+each generation it publishes, to claims and to other workflows: a link the claims' own publishing
+left in the group is widened there, and a declared link or one to a private operation atom is kept.
+
 The effects name no group the caller is not in. They cover only the claims the act would **move**
-(`publicize` / `share`): an `already_public` claim the plan passes through (as like as not someone
+(`publicize` / `share`) and the workflows it would publish: an `already_public` claim the plan passes through (as like as not someone
 else's) is handed to the act, which leaves it, and is not reported on; with nothing to move there
 is no trial and `effects` is empty. Every stored `owner_group_id` / `co_owner_group_id` outside
 the caller's own groups (its memberships and writable groups; for an elevated session only its

@@ -2055,7 +2055,8 @@ fn moves(outcome: &str) -> bool {
     matches!(outcome, "publicize" | "share")
 }
 
-/// An edge with a planned claim as an endpoint, before and after the act.
+/// An edge of a planned claim, or of a workflow a publicize publishes, before
+/// and after the act.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PlannedEdge {
     /// The edge.
@@ -2095,7 +2096,8 @@ pub struct PlannedEvidence {
 /// 02d9e9a1, the
 /// plan's "edges that widen or stay narrowed, evidence that stays pinned").
 /// The act's own cascade decided it (migration 206's re-meet, 110's pins,
-/// 284's declared edges); the trial is rolled back.
+/// 284's declared edges); the trial is rolled back. When a publicize
+/// publishes workflows, the edges are those of the workflows too.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PlanEffects {
     /// Incident edges the act widens: public after and not before, or no
@@ -2217,8 +2219,8 @@ fn publish_notice(effects: Option<&PlanEffects>) -> String {
     if effects.is_some_and(|e| e.workflows.iter().any(WorkflowRowOutcome::publicized)) {
         said.push_str(
             "It also publishes the workflows marked publicized in plan.effects.workflows: their \
-             names, goals, run records and outcome reports, other people's reports included \
-             (reports_by_others_named). narrow_claims does not take a published workflow back; \
+             names, goals, links (plan.effects.edges_widened), run records and outcome reports, \
+             other people's reports included (reports_by_others_named). narrow_claims does not take a published workflow back; \
              an operator does. ",
         );
     }
@@ -2868,8 +2870,9 @@ fn workflow_is_share_only(act: WideningAct) -> DbError {
 
 /// Run the act on `ids` (the whole plan, exactly what the act would be
 /// handed) inside a savepoint, read the incident edges and the evidence of
-/// `movers` (the planned claims it would move) through the caller's viewer
-/// before and after, and roll the savepoint back whatever happened: the dry
+/// `movers` (the planned claims it would move), and the edges of the workflows
+/// it published, through the caller's viewer in the act's state and in the
+/// state before it, and roll the savepoint back whatever happened: the dry
 /// run's report of what the act would do to them ([`PlanEffects`]), naming
 /// no group the caller is not in, and what the act would do to the authors. An
 /// act that would fail fails the dry run with the same error, with nothing
@@ -2884,10 +2887,6 @@ async fn trial(
     reason: &str,
 ) -> Result<(PlanEffects, Vec<AuthorOutcome>), VisibilityActError> {
     let limit = i64::try_from(MAX_EFFECT_ROWS + 1).unwrap_or(i64::MAX);
-    let edges_before =
-        EdgeRepository::tenancy_incident_to_claims(&mut *conn, viewer, movers, limit).await?;
-    let evidence_before =
-        EvidenceRepository::tenancy_for_claims(&mut *conn, viewer, movers, limit).await?;
     sqlx::query("SAVEPOINT epigraph_visibility_trial")
         .execute(&mut *conn)
         .await
@@ -2914,6 +2913,18 @@ async fn trial(
         undo_ids,
         mut experiments,
     } = ran?;
+    // Read after the rollback, which is the state before the act: only the
+    // act says which workflows it publishes.
+    let edges_before = EdgeRepository::tenancy_incident_to(
+        &mut *conn,
+        viewer,
+        movers,
+        &published(&workflows),
+        limit,
+    )
+    .await?;
+    let evidence_before =
+        EvidenceRepository::tenancy_for_claims(&mut *conn, viewer, movers, limit).await?;
 
     let mut out = PlanEffects {
         revisions_left_behind,
@@ -2995,6 +3006,12 @@ fn widens(before: &StoredTenancy, after: &StoredTenancy) -> bool {
     !required(before).is_subset(&required(after))
 }
 
+/// The workflows a publicize published.
+fn published(workflows: &[WorkflowRowOutcome]) -> Vec<Uuid> {
+    let rows = workflows.iter().filter(|w| w.publicized());
+    rows.map(|w| w.workflow_id).collect()
+}
+
 /// What [`trial_body`] read after the act.
 struct Trial {
     edges: Vec<epigraph_db::IncidentEdgeTenancy>,
@@ -3020,8 +3037,9 @@ async fn trial_body(
     limit: i64,
 ) -> Result<Trial, VisibilityActError> {
     let applied = apply(&mut *conn, viewer, act, ids, workflow, reason).await?;
+    let rows = published(&applied.workflows);
     let edges =
-        EdgeRepository::tenancy_incident_to_claims(&mut *conn, viewer, movers, limit).await?;
+        EdgeRepository::tenancy_incident_to(&mut *conn, viewer, movers, &rows, limit).await?;
     let evidence =
         EvidenceRepository::tenancy_for_claims(&mut *conn, viewer, movers, limit).await?;
     let revisions_left_behind =

@@ -428,7 +428,7 @@ pub struct SourcedEdgeBba {
 }
 
 /// One edge's endpoints and stored tenancy, as
-/// [`EdgeRepository::tenancy_incident_to_claims`] reads it.
+/// [`EdgeRepository::tenancy_incident_to`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct IncidentEdgeTenancy {
     /// The edge.
@@ -3765,35 +3765,43 @@ impl EdgeRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Every edge `viewer` can read with a claim of `claim_ids` as an
-    /// endpoint, with its stored tenancy, ordered by id, at most `limit`
-    /// rows. A widening act's dry run reads it before and after a trial of the
-    /// act it rolls back (`epigraph_engine::visibility_act`, backlog
-    /// 02d9e9a1), to report which edges the act widens and which it leaves.
+    /// Every edge `viewer` can read, both of its ends included, with a claim of
+    /// `claim_ids` or a workflow of `workflow_ids` as an endpoint, with its
+    /// stored tenancy, ordered by id, at most `limit` rows. A widening act's
+    /// dry run reads it before and after a trial of the act it rolls back
+    /// (`epigraph_engine::visibility_act`, backlog 02d9e9a1), to report which
+    /// edges the act widens and which it leaves.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer, claim_ids))]
-    pub async fn tenancy_incident_to_claims<'e, E: sqlx::PgExecutor<'e>>(
+    #[instrument(skip(executor, viewer, claim_ids, workflow_ids))]
+    pub async fn tenancy_incident_to<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_ids: &[Uuid],
+        workflow_ids: &[Uuid],
         limit: i64,
     ) -> Result<Vec<IncidentEdgeTenancy>, DbError> {
         let sql = viewer.splice(
-            "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                    e.relationship, e.visibility::text AS visibility, e.owner_group_id, \
-                    e.co_owner_group_id \
-               FROM edges e \
-              WHERE ((e.source_type = 'claim' AND e.source_id = ANY($1::uuid[])) \
-                  OR (e.target_type = 'claim' AND e.target_id = ANY($1::uuid[]))) \
-                /* {EDGE_VISIBILITY:e} */ \
-              ORDER BY e.id \
-              LIMIT $2",
-            3,
+            &format!(
+                "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                        e.relationship, e.visibility::text AS visibility, e.owner_group_id, \
+                        e.co_owner_group_id \
+                   FROM edges e \
+                  WHERE ((e.source_type = 'claim' AND e.source_id = ANY($1::uuid[])) \
+                      OR (e.target_type = 'claim' AND e.target_id = ANY($1::uuid[])) \
+                      OR (e.source_type = 'workflow' AND e.source_id = ANY($2::uuid[])) \
+                      OR (e.target_type = 'workflow' AND e.target_id = ANY($2::uuid[]))) \
+                    /* {{EDGE_VISIBILITY:e}} */{ends} \
+                  ORDER BY e.id \
+                  LIMIT $3",
+                ends = ends_readable(viewer)
+            ),
+            4,
         );
         let mut q = sqlx::query_as::<_, IncidentEdgeTenancy>(&sql)
             .bind(claim_ids)
+            .bind(workflow_ids)
             .bind(limit);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
