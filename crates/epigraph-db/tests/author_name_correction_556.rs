@@ -461,6 +461,33 @@ async fn a_name_that_is_no_name_is_refused(pool: PgPool) {
         refuse(format!("{hidden}Cato Rennick"), "why".into()).await;
         refuse(format!("Cato Rennick{hidden}"), "why".into()).await;
     }
+    // A blank of a block that no name uses, alone and inside; a selector on a
+    // space; and a joiner or a separator beside the place that needs it: two in
+    // a row, before a Latin letter, after another letter, at a word's end.
+    for name in [
+        "\u{1d159}",
+        "\u{16fe4}",
+        "\u{13441}",
+        "Cato\u{1d159}Rennick",
+        "Cato\u{16fe4}Rennick",
+        "Cato\u{13441}Rennick",
+        "Cato\u{3000}\u{fe00}Rennick",
+        "\u{9a4}\u{9cd}\u{200d}\u{200d}",
+        "\u{9a4}\u{9cd}\u{200d}\u{200d}\u{9b0}",
+        "\u{d28}\u{d4d}\u{200d}\u{200d}\u{d30}",
+        "\u{995}\u{9cd}\u{200d}",
+        "\u{9a4}\u{9cd}\u{200c}",
+        "\u{647}\u{200c}\u{200c}",
+        "\u{647}\u{200c}Cato",
+        "\u{647}\u{200d}",
+        "\u{645}\u{200c}",
+        "\u{182a}\u{180e}",
+        "\u{182a}\u{180e}\u{180e}\u{1820}",
+        "\u{182a}\u{180e}Cato",
+        "Cato\u{180e}\u{1820}",
+    ] {
+        refuse(name.into(), "why".into()).await;
+    }
     // An organization's name, however it is led in.
     for name in [
         "org:Cato",
@@ -516,6 +543,15 @@ async fn a_name_that_is_no_name_is_refused(pool: PgPool) {
         "\u{dc1}\u{dca}\u{200d}\u{dbb}\u{dd3}",
         "\u{d30}\u{d3e}\u{d1c}\u{d28}\u{d4d}\u{200d}",
         "\u{845b}\u{e0100}\u{57ce}",
+        // Bengali with the old khanda ta, at the end and before a space.
+        "\u{9b6}\u{9b0}\u{9a4}\u{9cd}\u{200d}",
+        "\u{9b6}\u{9b0}\u{9a4}\u{9cd}\u{200d} \u{9b0}\u{9be}\u{9df}",
+        // Kurdish heh, at the end, before a space and before a comma.
+        "\u{698}\u{6cc}\u{646}\u{647}\u{200c}",
+        "\u{698}\u{6cc}\u{646}\u{647}\u{200c} \u{645}\u{647}\u{200c}, \u{645}",
+        // Mongolian with the vowel separator, a selector before it too.
+        "\u{1830}\u{1820}\u{1837}\u{180e}\u{1820}",
+        "\u{1830}\u{1820}\u{182d}\u{180b}\u{180e}\u{1820}",
     ] {
         let done = correct_as(&pool, Some(adm), author, name, "why")
             .await

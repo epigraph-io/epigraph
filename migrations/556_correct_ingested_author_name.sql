@@ -38,10 +38,15 @@
 -- no filler or blank. An invisible character that a script needs stays where it
 -- needs it, and only there:
 --   * U+200C and U+200D between two letters or signs of an Arabic-family, Indic,
---     South-East Asian or Mongolian script, and U+200D after a Malayalam virama
---     (the older spelling of a chillu letter, also at a word's end);
---   * a variation selector after a Han ideograph, and a Mongolian one after a
---     Mongolian letter.
+--     South-East Asian or Mongolian script; also at a word's end one U+200D
+--     after a Malayalam virama (the older spelling of a chillu letter) or after
+--     Bengali ta and virama (the older khanda ta), and one U+200C after heh
+--     (Kurdish);
+--   * a variation selector after a Han ideograph, a Mongolian one after a
+--     Mongolian letter, and U+180E between two Mongolian letters.
+-- Three whole blocks no name is written with are refused, since each holds a
+-- blank: U+13430 (Egyptian controls), U+16FE0 (ideographic symbols) and U+1D100
+-- (music). Other rare blanks are not looked for one by one.
 -- A name that starts with `org:`, in full-width letters too, is refused: that is
 -- how an organization's record is named.
 -- The reason has 1 to 2000 characters, none of them a control or bidi character
@@ -82,12 +87,14 @@ DECLARE
     v_old       text;
     -- Spaces, the ones `\s` does not know in every locale too.
     c_space     CONSTANT text := '\s\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000';
-    -- What shows nothing and is no space.
+    -- What shows nothing and is no space. Three ranges are whole
+    -- blocks that no name is written with, and that hold a blank: U+13430
+    -- (Egyptian controls), U+16FE0 (ideographic symbols), U+1D100 (music).
     c_unseen    CONSTANT text := '\u0001-\u0008\u000e-\u001f\u007f-\u0084\u0086-\u009f\u00ad'
         '\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5'
         '\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f'
-        '\ufeff\uffa0\ufff0-\ufffc\U000110bd\U000110cd\U00013430-\U0001343f'
-        '\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff';
+        '\ufeff\uffa0\ufff0-\ufffc\U000110bd\U000110cd\U00013430-\U0001345f'
+        '\U00016fe0-\U00016fff\U0001bca0-\U0001bca3\U0001d100-\U0001d1ff\U000e0000-\U000e0fff';
     -- Marks that sit on another character.
     c_marks     CONSTANT text := '\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f';
     -- The scripts whose letters are joined or kept apart by U+200D and U+200C.
@@ -135,14 +142,21 @@ BEGIN
     v_new := pg_catalog.regexp_replace(
         p_name, '^[' || c_space || ']+|[' || c_space || ']+$', '', 'g');
     -- The name without the invisible characters its script needs.
-    v_plain := pg_catalog.regexp_replace(v_new, '\u0d4d\u200d', chr(3405), 'g');
+    -- One joiner after a Malayalam virama or an old Bengali khanda ta, and one
+    -- after a Kurdish heh that ends a word.
+    v_plain := pg_catalog.regexp_replace(
+        v_new, '(\u0d4d|\u09a4\u09cd)\u200d(?![\u200c\u200d])', '\1', 'g');
+    v_plain := pg_catalog.regexp_replace(
+        v_plain, '(\u0647)\u200c(?=$|[' || c_space || '!-/:-@])', '\1', 'g');
     v_plain := pg_catalog.regexp_replace(
         v_plain, '([' || c_joining || '])[\u200c\u200d](?=[' || c_joining || '])', '\1', 'g');
     v_plain := pg_catalog.regexp_replace(
-        v_plain, '([\u2e80-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\ufe00-\ufe0f\U000e0100-\U000e01ef]',
+        v_plain, '([\u2e80-\u2fff\u3001-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\ufe00-\ufe0f\U000e0100-\U000e01ef]',
         '\1', 'g');
     v_plain := pg_catalog.regexp_replace(
         v_plain, '([\u1820-\u18aa])[\u180b-\u180d\u180f]', '\1', 'g');
+    v_plain := pg_catalog.regexp_replace(
+        v_plain, '([\u1820-\u18aa])\u180e(?=[\u1820-\u18aa])', '\1', 'g');
     IF pg_catalog.length(v_new) > 255
        OR v_plain ~ ('[' || c_unseen || '\t\n\v\f\r\u0085\u2028\u2029]')
        OR pg_catalog.regexp_replace(v_plain, '[' || c_space || c_marks || ']+', '', 'g') = ''
