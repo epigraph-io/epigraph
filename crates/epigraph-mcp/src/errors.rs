@@ -452,9 +452,7 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 /// entry left nothing, and the entries that landed are reported beside it.
 ///
 /// Not here: a tool whose wiring is best-effort and answers success without it
-/// (`link_epistemic`, `batch_link_epistemic`, `decide_match_candidate`,
-/// `ingest_workflow`), and one that attaches no row on the caller's behalf
-/// (`supersede_claim`, `mark_duplicate`).
+/// (`decide_match_candidate`, `ingest_workflow`), and [`LINK_TOOLS`].
 pub const ATTACH_TOOLS: &[&str] = &[
     "batch_submit_claims",
     "challenge_claim",
@@ -472,17 +470,36 @@ pub const ATTACH_TOOLS: &[&str] = &[
     "update_with_evidence",
 ];
 
+/// The tools that write a link, or retire a claim in favour of another or undo that: the
+/// database locks the claims, and a workflow, such a write names (migration
+/// 544), so an act on one of them can end it. Each answers a failure only for
+/// what it does before its one commit. What follows (the cascade of
+/// `mark_duplicate`, `unmark_duplicate` and `supersede_claim`) never ends the call, and a belief that
+/// is not wired is said in the answer, not here. An entry of
+/// `batch_link_epistemic` in mode `per_edge` is answered in its own row, in the
+/// same words.
+pub const LINK_TOOLS: &[&str] = &[
+    "batch_link_epistemic",
+    "link_alternative",
+    "link_epistemic",
+    "link_hierarchical",
+    "mark_duplicate",
+    "supersede_claim",
+    "unmark_duplicate",
+];
+
 /// `e` as `tool` answers it when its cause was a lost lock conflict: the
 /// retryable refusal the publish and share tools answer
 /// ([`epigraph_db::LOCK_CONFLICT_RETRY`], kind `conflict`, code
-/// `lock_conflict`) for one of [`ATTACH_TOOLS`], and the fault it is, without
-/// the private note, for any other tool. Every other error is returned as it came.
+/// `lock_conflict`) for one of [`ATTACH_TOOLS`] and [`LINK_TOOLS`], and the fault
+/// it is, without the private note, for any other tool. Every other error is
+/// returned as it came.
 pub fn lock_conflict_answer(tool: &str, mut e: McpError) -> McpError {
     let noted = match e.data.as_mut() {
         Some(serde_json::Value::Object(map)) => map.remove(LOCK_CONFLICT_NOTE).is_some(),
         _ => false,
     };
-    if noted && ATTACH_TOOLS.contains(&tool) {
+    if noted && (ATTACH_TOOLS.contains(&tool) || LINK_TOOLS.contains(&tool)) {
         return refused(
             epigraph_db::errors::RefusalKind::State,
             epigraph_db::LOCK_CONFLICT_RETRY,
@@ -1702,7 +1719,7 @@ mod tests {
     /// the caller's input, through either mapper.
     #[test]
     fn a_check_violation_with_a_listed_code_reaches_the_caller() {
-        for code in ["TEN07", "TEN09", "TEN10"] {
+        for code in ["TEN07", "TEN09", "TEN10", "TEN12"] {
             let text = format!("{code}: epigraph tenancy: the edge names a third group");
             for map in [
                 db_caller_error as fn(epigraph_db::DbError) -> McpError,

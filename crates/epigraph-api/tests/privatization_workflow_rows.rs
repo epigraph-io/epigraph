@@ -803,7 +803,8 @@ async fn waits_in<T>(pool: &PgPool, statement: &str, task: &tokio::task::JoinHan
     while std::time::Instant::now() < deadline {
         let waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+              WHERE datname = current_database() \
+                AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep') \
                 AND strpos(query, $1) > 0)",
         )
         .bind(statement)
@@ -863,8 +864,8 @@ async fn evolve_step(
 /// and the evolve succeeds.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_apply_batch_and_an_evolve_of_its_plan_wait_for_each_other(pool: PgPool) {
-    const PLANS: &str = "FROM public.workflows w";
-    const CLAIMS: &str = "ORDER BY c.id FOR NO KEY UPDATE OF c";
+    const PLANS: &str = "epigraph_lock_workflows_for_audience_change";
+    const CLAIMS: &str = "epigraph_lock_claims_for_audience_change";
     let world = fx::World::seed(&pool).await;
     let scoped = fx::scoped(&pool).await;
     for batch_first in [true, false] {

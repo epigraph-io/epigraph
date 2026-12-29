@@ -1641,6 +1641,14 @@ async fn the_470_undo_restores_450_and_470_re_applies(pool: PgPool) {
         .await
         .expect("RESET ALL");
     drop(conn);
+    // What the batch below calls since 545.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.epigraph_lock_claims_for_audience_change(uuid[], uuid[]) \
+         RETURNS void LANGUAGE sql AS 'SELECT NULL::void'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the later lock function");
     let at_450 = objects(&pool).await;
     let up = repo_file("migrations/470_declared_edge_hold.sql");
     let apply = |sql: String| {
@@ -1715,7 +1723,17 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_554 = repo_file("docs/runbooks/554-undo.sql");
     let undo_516 = repo_file("docs/runbooks/516-undo.sql");
     let undo_503 = repo_file("docs/runbooks/503-undo.sql");
-    // 517 re-states functions of 503, 476 and 406, so its undo runs first.
+    // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's.
+    for later in [
+        repo_file("docs/runbooks/545-undo.sql"),
+        repo_file("docs/runbooks/544-undo.sql"),
+    ] {
+        sqlx::raw_sql(&later)
+            .execute(&pool)
+            .await
+            .expect("the undos of 545 and 544");
+    }
+    // 517 re-states functions of 503, 476 and 406, so its undo runs next.
     sqlx::raw_sql(&repo_file("docs/runbooks/517-undo.sql"))
         .execute(&pool)
         .await

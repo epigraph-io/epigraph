@@ -3283,17 +3283,21 @@ impl PrivatizationRepository {
     /// Lock `claim_ids`' rows in ascending id order, before a multi-claim
     /// write takes them in its planner's order (backlog d1818fd0).
     ///
-    /// Migration 206's `epigraph_publicize_claims` and
-    /// `epigraph_share_claims_with_team` lock their claims `ORDER BY c.id FOR
-    /// NO KEY UPDATE`. An `UPDATE … WHERE c.id = ANY(…)` or `UPDATE … FROM
+    /// `epigraph_publicize_claims` and `epigraph_share_claims_with_team` lock
+    /// their claims in id order. An `UPDATE … WHERE c.id = ANY(…)` or `UPDATE … FROM
     /// unnest(…)` locks in whatever order its plan visits the rows (heap order
     /// under a sequential or bitmap scan, the array's order under a nested
     /// loop), so the same two claims taken in opposite orders by such a write
     /// and a publicize deadlock and Postgres aborts one with `40P01`. Taking
     /// every lock here first, in the publicize's order, makes the two wait for
-    /// each other instead. `FOR NO KEY UPDATE` is the mode the write's own
-    /// UPDATE takes, so this adds no new kind of lock and blocks nothing the
-    /// write would not; it only moves the waits to the start, in id order.
+    /// each other instead.
+    ///
+    /// Through migration 545's lock function, as those acts do: `FOR UPDATE`,
+    /// because the batch waits for the open links to these claims anyway (544),
+    /// and in short turns, so that a writer of such links which needs one of the
+    /// claims is never ended as a deadlock's victim. Without all of them after
+    /// the session's `lock_timeout`, or 5 s when that is longer or unset, it fails
+    /// (`VIS04`, 40001) and nothing was changed.
     ///
     /// The caller's row security applies (a locking read is filtered by the
     /// UPDATE policies), so a row this cannot lock is one the write cannot
@@ -3302,15 +3306,12 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "SELECT 1 FROM public.claims c WHERE c.id = ANY($1) \
-              ORDER BY c.id FOR NO KEY UPDATE OF c",
-        )
-        .bind(claim_ids)
-        .execute(&mut *conn)
-        .await
-        .map(|_| ())
-        .map_err(|source| DbError::QueryFailed { source })
+        sqlx::query("SELECT public.epigraph_lock_claims_for_audience_change($1, $1)")
+            .bind(claim_ids)
+            .execute(&mut *conn)
+            .await
+            .map(|_| ())
+            .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// Lock the PUBLIC `workflows` rows that execute any of `claim_ids`, in id
@@ -3321,28 +3322,30 @@ impl PrivatizationRepository {
     /// batch writes both too: the claims, then the rows
     /// [`Self::restrict_plan_workflows_conn`] moves. Taking the rows here first
     /// gives every one of them the same order, so a plan edit and a batch wait
-    /// for each other and neither is ended as a deadlock. Only a public row can
+    /// for each other and neither is ended as a deadlock. As a share locks them
+    /// (migration 545), against the links being written to them too, and for no
+    /// longer than it asks for the claims. Only a public row can
     /// be moved by the batch, so only those are locked; the later statement
     /// still decides, on the state after the claims moved, which of them move.
     async fn lock_public_plans_of_claims_conn(
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "SELECT 1 FROM public.workflows w \
+        let plans: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT w.id FROM public.workflows w \
               WHERE w.visibility = 'public' \
                 AND EXISTS (SELECT 1 FROM public.edges e \
                              WHERE e.source_id = w.id \
                                AND e.source_type = 'workflow' AND e.target_type = 'claim' \
                                AND e.relationship = 'executes' \
                                AND e.target_id = ANY($1)) \
-              ORDER BY w.id FOR UPDATE OF w",
+              ORDER BY w.id",
         )
         .bind(claim_ids)
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
-        .map(|_| ())
-        .map_err(|source| DbError::QueryFailed { source })
+        .map_err(|source| DbError::QueryFailed { source })?;
+        crate::WorkflowRepository::lock_rows_for_audience_change(conn, &plans).await
     }
 
     /// `restrict`: move a batch of claims into the target group.
@@ -3951,6 +3954,31 @@ impl PrivatizationRepository {
         correlation_id: Option<&str>,
         target_group_id: Uuid,
     ) -> Result<u64, DbError> {
+        // Every row the statement below may lock, first and in short turns: its
+        // `FOR UPDATE` would wait for one writer of a link after another.
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT w.id FROM public.workflows w
+             WHERE w.visibility = 'group' AND w.owner_group_id = $2
+               AND (w.id IN (SELECT a.entity_id FROM public.privatization_audit a
+                              WHERE a.plan_id = $1 AND a.kind = 'workflow'
+                                AND a.action = 'item.apply')
+                    OR w.id IN (SELECT e.source_id
+                                  FROM public.edges e
+                                  JOIN public.privatization_plan_items i
+                                    ON i.plan_id = $1 AND i.kind = 'claim'
+                                   AND i.entity_id = e.target_id AND i.state = 'reverted'
+                                 WHERE e.source_type = 'workflow' AND e.target_type = 'claim'
+                                   AND e.relationship = 'executes'))
+             ORDER BY w.id
+            "#,
+        )
+        .bind(plan_id)
+        .bind(target_group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        crate::WorkflowRepository::lock_rows_for_audience_change(&mut *conn, &rows).await?;
         let restored: Vec<Uuid> = sqlx::query_scalar(
             r#"
             WITH own AS (

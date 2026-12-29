@@ -1963,7 +1963,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "privatization.rs",
         "lock_claims_in_id_order_conn",
-        "LOCKING READ of `claims` (`SELECT 1 ... ORDER BY c.id FOR NO KEY UPDATE`), returning \
+        "LOCKING READ of `claims` (545's `epigraph_lock_claims_for_audience_change`), returning \
          nothing: the id-order pre-lock `seal_claims_conn`, `unseal_claims_conn`, \
          `restrict_claims_conn` and `restore_claims_conn` take before their own writes (backlog \
          d1818fd0). It takes no `Viewer` for those writes' reason: it must lock exactly the rows \
@@ -1973,7 +1973,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "privatization.rs",
         "lock_public_plans_of_claims_conn",
-        "LOCKING READ of `workflows` and `edges` (`SELECT 1 ... ORDER BY w.id FOR UPDATE OF w`), \
+        "READ of `workflows` and `edges` ids, then the rows' lock through 545's \
+         `epigraph_lock_workflows_for_audience_change`, \
          returning nothing: `restrict_plan_items_conn` takes the public plans that execute the \
          batch's claims before the claims, the order every plan edit takes them in. No `Viewer`, \
          for `lock_claims_in_id_order_conn`'s reason: it must reach every row \
@@ -3030,6 +3031,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          stamp.",
     ),
     (
+        "claim_visibility.rs",
+        "note_links_before_take_back_conn",
+        "READ of link ids through 545's definer `epigraph_links_before_take_back` on a STAMPED \
+         transaction, returning nothing: the definer keeps them, hashed, for the take-back that \
+         follows on the same transaction, and reads only at ends the session's own groups read.",
+    ),
+    (
         "workflow_visibility.rs",
         "share_rows_conn",
         "WRITE through 524's definer `epigraph_share_workflow_rows` on a STAMPED transaction: \
@@ -3272,6 +3280,59 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_claims_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the mark, its un-mark and the \
+         supersession cascade: `FOR KEY SHARE` on the claims at the ends of the links about to \
+         move, before the first link row. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_around_conn",
+        "WRITE-PATH LOCK (backlog wave e9): the locks of `lock_claims_of_retirement_conn` and \
+         `lock_claims_of_unmark_conn`, in one id order. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_around_once_conn",
+        "WRITE-PATH LOCK (backlog wave e9): one round of `lock_claims_of_links_around_conn`. It \
+         returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "ends_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), private to `lock_claims_of_links_around_conn`: the \
+         ids at the ends of the links about to move, to see whether a round of its locks missed \
+         one. They are compared and dropped.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_between_conn",
+        "WRITE-PATH LOCK (backlog wave e9): the `FOR KEY SHARE` statement of \
+         `lock_claims_of_links_conn` and `lock_claims_of_links_around_conn`. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_unmark_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the un-mark: the duplicate's row \
+         `FOR UPDATE` and the canonical's chain `FOR SHARE`, each at its place among the claims \
+         of `lock_claims_of_links_conn`, in one id order. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_retirement_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the mark: the duplicate's row \
+         `FOR UPDATE` at its place among the claims of `lock_claims_of_links_conn`, in one id \
+         order. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_plans_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the re-pointing writers: `FOR KEY \
+         SHARE` on the workflows at the ends of the links about to move, before the first claim \
+         row. It returns nothing.",
+    ),
+    (
+        "edge.rs",
         "lock_link_endpoints",
         "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the create-or-get claim links and \
          the edge import: the shared half of the per-claim advisory link lock on both \
@@ -3381,6 +3442,35 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          viewer predicate could only DROP workflows from the set, which makes the gate fail \
          open. The ids stay in the server: a gate answers every refusal over an id the caller's \
          own read did not return as a missing parent. Returns workflow ids only, never content.",
+    ),
+    (
+        "workflow.rs",
+        "bound_statements",
+        "NO TABLE: reads and sets the transaction's `statement_timeout` (migration 544's evolve \
+         limit), and touches no graph row.",
+    ),
+    (
+        "workflow.rs",
+        "lock_lineages_for_audience_change",
+        "LOCK of `workflows` rows, nothing returned (migration 545): the same rows as \
+         `lock_lineages_for_deprecation`, for a share and a take-back, through 545's SECURITY \
+         DEFINER `epigraph_lock_workflows_for_audience_change`, which restates 183's read \
+         predicate for the session.",
+    ),
+    (
+        "workflow.rs",
+        "lock_rows_for_audience_change",
+        "LOCK of `workflows` rows, nothing returned: the call of 545's \
+         `epigraph_lock_workflows_for_audience_change`, on the ids \
+         `lock_lineages_for_audience_change` or `lock_public_plans_of_claims_conn` read.",
+    ),
+    (
+        "workflow.rs",
+        "rows_of_lineages",
+        "READ of `workflows` ids for a lock, never returned to a caller of the crate: every \
+         generation of the named plans that the session's row security lets it read, for \
+         `lock_lineages_for_deprecation`, `lock_lineages_for_audience_change` and \
+         `ClaimRepository::note_links_before_take_back_conn`.",
     ),
     (
         "workflow.rs",
@@ -7039,7 +7129,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "workflow.rs",
         "lock_stored_portability",
-        "LOCKING READ (`FOR UPDATE`) of `workflows` only: the portability marker and its plan \
+        "LOCKING READ (`FOR NO KEY UPDATE`) of `workflows` only: the portability marker and its plan \
          digest by primary key (backlog 893cb6d6), asked by `set_workflow_portability` (MCP) \
          after its workflow-authority gate on the act's own caller-stamped transaction. A \
          locking read must pass 183's `workflows_read` and 237's owner-scoped \
@@ -7914,6 +8004,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "graph_expand_seeds_since_conn",
         &["EdgeRepository::db_now"],
     ),
+    // write: the un-mark's locks on the workflows and claims at the ends of the links it may
+    // move, of claims the viewer's spliced reads named; it returns nothing.
+    (
+        "claim.rs",
+        "lock_rows_of_the_mark",
+        &["EdgeRepository::lock_claims_of_unmark_conn"],
+    ),
     // session: as `edge_wire_blocked` (above): on the head its caller's spliced read admitted
     // and on the waiting claims its own spliced read returned.
     (
@@ -7926,11 +8023,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
-    // the lock is `FOR KEY SHARE`, on that head, and reads nothing back.
+    // the locks are advisory or `FOR KEY SHARE`, on that head and on the plans its links join, and read nothing back.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
         &[
+            "EdgeRepository::lock_plans_of_links_conn",
             "lock_repoint_destination",
             "migrate_superseded_edges",
             "require_privileged_session",

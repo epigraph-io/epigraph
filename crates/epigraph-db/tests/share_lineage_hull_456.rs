@@ -489,7 +489,8 @@ async fn a_successor_committed_while_the_share_waits_is_taken_along(pool: PgPool
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                                 WHERE datname = current_database() \
+                                   AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep') \
                                    AND query LIKE '%epigraph_share_claims_with_team%')",
             )
             .fetch_one(&pool)

@@ -17,7 +17,9 @@
 -- both already 413's / 455's (then the re-statements are no-ops), so it never
 -- reverts a later re-statement. Idempotent.
 --
--- ORDER: run this BEFORE `docs/runbooks/455-undo.sql` and
+-- ORDER: run this AFTER `docs/runbooks/545-undo.sql` and
+-- `docs/runbooks/544-undo.sql`, whose bodies it refuses, and BEFORE
+-- `docs/runbooks/455-undo.sql` and
 -- `docs/runbooks/413-undo.sql`, which refuse while 482's bodies stand.
 --
 -- WHAT IT LEAVES: edges written or re-met while 482 was applied stay their

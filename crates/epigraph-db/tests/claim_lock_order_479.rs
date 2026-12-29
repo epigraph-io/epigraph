@@ -248,8 +248,9 @@ struct Raced {
     waited: bool,
 }
 
-/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or is
-/// done; true if it was seen blocked.
+/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or sleeps
+/// between two looks at a claim (an act, migration 545), or is done; true if it was
+/// seen waiting.
 async fn blocked<T>(
     pool: &PgPool,
     task: &tokio::task::JoinHandle<T>,
@@ -258,12 +259,16 @@ async fn blocked<T>(
 ) -> bool {
     let mut waited = false;
     while !task.is_finished() && !waited {
-        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
-            .bind(holder)
-            .bind(waiter)
-            .fetch_one(pool)
-            .await
-            .expect("blocking pids");
+        waited = sqlx::query_scalar(
+            "SELECT $1 = ANY (pg_blocking_pids($2)) \
+                 OR EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE pid = $2 AND wait_event = 'PgSleep')",
+        )
+        .bind(holder)
+        .bind(waiter)
+        .fetch_one(pool)
+        .await
+        .expect("blocking pids");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     waited
@@ -684,8 +689,7 @@ async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPo
         let mut a = session(&pool, q.agent).await;
         let mut b = session(&pool, owner.agent).await;
         let mut c = session(&pool, p.agent).await;
-        let (pid_a, pid_b) = (backend(&mut a).await, backend(&mut b).await);
-        let pid_c = backend(&mut c).await;
+        let (pid_a, pid_c) = (backend(&mut a).await, backend(&mut c).await);
         a.execute("BEGIN").await.expect("begin");
         run(&mut a, &Act::Evidence(joined))
             .await
@@ -708,7 +712,14 @@ async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPo
         let said = run(&mut b, &Act::Narrow(vec![late], "group")).await;
         assert_eq!(said.expect("narrow the late claim"), ["narrowed"]);
         a.execute("COMMIT").await.expect("commit");
-        let waited = blocked(&pool, &task, pid_c, pid_b).await;
+        let answered = async {
+            while !task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(3), answered)
+            .await
+            .is_err();
         b.execute("COMMIT").await.expect("commit");
         let said = task.await.expect("the share");
         let (is, meet) = edge_and_meet(&pool, e).await;
@@ -1198,10 +1209,18 @@ async fn a_share_and_the_claims_downstream_of_it_are_locked_in_one_order(pool: P
                 blocked(&pool, &task, pid_c, pid_h).await,
                 "the share waits for claim {k}"
             );
-            let free = free(&pool, &ids).await;
+            // 545: it waits in turns and holds nothing between two of them.
+            let mut in_order = false;
+            for _ in 0..40 {
+                in_order = free(&pool, &ids).await == ids[k + 1..];
+                if in_order {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             holder.execute("COMMIT").await.expect("commit");
             let said = task.await.expect("the share");
-            seen.push((hull, k, free == ids[k + 1..], said));
+            seen.push((hull, k, in_order, said));
         }
     }
     println!("479 one order: {seen:?}");
@@ -1211,16 +1230,18 @@ async fn a_share_and_the_claims_downstream_of_it_are_locked_in_one_order(pool: P
     }
 }
 
-/// A claim joined to the draft after its locks were taken and before the
-/// share: held by another session, the share asks for a retry and does not
-/// wait; free, it goes on.
+/// A claim joined to the draft after its locks were taken and before the share, by
+/// a credit of the draft's author (a link to the draft itself waits, since 544): held
+/// by another session, the share asks for a retry and does not wait; free, it goes on.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claim_joined_between_the_locks_and_the_share_is_not_waited_for(pool: PgPool) {
     let p = person(&pool, "479-between").await;
     let mut said = Vec::new();
     for held in [true, false] {
         let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "draft").await;
-        let late = fixture::seed_group_claim(&pool, p.agent, p.home, "late").await;
+        let node = author(&pool, p.home).await;
+        edge(&pool, (node, "agent"), (draft, "claim"), "asserts").await;
+        let late = published(&pool, p.agent, p.home, "late").await;
         let mut c = session(&pool, p.agent).await;
         c.execute("SET lock_timeout = '20s'").await.expect("set");
         c.execute("BEGIN").await.expect("begin");
@@ -1228,7 +1249,7 @@ async fn a_claim_joined_between_the_locks_and_the_share_is_not_waited_for(pool: 
             .await
             .expect("the locks");
         assert_eq!(free(&pool, &[draft, late]).await, [late], "PREMISE");
-        let e = edge(&pool, (draft, "claim"), (late, "claim"), "supports").await;
+        let e = edge(&pool, (node, "agent"), (late, "claim"), "AUTHORED").await;
         let mut holder = pool.begin().await.expect("begin");
         if held {
             sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")

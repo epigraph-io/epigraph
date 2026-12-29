@@ -41,6 +41,9 @@ const MIGRATION_450_CODES: &[&str] = &["TEN07", "TEN08"];
 /// The code 470 introduces (its own test file raises it).
 const MIGRATION_470_CODES: &[&str] = &["TEN09", "TEN10"];
 
+/// The codes 544 introduces (its own test file raises each).
+const MIGRATION_544_CODES: &[&str] = &["TEN11", "TEN12"];
+
 /// The functions 176 restates, by identity signature.
 const RESTATED: &[&str] = &[
     "epigraph_admin_act_args(p_kind text, p_args jsonb)",
@@ -345,6 +348,7 @@ async fn migration_176_changes_only_raise_statements(pool: PgPool) {
                 MIGRATION_359_CODES,
                 MIGRATION_450_CODES,
                 MIGRATION_470_CODES,
+                MIGRATION_544_CODES,
             ]
             .concat()
             .contains(c)

@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 
 const UP: &str = include_str!("../../../migrations/524_workflow_rows_follow_share.sql");
 const UNDO: &str = include_str!("../../../docs/runbooks/524-undo.sql");
+/// 545 edits two of 524's functions, so its undo comes first.
+const UNDO_545: &str = include_str!("../../../docs/runbooks/545-undo.sql");
 const OWN: [&str; 3] = [
     "epigraph_workflow_plan_claims",
     "epigraph_share_workflow_rows",
@@ -59,6 +61,10 @@ fn functions_used() -> BTreeSet<String> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn it_refuses_where_something_it_uses_is_missing(pool: PgPool) {
+    sqlx::raw_sql(UNDO_545)
+        .execute(&pool)
+        .await
+        .expect("545's undo");
     sqlx::raw_sql(UNDO).execute(&pool).await.expect("undo");
     assert_eq!(
         apply_after(&pool, "SELECT 1").await,
@@ -139,6 +145,10 @@ async fn surface(pool: &PgPool) -> BTreeSet<String> {
 /// run twice, and 524 then applies again with the same result.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_undo_runs_twice_and_the_migration_applies_again(pool: PgPool) {
+    sqlx::raw_sql(UNDO_545)
+        .execute(&pool)
+        .await
+        .expect("545's undo");
     let with = surface(&pool).await;
     for _ in 0..2 {
         sqlx::raw_sql(UNDO).execute(&pool).await.expect("undo");

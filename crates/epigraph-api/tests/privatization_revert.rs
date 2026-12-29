@@ -557,8 +557,8 @@ async fn a_revert_leaves_a_claim_its_owner_shared_with_the_team(pool: PgPool) {
 /// batch's move.
 ///
 /// The batch waits for the claim's row. The owner's transaction starts during
-/// that wait, queues behind the batch, and publishes the claim and takes it
-/// back once the batch has committed. Its events carry the time it STARTED,
+/// that wait, and publishes the claim and takes it back once the batch has
+/// committed. Its events carry the time it STARTED,
 /// which is before the batch wrote its record, so a record stamped with the
 /// moment it was written would look like the newer of the two.
 #[sqlx::test(migrations = "../../migrations")]
@@ -576,27 +576,26 @@ async fn an_act_that_overlaps_the_apply_counts_as_later(pool: PgPool) {
         .execute(&mut *hold)
         .await
         .expect("hold the row");
-    let waiting = |n: i64| {
-        let pool = pool.clone();
-        async move {
-            for _ in 0..100 {
-                let blocked: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity \
-                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                )
-                .fetch_one(&pool)
-                .await
-                .expect("read the waits");
-                if blocked >= n {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let waits = async {
+        for _ in 0..100 {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE datname = current_database() \
+                                   AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep'))",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read the waits");
+            if waits {
+                return;
             }
-            panic!("CALIBRATION: {n} session(s) must be waiting for the row");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        panic!("CALIBRATION: the batch must be waiting for the row");
     };
+    let (ended, batch_ended) = tokio::sync::oneshot::channel::<()>();
     let owner = async {
-        waiting(1).await;
+        waits.await;
         let mut tx = pool.begin().await.expect("begin");
         sqlx::query(
             "SELECT set_config('epigraph.principal_id', $1, true), \
@@ -608,12 +607,8 @@ async fn an_act_that_overlaps_the_apply_counts_as_later(pool: PgPool) {
         .execute(&mut *tx)
         .await
         .expect("stamp the session");
-        // Queue behind the batch, as an act on the same row does.
-        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(claim)
-            .execute(&mut *tx)
-            .await
-            .expect("wait for the row");
+        hold.commit().await.expect("release the row");
+        batch_ended.await.expect("the batch");
         for (act, expected) in [
             (
                 "epigraph_publicize_claims($1::uuid[], 'test')",
@@ -633,11 +628,12 @@ async fn an_act_that_overlaps_the_apply_counts_as_later(pool: PgPool) {
         }
         tx.commit().await.expect("commit the acts");
     };
-    let release = async {
-        waiting(2).await;
-        hold.commit().await.expect("release the row");
+    let batch = async {
+        let applied = fx::run_apply(&scoped, &job, 50).await;
+        ended.send(()).expect("the owner's session is waiting");
+        applied
     };
-    let (applied, (), ()) = tokio::join!(fx::run_apply(&scoped, &job, 50), owner, release);
+    let (applied, ()) = tokio::join!(batch, owner);
     applied.expect("the apply must run to its end");
     assert_eq!(fx::items(&pool, plan).await[0].2, "applied", "CALIBRATION");
 

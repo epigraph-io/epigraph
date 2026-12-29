@@ -800,7 +800,18 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 370 re-states two of 354's bodies, so its undo runs first; the later
 /// re-statements' undos run before that, newest first.
 async fn restore_126_tables(pool: &PgPool) {
-    // 517 re-states functions of 503, 476 and 406, so its undo runs first of all.
+    // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's, so their undos run
+    // before those.
+    for undo in [
+        include_str!("../../../docs/runbooks/545-undo.sql"),
+        include_str!("../../../docs/runbooks/544-undo.sql"),
+    ] {
+        sqlx::raw_sql(undo)
+            .execute(pool)
+            .await
+            .expect("the undos of 545 and 544 apply at head");
+    }
+    // 517 re-states functions of 503, 476 and 406, so its undo runs next.
     let undo_517 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/517-undo.sql"),
     )

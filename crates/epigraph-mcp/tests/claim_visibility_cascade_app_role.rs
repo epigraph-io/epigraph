@@ -3386,15 +3386,30 @@ async fn wire_on(
     agent: Uuid,
     target: Uuid,
 ) {
-    let edge: Uuid = sqlx::query_scalar(
+    let edge = refutes(tx, source, target).await;
+    wire_link_on(tx, pool, edge, source, agent, target).await;
+}
+
+async fn refutes(conn: &mut sqlx::PgConnection, source: Uuid, target: Uuid) -> Uuid {
+    sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
          VALUES ($1, 'claim', $2, 'claim', 'refutes') RETURNING id",
     )
     .bind(source)
     .bind(target)
-    .fetch_one(&mut *tx)
+    .fetch_one(conn)
     .await
-    .expect("refutes");
+    .expect("refutes")
+}
+
+async fn wire_link_on(
+    tx: &mut sqlx::PgConnection,
+    pool: &PgPool,
+    edge: Uuid,
+    source: Uuid,
+    agent: Uuid,
+    target: Uuid,
+) {
     let (_scoped, bypass) = fixture::bypass(pool).await;
     let wired = epigraph_engine::edge_factor::auto_wire_ds_for_edge(
         tx, &bypass, edge, agent, source, target, "refutes",
@@ -3433,7 +3448,9 @@ async fn a_wire_that_commits_after_the_replay_is_corrected(pool: PgPool) {
             .fetch_one(&mut *open)
             .await
             .expect("pid");
-        wire_on(&mut open, &pool, from, eve, to).await;
+        // The link is there already: an act on `from` waits for one being written.
+        let edge = refutes(&mut pool.acquire().await.expect("acquire"), from, to).await;
+        wire_link_on(&mut open, &pool, edge, from, eve, to).await;
         publicize(&pool, &s, eve, &[from])
             .await
             .expect("publicized");
@@ -3879,12 +3896,10 @@ async fn the_replay_settles_a_compound_that_folded_an_input_it_replaces(pool: Pg
     assert_eq!(cache(&pool, compound).await, folded);
 }
 
-/// Edges wired from a claim while an act on it runs. On a claim the act has
-/// locked, the wire waits and derives its BBA from the new value. On one the
-/// act does not know, the wire reads the value of before, and stores its BBA
-/// later than the act's own time; the replay derives that one anew. (A third
-/// connection holds the moved claim's evidence, which stops the act after it
-/// has its first locks.)
+/// Edges wired from a claim while an act on it runs, to a claim the act knows and
+/// to one it does not: each wire waits for the act, because its link locks the moved
+/// claim (544), and derives its BBA from the new value. (A third connection holds
+/// the moved claim's evidence, which stops the act after it has its first locks.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_edge_wired_while_the_act_runs_ends_on_the_new_value(
     pool_opts: sqlx::postgres::PgPoolOptions,
@@ -3936,46 +3951,30 @@ async fn an_edge_wired_while_the_act_runs_ends_on_the_new_value(
             })
         };
         until_waiting(&pool, 1, &act).await;
-        let unseen = wire(&pool, from, eve, unknown, "supports").await;
-        let waiting = {
-            let pool = pool.clone();
-            tokio::spawn(async move { wire(&pool, from, eve, known, "supports").await })
-        };
-        until_waiting(&pool, 2, &waiting).await;
+        let mut wires = Vec::new();
+        for (n, to) in [(2, known), (3, unknown)] {
+            let (all, pool) = (pool.clone(), pool.clone());
+            wires.push(tokio::spawn(async move {
+                wire(&pool, from, eve, to, "supports").await
+            }));
+            until_waiting(&all, n, &wires[wires.len() - 1]).await;
+        }
         held.commit().await.expect("release");
         act.await.expect("the act's task").expect("publicized");
-        let waited = waiting.await.expect("the wire's task");
-        worlds.push((waited, unseen, known, unknown));
+        let mut wired = Vec::new();
+        for wire in wires {
+            wired.push(wire.await.expect("the wire's task"));
+        }
+        worlds.push((wired[0], wired[1], known, unknown));
     }
-    let [(waited, unseen, known, unknown), (waited_low, unseen_low, known_low, unknown_low)] =
-        worlds[..]
-    else {
+    let [(k, u, known, unknown), (k_low, u_low, known_low, unknown_low)] = worlds[..] else {
         panic!("two worlds");
     };
-    assert_eq!(
-        masses(waited).await,
-        masses(waited_low).await,
-        "on a claim the act had locked, right after the act"
-    );
-    assert_ne!(
-        masses(unseen).await,
-        masses(unseen_low).await,
-        "PREMISE: the other wire read the value of before the act"
-    );
-    let late: bool = sqlx::query_scalar(
-        "SELECT bool_and(m.created_at > (SELECT max(e.created_at) FROM security_events e \
-                                          WHERE e.event_type = 'claim.publicized')) \
-           FROM mass_functions m WHERE m.slot_id = $1",
-    )
-    .bind(unseen_low)
-    .fetch_one(&pool)
-    .await
-    .expect("the times");
-    assert!(late, "PREMISE: it was stored after the act's time");
-
+    for (high, low) in [(k, k_low), (u, u_low)] {
+        assert_eq!(masses(high).await, masses(low).await, "right after the act");
+    }
     let report = replay(&pool).await;
     assert_eq!((report.pending, report.applied), (2, 2), "{report:?}");
-    assert_eq!(masses(unseen).await, masses(unseen_low).await);
     for (high, low) in [(known, known_low), (unknown, unknown_low)] {
         assert_eq!(
             numbers(&pool, &s, eve, high, true).await,
@@ -4057,14 +4056,16 @@ async fn an_act_waits_for_the_replay_without_a_time_limit_and_is_counted(pool: P
     assert_eq!(summary.oldest_unwalked_age_s, None);
 }
 
-/// Wait until `n` backends of this database wait on a lock; panic when `task`
+/// Wait until `n` backends of this database wait on a lock, or sleep between two
+/// looks at a row (what an act does, migration 545); panic when `task`
 /// finishes first or the deadline passes.
 async fn until_waiting<T>(pool: &PgPool, n: i64, task: &tokio::task::JoinHandle<T>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+              WHERE datname = current_database() \
+                AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep') \
                 AND pid <> pg_backend_pid()",
         )
         .fetch_one(pool)

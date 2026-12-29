@@ -19,7 +19,9 @@
 --     migration, never a re-run of 472;
 --   * `analyses` in `docs/runbooks/079-undo.sql`'s list, a no-op there.
 --
--- ORDER: before 470's undo, which drops the function one of 472's triggers
+-- ORDER: after `545-undo.sql` and `544-undo.sql` where those stand (544's trigger on
+-- `analyses` names two of the columns; this file fails on it and changes nothing);
+-- before 470's undo, which drops the function one of 472's triggers
 -- calls (it refuses, 55000, while 472 stands), and before 426's and 421's,
 -- which this file's two restored bodies belong to. It REFUSES (55000, nothing changed) unless both functions are
 -- 472's bodies or the ones it restores. Idempotent.

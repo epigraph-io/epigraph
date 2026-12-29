@@ -958,7 +958,10 @@ never shared is not: its author takes it private as below.
   `publicize_claims` or `share_claims_with_team` of those same claims
   (`admitted_by: undo_window`), and only while nobody outside the narrower
   audience has built on them since: a BBA, a challenge, a signed edge, a
-  writer-owned row.
+  writer-owned row. The edges are those there when the request starts. One that
+  is written while it waits for its locks does not refuse it: the claim goes
+  back and the edge takes the new audience. A later request sees that edge and
+  is refused. A BBA, a challenge or a writer-owned row counts whenever it lands.
 
 Anything else is refused and nothing changes: `SHR11` when readers would lose
 the claim (an operator narrows it), `SHR13` when it was built on. Leaving
@@ -1006,7 +1009,9 @@ with one; the act needs one. (A server from before `dry_run` requires a reason, 
 it refuses a dry run instead of acting.) Left out, the call acts, unlike
 `publicize_claims` and `share_claims_with_team`. An unknown field is refused.
 `AGM12` asks for a retry: other writes were using the author records, and nothing
-was changed.
+was changed. `VIS04` with `data.code` `lock_conflict` asks for one too: a claim, or a
+link being written to it, stayed in use for 5 seconds. `publicize_claims` and
+`share_claims_with_team` answer the same.
 
 **Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |
