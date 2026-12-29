@@ -631,7 +631,8 @@ pub struct PlanWorkItem {
 /// has named, out of the ids of the CTE `of`: the number and the time of the
 /// newest act of any kind (`any_no`, `any_at`), of the newest take back
 /// (`narrowed_no`, `narrowed_at`) and of the newest publish (`published_no`,
-/// `published_at`). An act without a number (written before migration 547)
+/// `published_at`, and `published_for`, the groups whose claims it published, as
+/// the act recorded them). An act without a number (written before migration 547)
 /// counts by its time alone.
 ///
 /// The acts are read once per statement: no index leads from a claim to the
@@ -645,8 +646,11 @@ fn acts_cte(of: &str) -> String {
     };
     format!(
         "acts AS MATERIALIZED (
-            SELECT t.id, {}, {}, {}
+            SELECT t.id, {}, {}, {},
+                   (array_agg(t.owners ORDER BY t.no DESC NULLS LAST, t.at DESC)
+                        FILTER (WHERE t.event_type = 'claim.publicized'))[1] AS published_for
               FROM (SELECT named.id, v.event_type, v.created_at AS at,
+                           v.details -> 'owner_group_ids' AS owners,
                            (v.details ->> 'audit_order')::bigint AS no
                       FROM public.security_events v
                      CROSS JOIN LATERAL jsonb_array_elements_text(
@@ -683,15 +687,17 @@ fn act_after(act: &str, record: &str) -> String {
 /// * Or the other end was published since the plan's move, by the team that owns
 ///   the link: the team of its source, so for a published target only when that
 ///   is the same team (`target_owner` and `link_owner`, each as it is once no plan
-///   holds that end). Such a publish makes the link public when nothing holds
-///   its other end (`edges_tenancy_source_link_hold`, migration 546), and here
-///   only the plan did. The link must be one the plan's apply found, as any
-///   record of it says: one stated since was not there to be published.
+///   holds that end) and the publish was for it. Such a publish makes the link
+///   public when nothing holds its other end (`edges_tenancy_source_link_hold`,
+///   migration 546), and here only the plan did. The link must be one the plan's
+///   apply found, as any record of it says: one stated since was not there to be
+///   published.
 fn owed(target_owner: &str, link_owner: &str) -> String {
     format!(
         "((a.action = 'edge.apply' AND NOT {})
           OR (m.side = 'target' AND {})
-          OR (m.side = 'source' AND {} AND {target_owner} = {link_owner}))",
+          OR (m.side = 'source' AND {} AND {target_owner} = {link_owner}
+              AND COALESCE(t.published_for @> to_jsonb({link_owner}::text), false)))",
         act_after("t.narrowed", "a"),
         act_after("s.published", "m"),
         act_after("t.published", "m"),

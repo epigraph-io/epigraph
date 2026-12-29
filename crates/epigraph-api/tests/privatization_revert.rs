@@ -1457,6 +1457,56 @@ async fn a_publish_counts_only_for_the_team_that_gets_the_source_back(pool: PgPo
     assert_eq!(found, wanted);
 }
 
+/// The target's team publishes the target while a plan holds the source, and the
+/// target then becomes the link's own team's by an operator's hand. That team did
+/// not publish it, so the revert leaves the link as it was. When it did, the
+/// revert gives the link, unless the act says for no team that it published.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publish_counts_for_the_team_it_was_for(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let other = fx::World::seed(&pool).await;
+    let holder = fx::World::seed(&pool).await;
+    let mut found = Vec::new();
+    for (case, publisher) in [
+        ("another team's, then re-owned", &other),
+        ("its own", &team),
+        ("its own, and the act names no team", &team),
+    ] {
+        let source = published_claim(&pool, &team, &format!("source: {case}")).await;
+        let target = published_claim(&pool, publisher, &format!("target: {case}")).await;
+        let edge = link(&pool, source, target).await;
+        take_back(&pool, publisher, target).await;
+        let plan = hold(&pool, &scoped, &holder, source).await;
+        fx::publicize(&pool, publisher, target).await;
+        sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+            .bind(target)
+            .bind(team.target_group)
+            .execute(&pool)
+            .await
+            .expect("re-own without a record");
+        if case.ends_with("no team") {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SET LOCAL session_replication_role = replica")
+                .execute(&mut *tx)
+                .await
+                .expect("triggers off");
+            sqlx::query("UPDATE security_events SET details = details - 'owner_group_ids'")
+                .execute(&mut *tx)
+                .await
+                .expect("an act without its teams");
+            tx.commit().await.expect("commit");
+        }
+        fx::run_plan(&pool, &holder, &scoped, plan, "reverting").await;
+        for end in [source, target] {
+            let public = ("public".to_string(), team.target_group);
+            assert_eq!(fx::tenancy(&pool, end).await, public, "CALIBRATION: {case}");
+        }
+        found.push((case, link_pair(&pool, edge).await.0));
+    }
+    let ends: Vec<&str> = found.iter().map(|(_, end)| end.as_str()).collect();
+    assert_eq!(ends, ["group", "public", "group"], "{found:?}");
+}
 
 /// The first plan's group publishes the source it holds, so the source is that
 /// group's from then on, and a second plan takes it from there. Now a publish of

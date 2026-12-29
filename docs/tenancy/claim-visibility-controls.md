@@ -431,7 +431,10 @@ Then, for the `publicize` claims:
    target takes the target back in between, the record ends there. A publish of the link's other
    end during the plan, by the team that owns the link, counts as well: the publish would have
    made the link public, so the plan's revert does, for a link its apply found (`edge.found` in
-   `privatization_audit` records a private one).
+   `privatization_audit` records a private one). The team is read from the publish's own event
+   (`owner_group_ids`, step 9): a target that became the link's team's afterwards does not count,
+   and a publish by a person who writes for both teams counts for the claim's team only, so such a
+   link stays private until its team states it again.
 9. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
    the principal and details `{claim_ids, owner_group_ids, reason, edges_widened,
    evidence_kept_private, migration, session_user}`.
