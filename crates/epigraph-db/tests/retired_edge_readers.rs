@@ -1810,6 +1810,65 @@ async fn a_methods_papers_skip_a_retired_link(pool: PgPool) {
     }
 }
 
+/// A workflow whose `variant_of` link was retired is a family of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflows_family_skips_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let goal = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let mut want_roots = Vec::new();
+    for relationship in ["variant_of", "supersedes"] {
+        for offset in STATES {
+            let agent = agent(&pool).await;
+            let parent = seed_public_claim(&pool, agent, "parent").await;
+            let variant = seed_public_claim(&pool, agent, "variant").await;
+            edge(&pool, variant, parent, relationship, offset).await;
+            let family = if offset == RETIRED { variant } else { parent };
+            let root = WorkflowRepository::find_lineage_root(&pool, &viewer, variant)
+                .await
+                .expect("find_lineage_root");
+            assert_eq!(root, family, "{relationship} {offset:?}");
+            let up = WorkflowRepository::immediate_variant_parent(&pool, &viewer, variant)
+                .await
+                .expect("immediate_variant_parent");
+            assert_eq!(
+                up,
+                (offset != RETIRED).then_some(parent),
+                "{relationship} {offset:?}"
+            );
+            BehavioralExecutionRepository::create(
+                &pool,
+                BehavioralExecutionRow {
+                    id: Uuid::new_v4(),
+                    workflow_id: variant,
+                    goal_text: "goal".into(),
+                    success: true,
+                    step_beliefs: serde_json::json!({}),
+                    tool_pattern: Vec::new(),
+                    quality: Some(1.0),
+                    deviation_count: 0,
+                    total_steps: 1,
+                    created_at: chrono::Utc::now(),
+                    step_claim_id: None,
+                    run_label: None,
+                },
+                Some(&goal),
+            )
+            .await
+            .expect("a run");
+            want_roots.push(family);
+        }
+    }
+    let got: BTreeSet<Uuid> = BehavioralExecutionRepository::behavioral_affinity_lineage(
+        &pool, &viewer, &goal, 0.5, 1, 100,
+    )
+    .await
+    .expect("behavioral_affinity_lineage")
+    .iter()
+    .map(|(root, _, _)| *root)
+    .collect();
+    assert_eq!(got, want_roots.into_iter().collect());
+}
+
 /// The option that includes retired links follows them and marks each: a link
 /// that a live edge gives as well stays unmarked, and without the option no
 /// mark is returned.
