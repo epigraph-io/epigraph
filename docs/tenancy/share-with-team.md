@@ -426,7 +426,10 @@ everything in terms of that set.
     plans" hold, kept as is.
 * **Executions.** A row's execution records (`behavioral_executions`, since 240) and outcome
   reports (since 363) carry the workflow's tenancy and follow it, except the ones their reporter
-  owns. `workflow_executions` and `tasks` carry no tenancy; since migration 485 no
+  owns. So a share takes other people's outcome reports along, and its preview names them:
+  `reports_by_others` counts the ones not the caller's own and `reports_by_others_named` gives
+  the first 100 of each generation with their reporters. An execution record keeps no author;
+  it is in `records_moved` only. `workflow_executions` and `tasks` carry no tenancy; since migration 485 no
   application session reads or writes `tasks`. `workflow_runs` stay their starter's.
   * Outcome counters live in `workflows.metadata` and move with the row.
 * **Catch-up.** A generation ingested into the source group after the share. 202 already refuses

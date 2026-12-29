@@ -2090,6 +2090,47 @@ async fn outcome_report(
     .expect("outcome report")
 }
 
+/// Outcome reports move with a shared workflow whoever filed them, so the
+/// preview names the ones that are not the caller's, and the share says the
+/// same. The caller's own, and one its reporter owns, are not listed; nor are
+/// execution records, which keep no author.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_preview_names_the_outcome_reports_of_others(pool: PgPool) {
+    let c = cast(&pool, "wfo").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfo-reports", 0).await;
+    let (theirs, unnamed) = {
+        let mut conn = pool.acquire().await.expect("conn");
+        run_record(&mut conn, wf, false).await;
+        outcome_report(&mut conn, wf, Some(c.alice), false).await;
+        let theirs = outcome_report(&mut conn, wf, Some(c.bob), false).await;
+        let unnamed = outcome_report(&mut conn, wf, None, false).await;
+        // Alice reads this one, and it stays.
+        let alice = viewer(&pool, c.alice).await;
+        let mut hers = c.s.scoped.acquire_as(&alice).await.expect("conn");
+        outcome_report(&mut hers, wf, Some(c.bob), true).await;
+        (theirs, unnamed)
+    };
+    let named = serde_json::json!([
+        {"report_id": theirs, "reporter_id": c.bob},
+        {"report_id": unnamed, "reporter_id": null},
+    ]);
+    let before = image(&pool).await;
+    let preview = share_workflow(&pool, &c.s, c.alice, wf, c.team, true)
+        .await
+        .expect("preview");
+    assert_eq!(image(&pool).await, before, "a preview changes nothing");
+    let row = &preview["plan"]["effects"]["workflows"][0];
+    assert_eq!(row["records_moved"], 4, "{row}");
+    assert_eq!(row["reports_by_others"], 2, "{row}");
+    assert_eq!(row["reports_by_others_named"], named, "{row}");
+
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    let row = &done["workflows"][0];
+    assert_eq!(row["reports_by_others_named"], named, "{row}");
+}
+
 async fn delete_records(pool: &PgPool, ids: &[Uuid]) {
     for table in ["behavioral_executions", "workflow_outcome_reports"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE id = ANY($1)"))

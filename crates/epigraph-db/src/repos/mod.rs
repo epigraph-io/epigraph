@@ -423,7 +423,7 @@ pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
 pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
 pub use workflow_visibility::{
-    unreadable_parts_left_out, workflow_refusal, workflow_undo_needs_own_sign_in,
+    unreadable_parts_left_out, workflow_refusal, workflow_undo_needs_own_sign_in, ReportByAnother,
     WorkflowPlanToShare, WorkflowRowOutcome,
 };
 

@@ -21,6 +21,16 @@ use crate::repos::claim_visibility::{map_vis_error, refusal_text};
 use crate::repos::workflow::WorkflowRepository;
 use crate::visibility::Viewer;
 
+/// An outcome report that moved with its workflow, filed by someone other than
+/// the caller.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReportByAnother {
+    /// The report.
+    pub report_id: Uuid,
+    /// The agent or person who filed it; `null` when the report names nobody.
+    pub reporter_id: Option<Uuid>,
+}
+
 /// What a share, or its undo, did with one generation of a workflow.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowRowOutcome {
@@ -46,6 +56,15 @@ pub struct WorkflowRowOutcome {
     /// Execution records and outcome reports that moved with the row (240,
     /// 363). One its reporter owns stays the reporter's and is not counted.
     pub records_moved: i64,
+    /// How many of them are outcome reports filed by someone other than the
+    /// caller, or by nobody named, as far as the caller reads. An execution
+    /// record keeps no author, so none is counted here.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reports_by_others: i64,
+    /// The first of those reports, at most [`MAX_REPORTS_NAMED`] of each
+    /// generation, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reports_by_others_named: Vec<ReportByAnother>,
     /// For `refused_records_since`: how many execution records and outcome
     /// reports the workflow has that its share did not list.
     #[serde(skip_serializing_if = "is_zero")]
@@ -59,6 +78,9 @@ pub struct WorkflowRowOutcome {
     #[serde(skip)]
     pub parts_unread: bool,
 }
+
+/// The most reports of one generation [`WorkflowRowOutcome`] names.
+pub const MAX_REPORTS_NAMED: i64 = 100;
 
 /// Whether an act that moved workflows left parts of them out because the
 /// caller may not read them: yes or no, never how many or which. `None` when
@@ -126,6 +148,8 @@ fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
                     outcome,
                     claims_behind,
                     records_moved,
+                    reports_by_others: 0,
+                    reports_by_others_named: Vec::new(),
                     records_since,
                     records_since_ids,
                     parts_unread,
@@ -573,6 +597,59 @@ impl WorkflowRepository {
         .await
         .map_err(map_vis_error)?;
         Ok(outcomes(rows))
+    }
+
+    /// Fill in, on the rows of `rows` that moved, the outcome reports of
+    /// others that moved with them
+    /// ([`WorkflowRowOutcome::reports_by_others`]). Call it after the move, on
+    /// its transaction: it reads where the reports are now.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn name_reports_by_others(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        rows: &mut [WorkflowRowOutcome],
+    ) -> Result<(), DbError> {
+        let moved: Vec<Uuid> = rows
+            .iter()
+            .filter(|r| r.moved() && r.records_moved > 0)
+            .map(|r| r.workflow_id)
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let sql = viewer.splice(
+            "SELECT x.workflow_id, x.id, x.reporter_id, x.of_them \
+               FROM (SELECT r.workflow_id, r.id, r.reporter_id, \
+                            count(*) OVER (PARTITION BY r.workflow_id) AS of_them, \
+                            row_number() OVER (PARTITION BY r.workflow_id \
+                                               ORDER BY r.created_at, r.id) AS nth \
+                       FROM workflow_outcome_reports r \
+                      WHERE r.workflow_id = ANY($1) AND NOT r.reporter_owned \
+                        AND ($2::uuid IS NULL OR r.reporter_id IS DISTINCT FROM $2) \
+                            /* {VISIBILITY:r} */) x \
+              WHERE x.nth <= $3 \
+              ORDER BY x.workflow_id, x.nth",
+            4,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, i64)>(&sql)
+            .bind(&moved)
+            .bind(viewer.principal())
+            .bind(MAX_REPORTS_NAMED);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        for (workflow_id, report_id, reporter_id, of_them) in q.fetch_all(&mut *conn).await? {
+            if let Some(row) = rows.iter_mut().find(|r| r.workflow_id == workflow_id) {
+                row.reports_by_others = of_them;
+                row.reports_by_others_named.push(ReportByAnother {
+                    report_id,
+                    reporter_id,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Take back the caller's own [`Self::share_rows_conn`]: the rows go home

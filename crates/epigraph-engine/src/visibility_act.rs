@@ -588,8 +588,9 @@ pub async fn share_claims_with_team(
         .await?;
     }
     if !plans.is_empty() {
-        let rows =
+        let mut rows =
             WorkflowRepository::share_rows_conn(&mut *conn, &plans, group_id, reason).await?;
+        WorkflowRepository::name_reports_by_others(&mut *conn, viewer, &mut rows).await?;
         applied.workflows = reported_rows("share_claims_with_team", rows, named.as_slice())?;
     }
     Ok(applied)
