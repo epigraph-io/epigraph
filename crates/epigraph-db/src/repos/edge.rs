@@ -3893,6 +3893,51 @@ impl EdgeRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
+    /// How many links that contradict or refute `claim_id` the viewer can read:
+    /// in-force, accepted `contradicts` and `refutes` links from a current
+    /// claim, and, since `contradicts` is symmetric, those stored the other way
+    /// round. A supersession leaves them on the claim it retires, so its caller
+    /// is told how many no longer count.
+    ///
+    /// Filtered by the edge predicate and the other claim's, as
+    /// [`Self::claim_dependents`] is.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn count_contradictions<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<i64, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT COUNT(*)
+            FROM edges e
+            JOIN claims c
+              ON c.id = CASE WHEN e.target_id = $1 THEN e.source_id ELSE e.target_id END
+             AND c.is_current = true AND c.id <> $1
+            WHERE e.source_type = 'claim'
+              AND e.target_type = 'claim'
+              AND (
+                    (e.target_id = $1 AND lower(e.relationship) IN ('contradicts', 'refutes'))
+                 OR (e.source_id = $1 AND lower(e.relationship) = 'contradicts')
+              )
+              AND e.candidate_state = 'committed'
+              AND {EDGE_IN_FORCE}
+              /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */
+            "#
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// One step of a selection walk (backlog 02d9e9a1,
     /// `epigraph_engine::visibility_act::plan_selection`): every in-force
     /// claim-to-claim edge `viewer` can read with a relationship in
@@ -4550,6 +4595,31 @@ impl EdgeRepository {
             .fetch_optional(&mut *conn)
             .await?;
         Ok(found.unwrap_or(false))
+    }
+
+    /// Lock `edge_ids` as [`Self::lock_in_force`] does, all in one statement and
+    /// in id order, and return `(edge, target)` of each that is in force under
+    /// the lock. Neither can change until the transaction ends.
+    ///
+    /// Maintenance connection only: an edge the session may not update is not
+    /// returned.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, edge_ids))]
+    pub async fn lock_targets_in_force(
+        conn: &mut sqlx::PgConnection,
+        edge_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+        let in_force = EDGE_IN_FORCE.replace("now()", "clock_timestamp()");
+        Ok(sqlx::query_as(&format!(
+            "-- VISIBILITY-EXEMPT: maintenance lock; the caller's own selection of edges, read on the privileged connection.\n\
+             SELECT e.id, e.target_id FROM edges e \
+              WHERE e.id = ANY($1) AND {in_force} ORDER BY e.id FOR SHARE"
+        ))
+        .bind(edge_ids)
+        .fetch_all(&mut *conn)
+        .await?)
     }
 
     /// Whether `to` is reachable from `from` along IN-FORCE edges whose

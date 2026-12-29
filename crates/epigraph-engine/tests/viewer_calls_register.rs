@@ -166,6 +166,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::regenerate_superseded_edge_factors_conn",
             "failed",
+            "keep_belief_step_pending",
             "record_belief",
         ],
     ),
@@ -466,6 +467,40 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "retraction_cascade.rs",
         "cascade_after_supersede",
         &["supersede_delta::retired_source_edge_bbas"],
+    ),
+    // maintenance: the support a supersession moved, read, then deleted from
+    // the retired claim before it is wired onto the successor.
+    (
+        "retraction_cascade.rs",
+        "move_support",
+        &["is_compound_target", "supersede_delta::moved_support"],
+    ),
+    (
+        "retraction_cascade.rs",
+        "move_round",
+        &[
+            "EdgeRepository::lock_targets_in_force",
+            "supersede_delta::reached_from",
+        ],
+    ),
+    (
+        "retraction_cascade.rs",
+        "move_one",
+        &["MassFunctionRepository::delete_for_edge"],
+    ),
+    // maintenance: a trial fold, always rolled back.
+    (
+        "retraction_cascade.rs",
+        "interval_without",
+        &[
+            "MassFunctionRepository::delete_for_edge",
+            "claim_holds_belief_cache",
+        ],
+    ),
+    (
+        "retraction_cascade.rs",
+        "rederive_outgoing",
+        &["is_compound_target"],
     ),
     // write: the cascade's invalidations and repairs.
     (

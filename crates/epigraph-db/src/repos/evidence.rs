@@ -1436,8 +1436,8 @@ impl EvidenceRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
-    /// The evidence claim `claim_id` cites through a `claim -> evidence` edge,
-    /// one id per edge, oldest edge first, as `viewer` reads the edge and the
+    /// The evidence claim `claim_id` cites through a `claim -> evidence` edge in
+    /// force, one id per edge, oldest edge first, as `viewer` reads the edge and the
     /// evidence.
     ///
     /// Backs `GET /api/v1/claims/:id/provenance`.
@@ -1457,6 +1457,7 @@ impl EvidenceRepository {
              WHERE ed.source_id = $1 \
                AND ed.source_type = 'claim' \
                AND ed.target_type = 'evidence' \
+               AND (ed.valid_to IS NULL OR ed.valid_to > now()) \
                /* {EDGE_VISIBILITY:ed} */ /* {VISIBILITY:ev} */ \
              ORDER BY ed.created_at ASC, ed.id ASC",
             2,

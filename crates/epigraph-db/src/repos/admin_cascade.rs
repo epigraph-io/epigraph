@@ -22,7 +22,9 @@
 //!   every row the replay reads was written by that definer or by a
 //!   privileged session.
 //! * [`EVENT_FAILED`]: the repair started on the maintenance connection and
-//!   failed; nothing of it committed. Replayable like a deferral.
+//!   failed; nothing of it committed. Replayable like a deferral. Also written
+//!   after an applied supersession whose belief step reported an error
+//!   ([`BELIEF_STEP_FAILED`]), so the replay takes that up again.
 //! * [`EVENT_BELIEF`]: the belief re-derivation after an applied repair.
 //! * [`EVENT_CONTINUED`]: a widening act's repair that committed a part of its
 //!   work; it answers nothing, and the next replay goes on from it.
@@ -67,6 +69,12 @@ pub const EVENT_DEFERRED: &str = "cascade.deferred";
 /// maintenance connection and failed (rolled back). Like a deferral, it is
 /// replayable: the repair is idempotent and re-verifies the committed act.
 pub const EVENT_FAILED: &str = "cascade.admin_failed";
+
+/// The `details.reason_code` of an [`EVENT_FAILED`] row whose repair applied and
+/// committed while the belief re-derivation after it did not finish. Written
+/// after the [`EVENT_APPLIED`] row, so it is pending until a replay finishes.
+/// `PENDING_CTE` spells it out.
+pub const BELIEF_STEP_FAILED: &str = "belief_step_failed";
 
 /// `security_events.event_type` of the belief re-derivation that follows an
 /// applied repair. Written after the repair's own [`EVENT_APPLIED`] row has
@@ -395,8 +403,10 @@ pub async fn record<'e, E: sqlx::PgExecutor<'e>>(
 /// [`EVENT_RETIRED`] row for the same cause and subject at or after it (the
 /// rows the next applied row for that cascade closes); `pend` keeps one per
 /// (cause, subject), its oldest; `counted` adds the number of [`EVENT_FAILED`]
-/// rows written for that cascade since. Binds: `$1` deferred, `$2` failed,
-/// `$3` applied, `$4` retired.
+/// rows written for that cascade since, and every one its belief step wrote
+/// ([`BELIEF_STEP_FAILED`]): each run of such a cascade writes its own applied
+/// row, so counting since the last one would retry it without end. Binds: `$1`
+/// deferred, `$2` failed, `$3` applied, `$4` retired.
 ///
 /// The subject is compared NORMALISED (lower case, hex digits only, a
 /// `urn:uuid:` prefix dropped): the replay parses it as a UUID, which accepts
@@ -430,7 +440,8 @@ const PENDING_CTE: &str = "\
                  WHERE f.event_type = $2 \
                    AND f.cause IS NOT DISTINCT FROM p.cause \
                    AND f.subj IS NOT DISTINCT FROM p.subj \
-                   AND f.created_at >= p.created_at) AS failures \
+                   AND (f.created_at >= p.created_at \
+                        OR f.details->>'reason_code' = 'belief_step_failed')) AS failures \
           FROM pend p) ";
 
 /// One pending cascade: the row to replay, its details, and how many times
@@ -795,9 +806,6 @@ pub async fn unfollowed_feeders(
 /// followed up. An act of a caller's own session asks [`unfollowed_feeders`],
 /// and fails there.
 ///
-/// `to_regprocedure` names the function to a login that may not execute it too:
-/// such a login fails here, and does not pass for a database without 555.
-///
 /// # Errors
 /// `DbError::QueryFailed` on a failed query.
 pub async fn unfollowed_feeders_if_defined(
@@ -805,15 +813,29 @@ pub async fn unfollowed_feeders_if_defined(
     holders: &[Uuid],
     except: &[Uuid],
 ) -> Result<Vec<(Uuid, Uuid)>, DbError> {
-    let defined: bool = sqlx::query_scalar(
-        "SELECT to_regprocedure('public.epigraph_unfollowed_feeders(uuid[], uuid[])') IS NOT NULL",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if !defined {
+    if !unfollowed_feeders_defined(&mut *conn).await? {
         return Ok(Vec::new());
     }
     unfollowed_feeders(conn, holders, except).await
+}
+
+/// Whether this database has migration 555's function.
+///
+/// `to_regprocedure` names the function to a login that may not execute it too:
+/// such a login fails when it asks, and does not pass for a database without 555.
+/// The types are qualified, so that a session's own type `uuid` hides nothing.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unfollowed_feeders_defined<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_regprocedure('public.epigraph_unfollowed_feeders(\
+           pg_catalog.uuid[], pg_catalog.uuid[])') IS NOT NULL",
+    )
+    .fetch_one(executor)
+    .await?)
 }
 
 /// `opn AS (...)`: the open client transactions that can have written a claim or

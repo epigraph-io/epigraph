@@ -555,3 +555,119 @@ async fn recall_context_returns_no_candidate_link_or_neighbour(pool: PgPool) {
     let bridges = ctx.atom_atom_links_by_atom.get(&atom).into_iter().flatten();
     assert_eq!(set(bridges.map(|(b, _)| *b)), set([live[1]]));
 }
+
+/// The argument links beside a paragraph, the paper a paragraph comes from and
+/// the paper of a corroborating claim: a retired link is not a hit's context,
+/// also where it is the only one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_context_does_not_cross_a_retired_argument_link_or_attribution(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "retired-links").await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let p = claim(&pool, agent, "argument: hit p", 2, None).await;
+    let mut violations: Vec<String> = Vec::new();
+    let mut neighbours = Vec::new();
+    let mut attributed = Vec::new();
+    for (name, offset) in [
+        ("live", None),
+        ("past", Some("-1 second")),
+        ("ahead", Some("1 hour")),
+    ] {
+        let next = claim(&pool, agent, &format!("argument: after p, {name}"), 2, None).await;
+        let before = claim(
+            &pool,
+            agent,
+            &format!("argument: before p, {name}"),
+            2,
+            None,
+        )
+        .await;
+        edge(&pool, p, next, "continues_argument", false).await;
+        edge(&pool, before, p, "continues_argument", false).await;
+        let cor = claim(
+            &pool,
+            agent,
+            &format!("argument: corroborates, {name}"),
+            2,
+            None,
+        )
+        .await;
+        edge(&pool, cor, p, "corroborates", false).await;
+        let doi = format!("10.9999/argument-{name}");
+        let paper: Uuid =
+            sqlx::query_scalar("INSERT INTO papers (doi, title) VALUES ($1, 'p') RETURNING id")
+                .bind(&doi)
+                .fetch_one(&pool)
+                .await
+                .expect("paper");
+        for target in [next, cor] {
+            sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+                 VALUES ($1, 'paper', $2, 'claim', 'asserts')",
+            )
+            .bind(paper)
+            .bind(target)
+            .execute(&pool)
+            .await
+            .expect("asserts");
+        }
+        sqlx::query(
+            "UPDATE edges SET valid_to = now() + $2::interval \
+              WHERE relationship IN ('continues_argument', 'asserts') \
+                AND (source_id = ANY($1) OR target_id = ANY($1))",
+        )
+        .bind(vec![next, before, cor])
+        .bind(offset)
+        .execute(&pool)
+        .await
+        .expect("set valid_to");
+        let in_force = name != "past";
+        if in_force {
+            neighbours.extend([next, before]);
+        }
+        attributed.push((name, next, cor, in_force.then_some(doi)));
+    }
+
+    // Each `next` is a hit itself, so its paper is asked for whether or not p
+    // reaches it.
+    let hits: Vec<Uuid> = std::iter::once(p)
+        .chain(attributed.iter().map(|a| a.1))
+        .collect();
+    let ctx = fetch_batched_context(&pool, &viewer, &hits, 50, 50, 50)
+        .await
+        .expect("fetch_batched_context");
+    check(
+        &mut violations,
+        "continues_argument",
+        set(ctx
+            .continues_argument_by_paragraph
+            .get(&p)
+            .into_iter()
+            .flatten()
+            .copied()),
+        set(neighbours),
+    );
+    let cors = ctx
+        .corroborates_by_paragraph
+        .get(&p)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(cors.len(), 3, "an attribution never drops the neighbour");
+    for (name, next, cor, want) in attributed {
+        let paper = ctx.paper_meta.get(&next).and_then(|m| m.doi.clone());
+        if paper != want {
+            violations.push(format!("paper of a paragraph, {name}: got {paper:?}"));
+        }
+        let doi = cors
+            .iter()
+            .find(|c| c.claim_id == cor)
+            .and_then(|c| c.paper_doi.clone());
+        if doi != want {
+            violations.push(format!("paper of a corroborator, {name}: got {doi:?}"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "recall context crossed a retired link, or dropped one in force:\n  {}",
+        violations.join("\n  ")
+    );
+}

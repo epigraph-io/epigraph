@@ -1602,6 +1602,7 @@ impl WorkflowRepository {
                     b.similarity * 0.6 + b.truth_value * 0.2 + LEAST(b.edge_count::float / 10.0, 1.0) * 0.2 AS hybrid_score, \
                     (SELECT e2.source_id::text FROM edges e2 \
                      WHERE e2.target_id = b.id AND e2.relationship IN ('variant_of', 'supersedes') \
+                       AND (e2.valid_to IS NULL OR e2.valid_to > now()) \
                        /* {EDGE_VISIBILITY:e2} */ LIMIT 1) AS parent_id \
              FROM base b \
              ORDER BY hybrid_score DESC \
@@ -1662,6 +1663,7 @@ impl WorkflowRepository {
                     b.truth_value * 0.5 + LEAST(b.edge_count::float / 10.0, 1.0) * 0.5 AS hybrid_score, \
                     (SELECT e2.source_id::text FROM edges e2 \
                      WHERE e2.target_id = b.id AND e2.relationship IN ('variant_of', 'supersedes') \
+                       AND (e2.valid_to IS NULL OR e2.valid_to > now()) \
                        /* {EDGE_VISIBILITY:e2} */ LIMIT 1) AS parent_id \
              FROM base b \
              ORDER BY hybrid_score DESC \
@@ -1800,7 +1802,8 @@ impl WorkflowRepository {
     /// Walk up `variant_of` or `supersedes` edges to find the lineage root ancestor.
     ///
     /// Returns `workflow_id` itself if it has no parent (is already a root).
-    /// The root is the ancestor with no outgoing `variant_of` or `supersedes` edge.
+    /// The root is the ancestor with no outgoing `variant_of` or `supersedes`
+    /// edge. A retired edge (`valid_to` reached) is no parent.
     pub async fn find_lineage_root<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -1819,7 +1822,7 @@ impl WorkflowRepository {
                 JOIN edges e ON e.source_id = a.id
                     AND e.relationship IN ('variant_of', 'supersedes')
                     AND e.source_type = 'claim' AND e.target_type = 'claim'
-                WHERE true /* {EDGE_VISIBILITY:e} */
+                WHERE (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
             )
             SELECT a.id FROM ancestors a
             WHERE NOT EXISTS (
@@ -1827,6 +1830,7 @@ impl WorkflowRepository {
                 WHERE e.source_id = a.id
                   AND e.relationship IN ('variant_of', 'supersedes')
                   AND e.source_type = 'claim' AND e.target_type = 'claim'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
             )
             LIMIT 1
             "#,
@@ -1842,8 +1846,8 @@ impl WorkflowRepository {
     }
 
     /// The immediate parent of a workflow variant: the `target` of its outgoing
-    /// `variant_of`/`supersedes` edge (the workflow this one was derived from).
-    /// Returns `None` for a lineage root (no such outgoing edge). One hop only —
+    /// `variant_of`/`supersedes` edge in force (the workflow this one was derived
+    /// from). Returns `None` for a lineage root (no such outgoing edge). One hop only —
     /// unlike [`find_lineage_root`], which walks to the ancestral root. Matches
     /// that method's relationship set and claim→claim typing.
     ///
@@ -1861,6 +1865,7 @@ impl WorkflowRepository {
             WHERE e.source_id = $1
               AND e.relationship IN ('variant_of', 'supersedes')
               AND e.source_type = 'claim' AND e.target_type = 'claim'
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {EDGE_VISIBILITY:e} */
             LIMIT 1
             "#,

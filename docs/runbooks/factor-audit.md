@@ -57,8 +57,8 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
      who can read the factor, and someone has to accept that.
 
    After migration 518, D2 also takes the factor of a `refines` or
-   `derived_from` edge that holds the slot of a parallel edge which does carry
-   belief (`REKEY refines -> supports`): the re-key gives that edge its
+   `derived_from` edge (after 572, a `derives_from` one too) that holds the slot
+   of a parallel edge which does carry belief (`REKEY refines -> supports`): the re-key gives that edge its
    factor, with its own potential. A factor keyed to a `decomposes_to` edge
    that belief propagation reads is treated the same way.
 6. After EACH apply, repeat step 4 into a new file. The applied class must be
@@ -76,7 +76,8 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
    slot held by a `decomposes_to` row.
 
    After migration 518, class C2 also takes the other factors of `refines` and
-   `derived_from` edges, which mint none any more: those with no
+   `derived_from` edges (after 572, of `derives_from` ones too), which mint none
+   any more: those with no
    belief-carrying edge to pass to. Regeneration mints nothing for them
    (`REGENERATED-NONE`), so the apply removes them.
 
@@ -102,6 +103,10 @@ not stored again.
   names that link. The dry run of step 4 counts such links apart and does not
   list them. Of repeats that all hold none, it lists each, and the repair stores
   one entry.
+- **A chain takes more than one round.** A number may be lower until its links
+  are derived again, and a link is listed only once its source has a belief to
+  give. So after an `--apply`, repeat the dry run of step 4 and repair what it
+  lists then, until it lists none that you want repaired.
 - **Sealed links are repaired like others.** A seal of a claim or of a link
   leaves its factors and belief entries in place, and so does a normal write.
   Their lines end in `sealed`, and the last line counts them (`sealed=`).

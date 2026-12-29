@@ -1126,3 +1126,166 @@ async fn a_cycle_of_retirement_records_ends_the_walk(pool: PgPool) {
     .expect("the cascade ends on a cycle");
     assert_records_moved(&pool, &s, second, third, "the cascade").await;
 }
+
+/// A private workflow of `group` that `executes` `claim`.
+async fn executed_by_a_private_workflow(pool: &PgPool, claim: Uuid, group: Uuid) {
+    let workflow: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, visibility, owner_group_id) \
+         VALUES (gen_random_uuid(), $1, 0, 'measure the yield', 'group', $2) RETURNING id",
+    )
+    .bind(format!("private-{group}-{claim}"))
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a private workflow");
+    edge(pool, (workflow, "workflow"), (claim, "claim"), "executes").await;
+}
+
+/// A workflow the claim's owner cannot read does not make the claim a step: its
+/// observations follow the restatement, on the first run and on a replay that
+/// finds the link only then.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_the_owner_cannot_read_makes_no_step(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-own").await;
+    let (_, other) = fixture::seed_agent_with_group(&pool, "rec-other").await;
+    let claim = claim_of(&pool, author, group, "the yield rises with heat").await;
+    executed_by_a_private_workflow(&pool, claim, other).await;
+    let s = seed_step_records(&pool, author, group, claim).await;
+
+    let head = supersede_act(&pool, author, group, claim).await;
+    cascade(&pool, claim, head).await;
+    assert_records_moved(&pool, &s, claim, head, "the first run").await;
+
+    let late = seed_step_records(&pool, author, group, claim).await;
+    cascade(&pool, claim, head).await;
+    assert_records_moved(&pool, &late, claim, head, "the replay").await;
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events \
+          WHERE event_type = 'cascade.moved_step' AND details->>'subject_id' = $1::text",
+    )
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("read the moved-step rows");
+    assert_eq!(marked, 0, "no run recorded the claim as a step");
+}
+
+/// An author who reads the workflow's group through a role reads the workflow,
+/// so it makes the claim a step as a membership does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_workflow_read_through_a_role_makes_a_step(pool: PgPool) {
+    use sqlx::Executor;
+    let (author, group) = fixture::seed_human_operator(&pool, "rec-role").await;
+    let (admin, _) = fixture::seed_human_operator(&pool, "rec-role-admin").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    conn.execute("SET SESSION AUTHORIZATION epigraph_maintenance")
+        .await
+        .expect("act as the maintenance role");
+    let team: Uuid =
+        sqlx::query_scalar("SELECT public.epigraph_create_team_group('rec-role-team', $1, 'test')")
+            .bind(admin)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("create the team");
+    sqlx::query(
+        "SELECT public.epigraph_define_group_role('role:rec-role', 'a reading role', $1, \
+                                                  'reader', true, 'test')",
+    )
+    .bind(team)
+    .execute(&mut *conn)
+    .await
+    .expect("define the role");
+    sqlx::query(
+        "SELECT public.epigraph_grant_role('role:rec-role', $1, now() - interval '1 minute', \
+                                           NULL, NULL, 'test')",
+    )
+    .bind(author)
+    .execute(&mut *conn)
+    .await
+    .expect("grant the role");
+    conn.execute("RESET SESSION AUTHORIZATION")
+        .await
+        .expect("reset");
+    drop(conn);
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_memberships WHERE group_id = $1 AND agent_id = $2)",
+    )
+    .bind(team)
+    .bind(author)
+    .fetch_one(&pool)
+    .await
+    .expect("read the memberships");
+    assert!(!member, "PREMISE: the author has the role only");
+
+    let claim = claim_of(&pool, author, group, "S1: measure the yield").await;
+    executed_by_a_private_workflow(&pool, claim, team).await;
+    let s = seed_step_records(&pool, author, group, claim).await;
+    let before = ends(&pool, &s.records).await;
+    restate(&pool, author, group, claim).await;
+    assert_records_stay(&before, &ends(&pool, &s.records).await, claim);
+}
+
+/// A workflow of the claim's own group makes it a step although its author has
+/// left that group since.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_of_the_claims_group_makes_a_step_after_its_author_left(pool: PgPool) {
+    let (author, _) = fixture::seed_agent_with_group(&pool, "rec-gone").await;
+    let (_, team) = fixture::seed_agent_with_group(&pool, "rec-gone-team").await;
+    fixture::seed_membership(&pool, author, team, "writer").await;
+    let claim = claim_of(&pool, author, team, "S1: measure the yield").await;
+    executed_by_a_private_workflow(&pool, claim, team).await;
+    let s = seed_step_records(&pool, author, team, claim).await;
+    let before = ends(&pool, &s.records).await;
+    let head = supersede_act(&pool, author, team, claim).await;
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(team)
+    .bind(author)
+    .execute(&pool)
+    .await
+    .expect("revoke the membership");
+    cascade(&pool, claim, head).await;
+    assert_records_stay(&before, &ends(&pool, &s.records).await, claim);
+}
+
+/// A private workflow of the claim's own group, and one of another group its
+/// author is a member of, do make it a step; a membership that was revoked
+/// does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_workflow_the_owner_can_read_makes_a_step(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-own-wf").await;
+    let (_, shared) = fixture::seed_agent_with_group(&pool, "rec-shared-wf").await;
+    let (_, left) = fixture::seed_agent_with_group(&pool, "rec-left-wf").await;
+    for (team, revoked) in [(shared, false), (left, true)] {
+        fixture::seed_membership(&pool, author, team, "reader").await;
+        if revoked {
+            sqlx::query(
+                "UPDATE group_memberships SET revoked_at = now() \
+                  WHERE group_id = $1 AND agent_id = $2",
+            )
+            .bind(team)
+            .bind(author)
+            .execute(&pool)
+            .await
+            .expect("revoke the membership");
+        }
+    }
+
+    for (workflow_group, is_step, what) in [
+        (group, true, "the claim's own group"),
+        (shared, true, "a group the author reads"),
+        (left, false, "a group the author left"),
+    ] {
+        let claim = claim_of(&pool, author, group, "S1: measure the yield").await;
+        executed_by_a_private_workflow(&pool, claim, workflow_group).await;
+        let s = seed_step_records(&pool, author, group, claim).await;
+        let before = ends(&pool, &s.records).await;
+        let head = restate(&pool, author, group, claim).await;
+        if is_step {
+            assert_records_stay(&before, &ends(&pool, &s.records).await, claim);
+        } else {
+            assert_records_moved(&pool, &s, claim, head, what).await;
+        }
+    }
+}

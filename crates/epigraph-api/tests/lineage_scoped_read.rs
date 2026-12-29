@@ -94,6 +94,7 @@ fn params(direction: Option<LineageDirection>) -> LineageParams {
         direction, // `None` defaults to Ancestors
         include_evidence: None,
         include_traces: None,
+        include_retired: None,
     }
 }
 
@@ -589,6 +590,7 @@ async fn walk_to_depth(
             direction: Some(direction),
             include_evidence: None,
             include_traces: None,
+            include_retired: None,
         }),
     )
     .await
@@ -684,6 +686,7 @@ async fn walk_capped(
             direction: Some(direction),
             include_evidence: None,
             include_traces: None,
+            include_retired: None,
         }),
     )
     .await
@@ -978,4 +981,85 @@ async fn the_node_cap_counts_only_claims_the_viewer_can_read(pool: PgPool) {
     assert_eq!(both.nodes.len(), 5, "both: {:?}", node_ids(&both));
     assert!(both.truncated);
     assert_eq!(both.nodes_omitted as usize, READABLE);
+}
+
+/// A retired link and what lies past it are served only with
+/// `include_retired`, each such edge marked. A link retired as derivation but in
+/// force under another relationship, which only the downward walk follows, is
+/// live in the merged answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_link_is_served_only_on_request_and_marked(pool: PgPool) {
+    let (agent, _) = seed_agent_with_group(&pool, "lineage-retired").await;
+    let root = seed_public_claim(&pool, agent, "root").await;
+    let up = seed_public_claim(&pool, agent, "ancestor").await;
+    let down = seed_public_claim(&pool, agent, "descendant").await;
+    for (source, target) in [(up, root), (root, down)] {
+        seed_edge(&pool, source, target).await;
+    }
+    sqlx::query(
+        "UPDATE edges SET relationship = 'supports', valid_to = now() - interval '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .expect("retire both links");
+    let ask = |direction, include_retired| {
+        let pool = pool.clone();
+        async move {
+            let viewer = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+                .await
+                .expect("resolve");
+            let out = get_lineage(
+                ViewerExtractor(viewer),
+                State(split_state(&pool).await),
+                Path(root),
+                Query(LineageParams {
+                    include_retired,
+                    ..params(Some(direction))
+                }),
+            )
+            .await
+            .expect("lineage")
+            .0;
+            let mut links: Vec<(Uuid, Uuid, bool)> = out
+                .edges
+                .iter()
+                .map(|e| (e.source_id, e.target_id, e.retired))
+                .collect();
+            links.sort();
+            (out.nodes.len(), links)
+        }
+    };
+    for direction in [
+        LineageDirection::Ancestors,
+        LineageDirection::Descendants,
+        LineageDirection::Both,
+    ] {
+        assert_eq!(ask(direction, None).await, (1, vec![]), "{direction:?}");
+    }
+    assert_eq!(
+        ask(LineageDirection::Ancestors, Some(true)).await,
+        (2, vec![(up, root, true)])
+    );
+    assert_eq!(
+        ask(LineageDirection::Descendants, Some(true)).await,
+        (2, vec![(root, down, true)])
+    );
+    let mut both = vec![(up, root, true), (root, down, true)];
+    both.sort();
+    assert_eq!(
+        ask(LineageDirection::Both, Some(true)).await,
+        (3, both.clone())
+    );
+
+    // `down -> up` closes a loop, so the downward walk also meets `up -> root`,
+    // which `refines` now gives in force.
+    seed_edge(&pool, down, up).await;
+    seed_edge(&pool, up, root).await;
+    sqlx::query("UPDATE edges SET relationship = 'refines' WHERE valid_to IS NULL")
+        .execute(&pool)
+        .await
+        .expect("another relationship");
+    let (_, links) = ask(LineageDirection::Both, Some(true)).await;
+    assert!(links.contains(&(up, root, false)), "{links:?}");
+    assert!(links.contains(&(root, down, true)), "{links:?}");
 }

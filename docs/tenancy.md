@@ -2457,7 +2457,9 @@ connection (`epigraph_engine::admin_cascade`). Each repair commits in ONE
 transaction with its `security_events` row (`cascade.admin_applied`) naming the
 caller, the cause and what it touched; a failed repair rolls back and is
 recorded as `cascade.admin_failed`; the belief re-derivation that follows writes
-`cascade.belief_rederived`. **Under operator decision D9 (batch W12a) no
+`cascade.belief_rederived`. When that step reports an error after a
+supersession, the edges stay moved and a `cascade.admin_failed` row with
+`reason_code` `belief_step_failed` keeps the cascade pending for the replay. **Under operator decision D9 (batch W12a) no
 request-serving process holds that connection**: the API `server` and
 `epigraph-mcp-full` (every transport) refuse to start when
 `MAINTENANCE_DATABASE_URL` is set, and attach no maintenance pool. So on a

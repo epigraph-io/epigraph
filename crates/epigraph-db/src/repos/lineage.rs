@@ -18,6 +18,9 @@
 //!   its shortest depth, a cycle ends the walk, and the work is bounded by the
 //!   claims and edges reached rather than by the number of paths (backlog
 //!   f889c86f)
+//! - A lineage is the current one: a retired link (`edges.valid_to` reached) is
+//!   not followed. The two served walks can include retired links, marked
+//!   (`get_lineage_marked_conn`, `get_descendants_marked_conn`)
 
 use crate::errors::DbError;
 use chrono::{DateTime, Utc};
@@ -92,6 +95,11 @@ pub struct LineageResult {
     /// ids are of claims the viewer can already read. Empty when no cap was
     /// given or the walk fitted under it.
     pub omitted_by_node_cap: Vec<Uuid>,
+    /// The `(child, parent)` pairs of `parent_ids` that rest on retired edges
+    /// only. Empty unless the walk was asked to include retired links; without
+    /// that, a retired edge (`valid_to` reached) is neither followed nor a
+    /// parent link.
+    pub retired_links: HashSet<(Uuid, Uuid)>,
 }
 
 /// Claim data in lineage result
@@ -167,6 +175,27 @@ struct LineageEdgeRow {
     source_id: Uuid,
     target_id: Uuid,
     relationship: String,
+    retired: bool,
+}
+
+/// Row for `get_descendants_conn`'s parent-edge query.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct DescendantEdgeRow {
+    source_id: Uuid,
+    target_id: Uuid,
+    retired: bool,
+}
+
+/// The links that no edge in force gives: a link with one live and one retired
+/// edge is live.
+fn only_retired(links: impl IntoIterator<Item = ((Uuid, Uuid), bool)>) -> HashSet<(Uuid, Uuid)> {
+    let (retired, live): (Vec<_>, Vec<_>) = links.into_iter().partition(|(_, retired)| *retired);
+    let live: HashSet<(Uuid, Uuid)> = live.into_iter().map(|(link, _)| link).collect();
+    retired
+        .into_iter()
+        .map(|(link, _)| link)
+        .filter(|link| !live.contains(link))
+        .collect()
 }
 
 /// Relationships whose ancestor sits behind an INCOMING edge
@@ -608,6 +637,7 @@ impl LineageRepository {
     ///             OR (e.source_id = l.id AND lower(e.relationship) = ANY($4)) ) -- supersedes
     ///         JOIN claims c
     ///           ON c.id = CASE WHEN e.target_id = l.id THEN e.source_id ELSE e.target_id END
+    ///         WHERE ($5 OR e.valid_to IS NULL OR e.valid_to > now())      -- $5 = include retired
     ///         EXCEPT SELECT unnest(w.visited)               -- never revisit
     ///     ) AS ids) nxt
     ///     WHERE w.depth < $2                                -- $2 = max_depth + 1
@@ -706,6 +736,26 @@ impl LineageRepository {
         max_depth: Option<i32>,
         max_nodes: Option<usize>,
     ) -> Result<LineageResult, DbError> {
+        Self::get_lineage_marked_conn(conn, viewer, claim_id, max_depth, max_nodes, false).await
+    }
+
+    /// [`Self::get_lineage_conn`], with `include_retired` to follow retired links
+    /// (`edges.valid_to` reached) as well. Every parent link
+    /// that only a retired edge gives is then in
+    /// [`LineageResult::retired_links`]. `false` leaves such links out and
+    /// returns none.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if any database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn get_lineage_marked_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        max_depth: Option<i32>,
+        max_nodes: Option<usize>,
+        include_retired: bool,
+    ) -> Result<LineageResult, DbError> {
         let max_depth = max_depth.unwrap_or(100);
 
         // The derivation relationships the walk follows, by direction (see
@@ -757,7 +807,7 @@ impl LineageRepository {
                             OR (e.source_id = l.id AND lower(e.relationship) = ANY($4::text[])) )
                         JOIN claims c
                           ON c.id = CASE WHEN e.target_id = l.id THEN e.source_id ELSE e.target_id END
-                        WHERE true
+                        WHERE ($5::bool OR e.valid_to IS NULL OR e.valid_to > now())
                           /* {VISIBILITY:c} */ /* {EDGE_VISIBILITY:e} */
                         -- EXCEPT, not `<> ALL(visited)`: a hashed or sorted
                         -- set difference, linear in the layer plus the
@@ -778,7 +828,7 @@ impl LineageRepository {
             )
             -- Hydrate once per claim. The predicate is redundant with the
             -- walk's (every id passed it) and costs no bind: every marker
-            -- resolves to the same `$5`. `ORDER BY s.id` is load-bearing: the
+            -- resolves to the same `$6`. `ORDER BY s.id` is load-bearing: the
             -- `max_nodes` cut and `topological_order` stable-sort these rows
             -- by depth, so id order breaks ties inside a depth layer.
             SELECT
@@ -794,13 +844,14 @@ impl LineageRepository {
             WHERE true /* {VISIBILITY:c} */
             ORDER BY s.id
             "#,
-            5,
+            6,
         );
         let mut lq = sqlx::query_as::<_, LineageRow>(&sql)
             .bind(claim_id)
             .bind(probe_depth(max_depth))
             .bind(&incoming)
-            .bind(&outgoing);
+            .bind(&outgoing)
+            .bind(include_retired);
         if let Some(g) = viewer.group_bind() {
             lq = lq.bind(g);
         }
@@ -851,7 +902,8 @@ impl LineageRepository {
         // the walk follows, so `parent_ids` names derivation parents only.
         let esql = viewer.splice(
             r#"
-            SELECT source_id, target_id, relationship
+            SELECT source_id, target_id, relationship,
+                   COALESCE(valid_to <= now(), false) AS retired
             FROM edges
             WHERE source_type = 'claim'
               AND target_type = 'claim'
@@ -859,14 +911,16 @@ impl LineageRepository {
               AND target_id = ANY($1)
               AND (lower(relationship) = ANY($2::text[])
                    OR lower(relationship) = ANY($3::text[]))
+              AND ($4::bool OR valid_to IS NULL OR valid_to > now())
               /* {EDGE_VISIBILITY:edges} */
             "#,
-            4,
+            5,
         );
         let mut eq = sqlx::query_as::<_, LineageEdgeRow>(&esql)
             .bind(&claim_ids)
             .bind(&incoming)
-            .bind(&outgoing);
+            .bind(&outgoing)
+            .bind(include_retired);
         if let Some(g) = viewer.group_bind() {
             eq = eq.bind(g);
         }
@@ -876,6 +930,7 @@ impl LineageRepository {
         // names its source; a `supersedes` edge `new -> old` names its target,
         // the predecessor, as the parent of the claim that replaced it.
         let mut parent_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        let mut links = Vec::with_capacity(edges.len());
         for edge in &edges {
             let (child, parent) = if outgoing.contains(&edge.relationship.to_lowercase()) {
                 (edge.source_id, edge.target_id)
@@ -883,6 +938,7 @@ impl LineageRepository {
                 (edge.target_id, edge.source_id)
             };
             parent_map.entry(child).or_default().push(parent);
+            links.push(((child, parent), edge.retired));
         }
         let cycle_detected = parent_links_have_cycle(&parent_map);
 
@@ -1020,6 +1076,7 @@ impl LineageRepository {
             truncated,
             truncated_by_depth,
             omitted_by_node_cap,
+            retired_links: only_retired(links),
         })
     }
 
@@ -1133,7 +1190,7 @@ impl LineageRepository {
                         FROM unnest(w.frontier) AS l(id)
                         JOIN edges e ON e.target_id = l.id AND e.target_type = 'claim'
                         JOIN claims c ON e.source_id = c.id AND e.source_type = 'claim'
-                        WHERE true
+                        WHERE (e.valid_to IS NULL OR e.valid_to > now())
                           /* {VISIBILITY:c} */ /* {EDGE_VISIBILITY:e} */
                         EXCEPT
                         SELECT unnest(w.visited)
@@ -1156,6 +1213,7 @@ impl LineageRepository {
             JOIN reached parent ON parent.id = re.source_id
             WHERE re.source_type = 'claim'
               AND re.target_type = 'claim'
+              AND (re.valid_to IS NULL OR re.valid_to > now())
               /* {EDGE_VISIBILITY:re} */
             "#,
             3,
@@ -1411,6 +1469,26 @@ impl LineageRepository {
         max_depth: Option<i32>,
         max_nodes: Option<usize>,
     ) -> Result<LineageResult, DbError> {
+        Self::get_descendants_marked_conn(conn, viewer, claim_id, max_depth, max_nodes, false).await
+    }
+
+    /// [`Self::get_descendants_conn`], with `include_retired` to follow retired links
+    /// (`edges.valid_to` reached) as well. Every parent link
+    /// that only a retired edge gives is then in
+    /// [`LineageResult::retired_links`]. `false` leaves such links out and
+    /// returns none.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if any database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn get_descendants_marked_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        max_depth: Option<i32>,
+        max_nodes: Option<usize>,
+        include_retired: bool,
+    ) -> Result<LineageResult, DbError> {
         let max_depth = max_depth.unwrap_or(100);
 
         // RECURSIVE CTE. The predicate is on the ANCHOR term, on the
@@ -1442,7 +1520,7 @@ impl LineageRepository {
                         FROM unnest(w.frontier) AS d(id)
                         JOIN edges e ON e.source_id = d.id AND e.source_type = 'claim'
                         JOIN claims c ON e.target_id = c.id AND e.target_type = 'claim'
-                        WHERE true
+                        WHERE ($3::bool OR e.valid_to IS NULL OR e.valid_to > now())
                           /* {VISIBILITY:c} */ /* {EDGE_VISIBILITY:e} */
                         EXCEPT
                         SELECT unnest(w.visited)
@@ -1470,11 +1548,12 @@ impl LineageRepository {
             WHERE true /* {VISIBILITY:c} */
             ORDER BY s.id
             "#,
-            3,
+            4,
         );
         let mut dq = sqlx::query_as::<_, LineageRow>(&sql)
             .bind(claim_id)
-            .bind(probe_depth(max_depth));
+            .bind(probe_depth(max_depth))
+            .bind(include_retired);
         if let Some(g) = viewer.group_bind() {
             dq = dq.bind(g);
         }
@@ -1505,21 +1584,25 @@ impl LineageRepository {
         // Query edges to build parent relationships (for descendants, parents are in reverse)
         let esql = viewer.splice(
             r#"
-            SELECT source_id, target_id
+            SELECT source_id, target_id,
+                   COALESCE(valid_to <= now(), false) AS retired
             FROM edges
             WHERE source_type = 'claim'
               AND target_type = 'claim'
               AND source_id = ANY($1)
               AND target_id = ANY($1)
+              AND ($2::bool OR valid_to IS NULL OR valid_to > now())
               /* {EDGE_VISIBILITY:edges} */
             "#,
-            2,
+            3,
         );
-        let mut eq = sqlx::query_as::<_, EdgeQueryRow>(&esql).bind(&claim_ids);
+        let mut eq = sqlx::query_as::<_, DescendantEdgeRow>(&esql)
+            .bind(&claim_ids)
+            .bind(include_retired);
         if let Some(g) = viewer.group_bind() {
             eq = eq.bind(g);
         }
-        let edges: Vec<EdgeQueryRow> = eq.fetch_all(&mut *conn).await?;
+        let edges: Vec<DescendantEdgeRow> = eq.fetch_all(&mut *conn).await?;
 
         // Build parent map (source supports target)
         let mut parent_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
@@ -1530,6 +1613,11 @@ impl LineageRepository {
                 .push(edge.source_id);
         }
         let cycle_detected = parent_links_have_cycle(&parent_map);
+        let retired_links = only_retired(
+            edges
+                .iter()
+                .map(|e| ((e.target_id, e.source_id), e.retired)),
+        );
 
         // Query all evidence for claims in lineage
         let vsql = viewer.splice(
@@ -1665,6 +1753,7 @@ impl LineageRepository {
             truncated,
             truncated_by_depth,
             omitted_by_node_cap,
+            retired_links,
         })
     }
 
@@ -1725,7 +1814,7 @@ impl LineageRepository {
                         FROM unnest(w.frontier) AS d(id)
                         JOIN edges e ON e.source_id = d.id AND e.source_type = 'claim'
                         JOIN claims c ON e.target_id = c.id AND e.target_type = 'claim'
-                        WHERE true
+                        WHERE (e.valid_to IS NULL OR e.valid_to > now())
                           /* {VISIBILITY:c} */ /* {EDGE_VISIBILITY:e} */
                         EXCEPT
                         SELECT unnest(w.visited)
@@ -1821,7 +1910,7 @@ impl LineageRepository {
                         FROM unnest(w.frontier) AS f(id)
                         JOIN edges e ON e.target_id = f.id AND e.target_type = 'claim'
                         JOIN claims c ON e.source_id = c.id AND e.source_type = 'claim'
-                        WHERE true
+                        WHERE (e.valid_to IS NULL OR e.valid_to > now())
                           /* {VISIBILITY:c} */ /* {EDGE_VISIBILITY:e} */
                         EXCEPT
                         SELECT unnest(w.visited)
@@ -1850,7 +1939,7 @@ impl LineageRepository {
                         FROM unnest(w.frontier) AS f(id)
                         JOIN edges e ON e.target_id = f.id AND e.target_type = 'claim'
                         JOIN claims c ON e.source_id = c.id AND e.source_type = 'claim'
-                        WHERE true
+                        WHERE (e.valid_to IS NULL OR e.valid_to > now())
                           /* {VISIBILITY:c} */ /* {EDGE_VISIBILITY:e} */
                         EXCEPT
                         SELECT unnest(w.visited)

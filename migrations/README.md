@@ -8395,7 +8395,8 @@ the commit that closes it. No block is open.
 - **518**: `neutral_relations_mint_no_factor`. `epigraph_mint_edge_factor(edges)`
   (417) returns early for a `refines` or `derived_from` edge, as it does for `decomposes_to`: both
   are neutral, so neither the INSERT trigger nor a candidate's commit mints a factor for one. The
-  match is exact: `DERIVED_FROM` is a different relationship, and it and `derives_from` still mint.
+  match is exact: `DERIVED_FROM` is a different relationship and still mints, and so did
+  `derives_from` until 572.
   `edge_to_factor_type` keeps both rows (graph views read it for weights), and
   `REGENERATE_EDGE_FACTORS_SQL` and the operator tools' `mints_factor_sql` change with it. No table,
   policy, grant or row changes; existing factors stay until `factor-audit --class D2`, then `--class C2`, re-keys or removes them.
@@ -8758,6 +8759,25 @@ the commit that closes it. No block is open.
   `epigraph-mcp/tests/ingest_author_orcid.rs`. Undo: `docs/runbooks/556-undo.sql` (idempotent);
   corrected names stay. **Deploy order:** after 476, before the binaries whose route and tool call
   it. **Validated on throwaway databases only.**
+
+- **572**: `derives_from_mints_no_factor`. `epigraph_mint_edge_factor(edges)` (518) also returns
+  early for a `derives_from` edge: it says how a claim came to be, as `derived_from` does, and no
+  BBA is written for it. `edge_to_factor_type` keeps the row, and `REGENERATE_EDGE_FACTORS_SQL` and
+  `mints_factor_sql` change with it, as for 518. No table, policy, grant or row changes; existing
+  factors stay until `factor-audit --class D2`, then `--class C2`, re-keys or removes them.
+  **Precondition** (`55000`, nothing changed): 518's body, `4f078c39ab4c00dd74f30702db712fb1`.
+  Pinned by `epigraph-db/tests/neutral_relations_mint_no_factor_518.rs` and, for what belief
+  propagation gives, `epigraph-api/tests/bp_atom_level_retire_apply.rs`. Undo:
+  `docs/runbooks/572-undo.sql`, before `518-undo.sql`. **Deploy order:** none against the binaries.
+  **Validated on throwaway databases only.**
+
+- **573**: `alternative_views_in_force`. The view `alternative_set` (042, `security_invoker` since
+  077) groups two claims only by an `alternative_of` link in force; `alt_set_decisions` (043) reads
+  it and follows. `FactorRepository::bp_alternative_sets` already left a retired link out, so the
+  view and belief propagation now agree on it. The columns, the owner and the pair's unique index
+  stay: a retired link still occupies its pair. No table, policy, grant or row changes. Pinned by
+  `epigraph-db/tests/alternative_views_573.rs`. Undo: `docs/runbooks/573-undo.sql`, in any order.
+  **Deploy order:** none against the binaries. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

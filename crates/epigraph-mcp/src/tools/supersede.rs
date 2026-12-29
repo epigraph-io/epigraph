@@ -64,6 +64,12 @@ pub async fn supersede_claim(
     let dependents = epigraph_db::EdgeRepository::claim_dependents(&mut *tx, viewer, old)
         .await
         .map_err(internal_error)?;
+    // The links that contradict the claim stay on it, so they are counted for
+    // the caller, through the same viewer.
+    let contradictions_left =
+        epigraph_db::EdgeRepository::count_contradictions(&mut *tx, viewer, old)
+            .await
+            .map_err(internal_error)?;
 
     // THE ACT (migration 117): retire the claim, insert the replacement and the
     // `supersedes` edge. It does NOT migrate the old claim's other edges: an
@@ -156,6 +162,7 @@ pub async fn supersede_claim(
             "cascade": cascade,
             "belief_cascade": belief_cascade,
             "dependents": dependents,
+            "contradictions_left": contradictions_left,
         }))
         .map_err(internal_error)?,
     )]))

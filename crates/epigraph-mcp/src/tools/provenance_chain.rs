@@ -39,6 +39,9 @@ struct ChainEdge {
     source: String,
     target: String,
     relationship: String,
+    /// A retired link; only with `include_retired`, and absent on a live one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,12 +199,13 @@ async fn chain_result(
     let max_depth = params.max_depth.unwrap_or(4);
 
     let mut read = server.read_as(viewer, tool).await?;
-    let chain = ProvenanceChainRepository::chain_conn(
+    let chain = ProvenanceChainRepository::chain_marked_conn(
         &mut read,
         viewer,
         claim_id,
         max_depth,
         params.relationships.as_deref(),
+        params.include_retired.unwrap_or(false),
     )
     .await
     .map_err(internal_error)?;
@@ -234,6 +238,7 @@ async fn chain_result(
                 source: e.source.to_string(),
                 target: e.target.to_string(),
                 relationship: e.relationship,
+                retired: e.retired,
             })
             .collect(),
         truncated: chain.truncated,

@@ -172,6 +172,102 @@ async fn a_deferred_supersede_names_every_readable_dependent(pool: PgPool) {
     );
 }
 
+/// The answer counts the links that contradict or refute the retired claim and
+/// stay with it: those from a current claim, in force and accepted, that the
+/// caller can read, and a `contradicts` stored the other way round.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supersede_counts_the_contradictions_that_stay(pool: PgPool) {
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let agent = server.server_agent_id().await.expect("server agent");
+    let group = personal_group_of(&pool, agent).await;
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+        .await
+        .expect("resolve");
+    let (stranger, stranger_group) = fixture::seed_agent_with_group(&pool, "stranger").await;
+
+    for against in [true, false] {
+        let a =
+            fixture::seed_group_claim(&pool, agent, group, &format!("restate me {against}")).await;
+        let other = |tag: &'static str| {
+            let pool = pool.clone();
+            async move { fixture::seed_public_claim(&pool, agent, &format!("{tag} {against}")).await }
+        };
+        insert_claim_edge(&pool, other("a supporter").await, a, "supports").await;
+        // Outgoing: A's own refutation is not made against A.
+        insert_claim_edge(&pool, a, other("refuted by A").await, "refutes").await;
+        if against {
+            insert_claim_edge(&pool, other("one").await, a, "contradicts").await;
+            insert_claim_edge(&pool, other("two").await, a, "refutes").await;
+            insert_claim_edge(&pool, a, other("three").await, "contradicts").await;
+        }
+        // Not counted: retired, undecided, from a retired claim, unreadable
+        // claim, unreadable link.
+        let retired = other("four").await;
+        insert_claim_edge(&pool, retired, a, "contradicts").await;
+        let waiting = other("five").await;
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state) \
+             VALUES ($1, 'claim', $2, 'claim', 'contradicts', 'candidate')",
+        )
+        .bind(waiting)
+        .bind(a)
+        .execute(&pool)
+        .await
+        .expect("a link nobody decided");
+        let gone = other("six").await;
+        insert_claim_edge(&pool, gone, a, "contradicts").await;
+        for (sql, id) in [
+            (
+                "UPDATE edges SET valid_to = now() - interval '1 hour' WHERE source_id = $1",
+                retired,
+            ),
+            ("UPDATE claims SET is_current = false WHERE id = $1", gone),
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("take it out of the count");
+        }
+        let private =
+            fixture::seed_group_claim(&pool, stranger, stranger_group, &format!("p {against}"))
+                .await;
+        fixture::seed_edge_owned_by(&pool, private, a, "group", group).await;
+        let hidden = other("behind a hidden link").await;
+        let hidden = fixture::seed_edge_owned_by(&pool, hidden, a, "group", stranger_group).await;
+        sqlx::query(
+            "UPDATE edges SET relationship = 'contradicts' WHERE id = $1 OR source_id = $2",
+        )
+        .bind(hidden)
+        .bind(private)
+        .execute(&pool)
+        .await
+        .expect("they contradict A");
+
+        let r = supersede_claim(
+            &server,
+            &viewer,
+            SupersedeClaimParams {
+                claim_id: a.to_string(),
+                content: format!("restated {against}"),
+                truth_value: 0.6,
+                reason: "count what stays".to_string(),
+                cause: None,
+            },
+            None,
+        )
+        .await
+        .expect("supersede_claim succeeds");
+        let json = first_text(&r);
+        assert_eq!(
+            json["contradictions_left"].as_i64(),
+            Some(if against { 3 } else { 0 }),
+            "{json}"
+        );
+    }
+}
+
 /// The applied path: the cascade runs, and `belief_cascade.targets` names only
 /// the BBA-backed dependent. `dependents` names the other one too.
 #[sqlx::test(migrations = "../../migrations")]

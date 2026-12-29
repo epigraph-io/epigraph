@@ -879,6 +879,11 @@ pub async fn run(
         resolved.len(),
         if opts.apply { "APPLY" } else { "DRY-RUN" }
     )?;
+    if ordered.iter().any(|(_, m)| {
+        super::restrict::is_restrict_manifest(m) || super::regroup::is_regroup_manifest(m)
+    }) {
+        super::say_without_555(conn, out).await?;
+    }
     let mut report = Report::default();
     'manifests: for (path, res, m) in &resolved {
         // A reown-workflows manifest is restored whole, in one transaction,

@@ -2025,6 +2025,14 @@
           "description": "The UUID of the claim to get provenance for",
           "type": "string"
         },
+        "include_retired": {
+          "default": null,
+          "description": "Also follow retired links (edges whose valid_to has passed). Default false: a retired link is not part of the provenance. When true, each is marked: bundle claims list `retired_parent_ids`, chain edges carry `retired: true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "max_content_chars": {
           "description": "Per-claim content character budget. Default 500, clamped to 50..=20000. Entities whose content was cut carry `content_truncated: true` and the original `content_chars`.",
           "format": "uint",
@@ -2095,6 +2103,14 @@
         "claim_id": {
           "description": "The UUID of the conclusion claim to trace backwards from",
           "type": "string"
+        },
+        "include_retired": {
+          "default": null,
+          "description": "Also follow retired links (edges whose valid_to has passed). Default false: a retired link is not part of the provenance. When true, such an edge carries `retired: true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "max_depth": {
           "default": null,
