@@ -83,7 +83,7 @@ async fn frames_row(
     }))
     .expect("request");
     let _created = submit_evidence(
-        write_scope(),
+        evidence_scope(),
         ViewerExtractor(viewer),
         State(state.clone()),
         Path(frame),
@@ -234,6 +234,26 @@ fn write_scope() -> epigraph_api::middleware::bearer::RequireScopeWrite {
             owner_id: Some(principal),
             client_type: epigraph_api::middleware::ClientType::Service,
             scopes: vec!["claims:write".to_string()],
+            jti: uuid::Uuid::new_v4(),
+            family_id: None,
+            elevation_claim: None,
+            elevation: None,
+            admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+            delegated_by: None,
+        },
+    )
+}
+
+/// The `evidence:write` scope of `submit_evidence`, likewise.
+fn evidence_scope() -> epigraph_api::middleware::bearer::RequireScopeEvidenceWrite {
+    let principal = uuid::Uuid::new_v4();
+    epigraph_api::middleware::bearer::RequireScopeEvidenceWrite(
+        epigraph_api::middleware::bearer::AuthContext {
+            client_id: principal,
+            agent_id: Some(principal),
+            owner_id: Some(principal),
+            client_type: epigraph_api::middleware::ClientType::Service,
+            scopes: vec!["evidence:write".to_string()],
             jti: uuid::Uuid::new_v4(),
             family_id: None,
             elevation_claim: None,

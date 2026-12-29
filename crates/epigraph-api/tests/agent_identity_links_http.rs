@@ -392,3 +392,111 @@ async fn the_profile_and_search_show_a_linked_record_under_its_human(pool: PgPoo
     let (_, body) = get(&state, outsider, &format!("/api/v1/agents/{person}")).await;
     assert!(body.get("linked_identities").is_none(), "{body}");
 }
+
+/// `PUT /api/v1/admin/agents/:id/author-name` (migration 556). What the
+/// database admits is in `epigraph-db/tests/author_name_correction_556.rs`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admin_corrects_an_author_name_over_http(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let adm = admin(&pool).await;
+    let ordinary = public_human(&pool, "Edda Marr").await;
+    let (record, writer) = ingested_author(&pool, "Cato Rennikc").await;
+    // `ingested_author` writes the authorship as an ingest before the author
+    // records did; this one is recorded.
+    let paper: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title) VALUES ('10.9999/ail.http.name', 'A Named Paper') \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("paper");
+    let scoped = app_scoped(&pool).await;
+    let v = epigraph_db::Viewer::resolve(&pool, writer)
+        .await
+        .expect("viewer");
+    let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
+    epigraph_db::create_ingest_author_edge_if_absent_conn(
+        &mut tx,
+        None,
+        "ingest_document",
+        writer,
+        record,
+        paper,
+        None,
+        Some(&epigraph_db::AuthorRecord::Name {
+            name: "cato rennikc".to_string(),
+        }),
+    )
+    .await
+    .expect("the recorded authorship");
+    tx.commit().await.expect("commit");
+
+    let put = |caller: Uuid, scopes: &'static [&'static str], id: Uuid, name: &'static str| {
+        let state = &state;
+        async move {
+            call(
+                state,
+                caller,
+                scopes,
+                Method::PUT,
+                &format!("/api/v1/admin/agents/{id}/author-name"),
+                Some(serde_json::json!({"name": name, "reason": "misspelt"})),
+            )
+            .await
+        }
+    };
+    let name = || async {
+        get(&state, ordinary, &format!("/api/v1/agents/{record}"))
+            .await
+            .1["display_name"]
+            .clone()
+    };
+    const WRITE: &[&str] = &["claims:read", "claims:write", "agents:write"];
+    for (caller, scopes, id, to, status, says) in [
+        (
+            adm,
+            WRITE,
+            record,
+            "Cato Rennick",
+            StatusCode::FORBIDDEN,
+            ADMIN,
+        ),
+        (
+            ordinary,
+            &[ADMIN][..],
+            record,
+            "Cato Rennick",
+            StatusCode::FORBIDDEN,
+            "AIL01",
+        ),
+        (
+            adm,
+            &[ADMIN][..],
+            record,
+            " ",
+            StatusCode::BAD_REQUEST,
+            "AIL02",
+        ),
+        (
+            adm,
+            &[ADMIN][..],
+            Uuid::nil(),
+            "Cato Rennick",
+            StatusCode::BAD_REQUEST,
+            "AIL02",
+        ),
+    ] {
+        let (got, body) = put(caller, scopes, id, to).await;
+        assert_eq!(got, status, "{says}: {body}");
+        assert!(body.to_string().contains(says), "{says}: {body}");
+        assert_eq!(name().await, "Cato Rennikc", "{says}: unchanged");
+    }
+    let (status, body) = put(adm, &[ADMIN], record, "Cato Rennick").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"agent_id": record, "old_name": "Cato Rennikc",
+                           "new_name": "Cato Rennick"})
+    );
+    assert_eq!(name().await, "Cato Rennick", "every reader sees it");
+}

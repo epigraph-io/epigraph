@@ -112,7 +112,8 @@ async fn submit(
     agent: Uuid,
     masses: Value,
 ) -> Value {
-    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let token =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "evidence:write"], agent);
     let resp = client
         .post(format!("http://{addr}/api/v1/frames/{frame}/evidence"))
         .bearer_auth(&token)

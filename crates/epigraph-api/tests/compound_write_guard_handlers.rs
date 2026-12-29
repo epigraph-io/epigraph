@@ -61,6 +61,26 @@ fn write_scope() -> epigraph_api::middleware::bearer::RequireScopeWrite {
     )
 }
 
+/// The `evidence:write` scope of `submit_evidence`, likewise.
+fn evidence_scope() -> epigraph_api::middleware::bearer::RequireScopeEvidenceWrite {
+    let principal = Uuid::new_v4();
+    epigraph_api::middleware::bearer::RequireScopeEvidenceWrite(
+        epigraph_api::middleware::bearer::AuthContext {
+            client_id: principal,
+            agent_id: Some(principal),
+            owner_id: Some(principal),
+            client_type: epigraph_api::middleware::ClientType::Service,
+            scopes: vec!["evidence:write".to_string()],
+            jti: Uuid::new_v4(),
+            family_id: None,
+            elevation_claim: None,
+            elevation: None,
+            admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+            delegated_by: None,
+        },
+    )
+}
+
 async fn claim(pool: &PgPool, author: Uuid, group: Uuid, visibility: &str, what: &str) -> Uuid {
     let content = format!("7435772c handlers {what} {}", Uuid::new_v4());
     sqlx::query_scalar(
@@ -139,7 +159,7 @@ async fn evidence(
     }))
     .expect("evidence request");
     submit_evidence(
-        write_scope(),
+        evidence_scope(),
         ViewerExtractor(viewer),
         State(state.clone()),
         Path(frame),

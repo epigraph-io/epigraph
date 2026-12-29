@@ -144,7 +144,6 @@ fn claims_write_routes() -> Vec<(Method, String)> {
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     vec![
         (Method::POST, "/api/v1/frames".into()),
-        (Method::POST, format!("/api/v1/frames/{a}/evidence")),
         (Method::POST, format!("/api/v1/frames/{a}/refine")),
         (
             Method::POST,
@@ -210,6 +209,25 @@ async fn every_gated_route_refuses_a_token_without_its_scope(pool: PgPool) {
     w.assert_refused(Method::POST, uri, READ_WRITE, "claims:admin", &empty)
         .await;
     w.assert_admitted(Method::POST, uri, ADMIN, &empty).await;
+}
+
+/// The three belief-evidence routes ask for `evidence:write`, as their MCP
+/// twins do: `claims:write` alone is refused by name, and `evidence:write`
+/// alone passes the gate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn belief_evidence_routes_ask_for_evidence_write(pool: PgPool) {
+    let w = world(pool, "evidence-scope").await;
+    let (id, empty) = (Uuid::new_v4(), json!({}));
+    for uri in [
+        format!("/api/v1/frames/{id}/evidence"),
+        format!("/api/v1/mass-functions/{id}/retract"),
+        format!("/api/v1/mass-functions/{id}/unretract"),
+    ] {
+        w.assert_refused(Method::POST, &uri, READ_WRITE, "evidence:write", &empty)
+            .await;
+        w.assert_admitted(Method::POST, &uri, &["evidence:write"], &empty)
+            .await;
+    }
 }
 
 /// One route of the backlog item's evidence: a valid `body`, the row it

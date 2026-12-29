@@ -132,7 +132,7 @@ async fn evidence_named_on_hypothesis_assessment_for_a_promoted_hypothesis_lands
     let promoted = hypothesis(&pool, agent, group, "promoted").await;
     let active = hypothesis(&pool, agent, group, "active").await;
     let (addr, _shutdown) = spawn_app(&conn_opts).await;
-    let token = common::mint_token_with_agent(&["claims:write"], agent);
+    let token = common::mint_token_with_agent(&["claims:write", "evidence:write"], agent);
 
     // CALIBRATION: the route files a not-yet-promoted hypothesis's evidence
     // where it was named, so what follows is about the promotion only.
@@ -180,7 +180,7 @@ async fn a_redirect_onto_a_mismatched_research_validity_frame_is_refused(
     .expect("a three-hypothesis research_validity frame");
     let promoted = hypothesis(&pool, agent, group, "promoted").await;
     let (addr, _shutdown) = spawn_app(&conn_opts).await;
-    let token = common::mint_token_with_agent(&["claims:write"], agent);
+    let token = common::mint_token_with_agent(&["claims:write", "evidence:write"], agent);
 
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/frames/{hyp_frame}/evidence"))

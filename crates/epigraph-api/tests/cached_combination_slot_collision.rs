@@ -165,7 +165,10 @@ impl World {
     /// `POST /api/v1/claims/:id/assess` on this world's frame; the input BBA
     /// the handler built (`bba` in the response).
     async fn assess(&self) -> Value {
-        let token = common::mint_token_with_agent(&["claims:read", "claims:write"], self.owner);
+        let token = common::mint_token_with_agent(
+            &["claims:read", "claims:write", "evidence:write"],
+            self.owner,
+        );
         let resp = self
             .client
             .post(format!(
@@ -194,7 +197,7 @@ impl World {
     /// `agent_id` nor `perspective_id`.
     async fn submit(&self, agent: Option<Uuid>) {
         let token = common::mint_token_with_agent(
-            &["claims:read", "claims:write"],
+            &["claims:read", "claims:write", "evidence:write"],
             agent.unwrap_or(self.owner),
         );
         let mut body = serde_json::json!({

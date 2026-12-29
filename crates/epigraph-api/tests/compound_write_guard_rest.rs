@@ -200,7 +200,8 @@ async fn cache(pool: &PgPool, claim: Uuid) -> (Option<f64>, Option<f64>, Option<
 
 /// `POST /api/v1/frames/:frame/evidence` on `claim` as `agent`: status, body.
 async fn post_evidence(addr: SocketAddr, agent: Uuid, frame: Uuid, claim: Uuid) -> (u16, Value) {
-    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let token =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "evidence:write"], agent);
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/frames/{frame}/evidence"))
         .bearer_auth(&token)

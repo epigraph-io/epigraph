@@ -2840,15 +2840,41 @@ the client's grant. In order:
 
 Two kinds of caller the check does not see. A client that names a fixed
 `scope` list when it asks for a token gets only that list: add both scopes to
-it, and keep `claims:write`, which two kinds of call need as well:
+it, and keep `claims:write`, which three kinds of call need as well:
 `link_hierarchical` and `link_alternative` with a workflow at either end
-(refused without it), and `update_with_evidence` for labels (refused without
-it) and `truth_value` (left unwritten without it). A delegated run token (`EPIGRAPH_RUN_TOKENS=on`) holds at most
+(refused without it); closing an edge with a workflow at either end, by
+`patch_edge` or `PATCH /api/v1/edges/:id` with `valid_to` or by `DELETE
+/api/v1/edges/:id` (refused without it); and `update_with_evidence` for labels
+(refused without it) and `truth_value` (left unwritten without it). A delegated run token (`EPIGRAPH_RUN_TOKENS=on`) holds at most
 `epigraph_auth::DELEGATED_SCOPE_CEILING`, which has `edges:write` but not
 `evidence:write`, so under the remap it reaches the five edge tools and not
 the four evidence tools (`submit_ds_evidence`, `update_with_evidence`,
 `retract_bba`, `unretract_bba`). Before deploying to a server that issues run
 tokens, make sure no delegated run needs those four.
+
+The HTTP twins of three of them ask for `evidence:write` as well, in place of
+`claims:write`: `POST /api/v1/frames/:id/evidence` and `POST
+/api/v1/mass-functions/:id/retract` and `.../unretract`. Before deploying an
+API with that change, run steps 1 to 7 above again if step 7's check does not
+report `0 client(s)`. A token minted with a fixed `scope` list needs
+`evidence:write` added for these routes (`dekg evidence submit` calls the
+first), and a delegated run token does not reach them.
+
+Before deploying a server that asks for `claims:write` to close a workflow's
+edge, list the clients that hold `edges:write` without it; the check above does
+not, it starts from `claims:write`:
+
+```sql
+SELECT id, client_type, status FROM oauth_clients
+ WHERE status = 'active'
+   AND 'edges:write' = ANY (granted_scopes)
+   AND NOT 'claims:write' = ANY (granted_scopes);
+```
+
+No row: no client is cut off by its grant. For each row, decide whether the
+client closes edges of workflows, and grant it `claims:write` first if it does. A
+refresh chain or a fixed `scope` list can be narrower than its client's grant,
+so ask the owners of such tokens as well.
 
 The undo is `reprovision-write-scopes --reverse --manifest <file> --reason
 <text> --apply`. It restores each client's exact prior arrays and its chains
@@ -6376,6 +6402,7 @@ migration and keep them stopped until the last one has applied**
 | 547 | A plan's revert orders itself against a publish, share or take back by a number both draw while they hold the claim, not by when their transactions began. Making a sealed claim public is refused with the code `PRV02` (42501, as before), and a revert that meets it ends `failed` with the reason instead of being tried again; unseal the claim, then revert again. **Apply after 238 and 396.** No order against the binaries: an older binary ignores the number and the code, a newer one on an older database compares by time. **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_claims_block_widening` is `48728cf66ad07a7cae2d96a5f0577f5d` (238's). **Afterwards** it is `6b0150949f4b204bcd0234b9cc1f6b0a`. No row is changed. **Locks:** SHARE ROW EXCLUSIVE on `security_events` until the migration commits; `lock_timeout` is 3s. **Undo:** `docs/runbooks/547-undo.sql`, before `238-undo.sql`; in any order with the undos of 541, 542 and 546. |
 | 554 | A writer can name the group that owns a new evidence row: an INSERT into `evidence` that gives `owner_group_id` and no `visibility`, which `EvidenceRepository::create_for_owner` writes. The session must have a principal and be able to add evidence for the group, and the claim must be public or the group's. Evidence on a team's claim is the team's: a session that can add evidence for the claim's team can name no other group there. Every refusal of a name has one text (`42501`, nothing written). A row that names nothing, or gives both columns, is stored as before. When an operator's or an admin's move narrows the claim, the row goes to the claim's group and stays that group's when the claim is published again; after `epigraph-operator restrict-claims`, `reown-reverse` on its manifest gives the named owner back. **Order:** after 484, and before any client that calls `create_for_owner` serves (without 554 the call refuses and writes nothing). No binary of this repository calls it. **Before it**, check for clients outside this repository that insert evidence on the application login with an owner and no visibility: the owner was ignored, now it counts. **Before that first client**, finish `epigraph-operator backfill-evidence-edges` (dry run: `to_write` 0): the duplicate check reads who filed a row from its oldest edge to the claim, and a row without one counts as filed by whoever links it first. **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_attach_writer_owner()` is `3a220e1e019cc18d4bdfff1202dd20e9`; afterwards it is `e8bc908fc0f4a93dbea58efea0708705`. No row is changed and no table is locked. Undo: `docs/runbooks/554-undo.sql`, before 484's (which refuses, `55000`, while 554 stands). |
 | 555 | An act that gives claims new readers (publicize, share, a plan's revert, an operator's move), and the maintenance replay, ask `epigraph_unfollowed_feeders(uuid[], uuid[])` which claims feeding theirs another such act has yet to follow up, and derive what those give anew. An application session is told only of holders it writes, over sources, edges and BBAs it reads. 514's `security_events_widening_repair_read` lets bodies running as `epigraph_maintenance` read the `cascade.widening_continued` rows; no application session reads one. **Apply BEFORE the binaries of this build**: without the function a publicize, a share and a plan's revert fail (42883) and change nothing. The operator's commands and the replay look for it first and, without it, work as before 555: a claim they move may show for a while a number that counts what another act has yet to follow up. An older binary does not call it. **After 415 and 514.** An act takes longer with each claim that feeds its claims and is not followed up yet, and holds its locks meanwhile (a publicize of one claim in a debug build: 1.15 s with 200 feeding claims all followed up, 29 s with 200 still open): do not run large moves or publish acts while a big replay is pending. **Precondition** (`55000`, nothing changed): the policy is 514's. It takes `security_events`' exclusive lock for a catalog change only (3 s `lock_timeout`; on 55P03 run it again). No row is read or changed. After it, `epigraph-tenancy-backfill verify` checks the function's owner and EXECUTE. **Undo:** `docs/runbooks/555-undo.sql`, after the binaries are rolled back and before `514-undo.sql`. |
+| 556 | A live instance admin corrects the name of a public author record that a document ingest created (an author with an ORCID stays listed on each paper under that paper's spelling): `epigraph_correct_author_name`, called by `PUT /api/v1/admin/agents/:id/author-name` and the MCP tool `correct_author_name` (`claims:admin`), audited with both names. **Before the binaries of this build**: until it is in, the route and the tool fail and change nothing. An older binary does not call it. While admin scopes are armed the route and the tool correct nothing. A record whose `key_kind` is not `seed-derived` is refused as a principal (`AIL03`), an author's too. Needs 476. No row is changed. **Undo:** `docs/runbooks/556-undo.sql`; corrected names stay. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
@@ -6774,6 +6801,7 @@ undo, not damage.
 | `547-undo.sql` | 547 (restores 238's `epigraph_claims_block_widening`; drops the trigger on `security_events` with its function) | `238-undo.sql` | No binary needs rolling back. Revert no plan while acts on its claims may be running. Refuses over any other body. |
 | `554-undo.sql` | 554 (restores 484's `epigraph_attach_writer_owner`) | `484-undo.sql` | No binary of this repository needs rolling back; a client that calls `create_for_owner` is refused until 554 is back, and writes nothing. Refuses over any other body. Rows stored for a named group keep it. |
 | `555-undo.sql` | 555 (drops `epigraph_unfollowed_feeders`, restores 514's policy) | `514-undo.sql` | Roll back every binary built with 555 first: its publicize, share and plan revert fail without the function; its operator commands and replay go on without the answer. Refuses over any other body or policy. |
+| `556-undo.sql` | 556 (drops `epigraph_correct_author_name`) | — | No binary needs rolling back: the route and the tool of a newer one then fail and change nothing. Corrected names stay; the audit rows hold the old ones. |
 | `edge-relationship-casefold-undo.sql` | the case-fold data runbook | — | Does not undo 175, and does not need to. |
 
 Chains to keep in order:

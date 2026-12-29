@@ -111,7 +111,7 @@ async fn perspective(pool: &PgPool, owner: Uuid) -> Uuid {
 
 /// POST evidence as `agent` under `perspective`; insist on 201.
 async fn submit(w: &World, agent: Uuid, claim: Uuid, perspective: Uuid, masses: Value) {
-    let token = common::mint_token_with_agent(&["claims:write"], agent);
+    let token = common::mint_token_with_agent(&["evidence:write"], agent);
     let resp = reqwest::Client::new()
         .post(format!(
             "http://{}/api/v1/frames/{}/evidence",
@@ -334,7 +334,7 @@ async fn a_retracted_bba_no_longer_moves_the_claims_belief(
          ({global_before}, {support_before}, {refute_before})"
     );
     let control_stored = stored_scoped(&w, w.control).await;
-    let token = common::mint_token_with_agent(&["claims:write"], w.owner);
+    let token = common::mint_token_with_agent(&["evidence:write"], w.owner);
 
     // What the scoped reads serve before: the global fold includes both BBAs
     // (it is not the control's), and the p_refute perspective's fold is the
@@ -477,7 +477,7 @@ async fn retracting_a_claims_only_bba_leaves_an_explicit_vacuous_cache(
         "calibration: the cache {before:?} ({label:?}) is the BBA's fold, not vacuous"
     );
 
-    let token = common::mint_token_with_agent(&["claims:write"], w.owner);
+    let token = common::mint_token_with_agent(&["evidence:write"], w.owner);
     let (status, body) = retract(&w, &token, only, "withdrawn").await;
     assert_eq!(
         status, 200,
@@ -505,7 +505,7 @@ async fn retracting_a_claims_only_bba_leaves_an_explicit_vacuous_cache(
 
 /// Who is refused, and with which status: a stranger that can read the
 /// owner's public BBA gets 403; a BBA on a group-private claim it cannot read
-/// gets 404, as a random id does; a token without `claims:write` gets 403;
+/// gets 404, as a random id does; a token without `evidence:write` gets 403;
 /// a blank reason gets 400. Nothing is written in any case.
 #[sqlx::test(migrations = "../../migrations")]
 async fn non_owners_are_refused_with_404_or_403_and_nothing_is_written(
@@ -527,7 +527,7 @@ async fn non_owners_are_refused_with_404_or_403_and_nothing_is_written(
     .await
     .expect("seed a group-private BBA");
 
-    let stranger = common::mint_token_with_agent(&["claims:write"], w.stranger);
+    let stranger = common::mint_token_with_agent(&["evidence:write"], w.stranger);
     let (status, body) = retract(&w, &stranger, target, "not mine").await;
     assert_eq!(status, 403, "a reader that does not own the BBA: {body}");
     let (status, body) = retract(&w, &stranger, hidden, "hidden").await;
@@ -535,10 +535,10 @@ async fn non_owners_are_refused_with_404_or_403_and_nothing_is_written(
     let (status, body) = retract(&w, &stranger, Uuid::new_v4(), "random").await;
     assert_eq!(status, 404, "a random id: {body}");
 
-    let read_only = common::mint_token_with_agent(&["claims:read"], w.owner);
-    let (status, body) = retract(&w, &read_only, target, "no write scope").await;
-    assert_eq!(status, 403, "claims:write is required: {body}");
-    let owner = common::mint_token_with_agent(&["claims:write"], w.owner);
+    let no_evidence = common::mint_token_with_agent(&["claims:read", "claims:write"], w.owner);
+    let (status, body) = retract(&w, &no_evidence, target, "no evidence scope").await;
+    assert_eq!(status, 403, "evidence:write is required: {body}");
+    let owner = common::mint_token_with_agent(&["evidence:write"], w.owner);
     let (status, body) = retract(&w, &owner, target, "   ").await;
     assert_eq!(status, 400, "a blank reason: {body}");
 
@@ -559,7 +559,7 @@ async fn a_live_claims_admin_retracts_another_owners_bba(
     let w = world(pool_opts, conn_opts).await;
     let target = bba(&w, w.claim, w.p_refute).await;
     let (token, client) =
-        common::test_bearer_token_with_seeded_client(&w.pool, &["claims:write", "claims:admin"])
+        common::test_bearer_token_with_seeded_client(&w.pool, &["evidence:write", "claims:admin"])
             .await;
     let (status, body) = retract(&w, &token, target, "promotion duplicate").await;
     assert_eq!(status, 200, "a live claims:admin grant retracts: {body}");
@@ -603,7 +603,7 @@ async fn a_resubmission_to_a_retracted_bba_key_is_refused_409_and_changes_nothin
 ) {
     let w = world(pool_opts, conn_opts).await;
     let target = bba(&w, w.claim, w.p_support).await;
-    let owner = common::mint_token_with_agent(&["claims:write"], w.owner);
+    let owner = common::mint_token_with_agent(&["evidence:write"], w.owner);
     let (status, body) = retract(&w, &owner, target, "duplicate re-observation").await;
     assert_eq!(status, 200, "{body}");
     let cache_after_retract = cache(&w, w.claim).await;
@@ -703,7 +703,7 @@ async fn the_owner_unretracts_over_http_and_the_bba_folds_again(
     let w = world(pool_opts, conn_opts).await;
     let target = bba(&w, w.claim, w.p_support).await;
     let both = cache(&w, w.claim).await;
-    let owner = common::mint_token_with_agent(&["claims:write"], w.owner);
+    let owner = common::mint_token_with_agent(&["evidence:write"], w.owner);
     let (status, body) = retract(&w, &owner, target, "duplicate re-observation").await;
     assert_eq!(status, 200, "{body}");
     let control = cache(&w, w.control).await;
@@ -712,10 +712,10 @@ async fn the_owner_unretracts_over_http_and_the_bba_folds_again(
         "CALIBRATION: retracted, the claim folds only the other BBA"
     );
 
-    let read_only = common::mint_token_with_agent(&["claims:read"], w.owner);
-    let (status, body) = unretract(&w, &read_only, target, "no write scope").await;
-    assert_eq!(status, 403, "claims:write is required: {body}");
-    let stranger = common::mint_token_with_agent(&["claims:write"], w.stranger);
+    let no_evidence = common::mint_token_with_agent(&["claims:read", "claims:write"], w.owner);
+    let (status, body) = unretract(&w, &no_evidence, target, "no evidence scope").await;
+    assert_eq!(status, 403, "evidence:write is required: {body}");
+    let stranger = common::mint_token_with_agent(&["evidence:write"], w.stranger);
     let (status, body) = unretract(&w, &stranger, target, "not mine").await;
     assert_eq!(status, 403, "not the stranger's to un-retract: {body}");
     let (status, body) = unretract(&w, &owner, Uuid::new_v4(), "random").await;
@@ -858,7 +858,7 @@ async fn retract_and_unretract_leave_a_compound_whose_decomposition_is_hidden_un
     )
     .await;
     set_sentinel(&w, compound).await;
-    let owner = common::mint_token_with_agent(&["claims:write"], w.owner);
+    let owner = common::mint_token_with_agent(&["evidence:write"], w.owner);
 
     let twin_before = cache(&w, w.claim).await;
     let twin_bba = bba(&w, w.claim, w.p_support).await;
