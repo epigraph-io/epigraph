@@ -1012,6 +1012,108 @@ async fn a_dry_run_names_no_group_the_caller_is_not_in(pool: PgPool) {
     assert_eq!(audited_ids(&rows[0].1), set(&[m]), "{rows:?}");
 }
 
+/// Hide `claim` in `group` after its links were made: its links keep the
+/// tenancy they had, as they do until they are met again.
+async fn hide_behind_its_links(pool: &PgPool, claim: Uuid, group: Uuid) {
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("past the triggers");
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(&mut *tx)
+        .await
+        .expect("hide");
+    tx.commit().await.expect("commit");
+}
+
+/// A preview, of a publicize and of a share, lists a link only when the caller
+/// reads both of its ends: not a link TO a claim the caller cannot read, nor
+/// one FROM it, though the caller reads the link's own row. It says so
+/// whether or not there is such a link, so the sentence tells nobody that one
+/// is there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_preview_lists_a_link_only_when_both_its_ends_are_readable(pool: PgPool) {
+    const SAID: &str = "A link is listed only when you can read both of its ends. Links with an \
+                        end you cannot read are not listed, and the act may change them too.";
+    let s = app_role(&pool).await;
+    let theirs = team(&pool, "ends-theirs").await;
+    let hers = team(&pool, "ends-hers").await;
+    let (eve, home) = fixture::seed_human_operator(&pool, "ends-eve").await;
+    add_member(&pool, hers, eve, "admin").await;
+    let mine = claim(&pool, eve, home, "group", "eve's claim").await;
+    let plain = claim(&pool, eve, home, "group", "eve's claim without links").await;
+    let open = claim(&pool, eve, theirs, "public", "a public claim").await;
+    let hidden = claim(&pool, eve, theirs, "public", "a claim hidden later").await;
+    let shown = [
+        edge(&pool, mine, open, "supports").await,
+        edge(&pool, open, mine, "contradicts").await,
+    ];
+    let unlisted = [
+        edge(&pool, mine, hidden, "supports").await,
+        edge(&pool, hidden, mine, "contradicts").await,
+    ];
+    hide_behind_its_links(&pool, hidden, theirs).await;
+    assert!(!reads(&pool, &s, eve, hidden).await);
+    let rows_read: i64 = {
+        let v = viewer(&pool, eve).await;
+        let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+        sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1)")
+            .bind(unlisted)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("link rows")
+    };
+    assert_eq!(rows_read, 2, "she reads the rows of the links themselves");
+
+    for of in [mine, plain] {
+        let published = publicize_claims(
+            &s.server,
+            &viewer(&pool, eve).await,
+            PublicizeClaimsParams {
+                claim_ids: vec![of.to_string()],
+                dry_run: Some(true),
+                reason: "probe".to_string(),
+                ..PublicizeClaimsParams::default()
+            },
+            Some(&token(eve)),
+        )
+        .await
+        .map(|r| first_text(&r))
+        .expect("publicize preview");
+        let shared = share_claims_with_team(
+            &s.server,
+            &viewer(&pool, eve).await,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![of.to_string()],
+                group_id: hers.to_string(),
+                dry_run: Some(true),
+                reason: "probe".to_string(),
+                ..ShareClaimsWithTeamParams::default()
+            },
+            Some(&token(eve)),
+        )
+        .await
+        .map(|r| first_text(&r))
+        .expect("share preview");
+        for body in [published, shared] {
+            let next = body["next_step"].as_str().expect("next step");
+            assert!(next.contains(SAID), "{next}");
+            assert!(next.contains("dry_run: false"), "{next}");
+            let effects = &body["plan"]["effects"];
+            let listed: BTreeSet<Uuid> = edge_ids(&effects["edges_widened"])
+                .union(&edge_ids(&effects["edges_kept"]))
+                .copied()
+                .collect();
+            let want = if of == mine { set(&shown) } else { set(&[]) };
+            assert_eq!(listed, want, "{body}");
+            assert!(!body.to_string().contains(&hidden.to_string()), "{body}");
+        }
+    }
+}
+
 /// A superseded root is a `not_current` boundary, as a superseded child is:
 /// the dry run plans nothing and runs no trial, and the act is refused as a
 /// state refusal with nothing moved (review of 02d9e9a1: the root's

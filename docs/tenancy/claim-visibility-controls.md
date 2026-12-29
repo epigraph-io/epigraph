@@ -555,7 +555,8 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 `dry_run: false`. Besides `{results}` the answer carries
 
 * `changed`: whether anything was changed;
-* `next_step`, on a dry run: how to go ahead, or that the call would be refused;
+* `next_step`, on a dry run: how to go ahead, with what the preview does not list, or that the call
+  would be refused;
 * `results[].revision_of`: the claim a moved revision belongs to;
 * `undo`: `{to, claim_ids, workflow_ids?}`, the `narrow_claims` call that takes the act back: every moved
   claim, whoever wrote it (share-with-team ruling R12);
@@ -627,7 +628,10 @@ The walk (`epigraph_engine::visibility_act::plan`) adds no authority:
 
 When the act would run (claims to move, not capped, and for an id list no refused id), the dry run
 also runs the act once inside a savepoint it rolls back, and reports what it did to the planned
-claims' edges and evidence, as far as the caller can read them (`plan.effects`):
+claims' edges and evidence (`plan.effects`). An edge is listed only when the caller can read both of
+its ends. One with an end the caller cannot read is not listed, and the act may change it too;
+`next_step` says so on every preview that would act, whether or not there is such an edge. Evidence
+is listed as far as the caller can read it. The lists are
 `edges_widened` (public after and not before, or no longer requiring a group it required),
 `edges_kept` (still requiring every group it required: an edge to a claim that stays behind, a
 declared edge), each with its `before` and `after` tenancy (`after` is `null` for an edge the
@@ -638,7 +642,7 @@ has_protocol, results}`) when it publishes a hypothesis that has experiments: an
 hypothesis's visibility, and its results have the experiment's (migration 426), so both become
 public. `results` counts them. A protocol is text that may restate claims that stay private: the
 list names those experiments first, without the text, and `next_step` asks to read them. The act's
-own cascade decides all of it, so the report cannot drift from the act. Lists stop at
+own cascade decides what is listed, so of that the report cannot drift from the act. Lists stop at
 5,000 rows each (`truncated`).
 
 When a publicize publishes a workflow (`workflow_ids`), the two edge lists also cover the links of

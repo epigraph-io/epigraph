@@ -2867,7 +2867,7 @@ async fn a_workflow_is_published_only_when_it_is_named(pool: PgPool) {
     ] {
         assert!(next.contains(part), "{part:?} is missing: {next}");
     }
-    assert!(!next.contains("cannot read"), "all of it is hers: {next}");
+    assert!(!next.contains("are left out"), "all of it is hers: {next}");
     let edge_ids = |list: &str| -> BTreeSet<Uuid> {
         let list = effects[list].as_array().expect("a list");
         list.iter()

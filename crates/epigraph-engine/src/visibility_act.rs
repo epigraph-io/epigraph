@@ -303,8 +303,9 @@
 //! back to a savepoint, and the transports drop the transaction). When the
 //! act would run, the dry run also runs it once inside a savepoint it rolls
 //! back, and reports what it did to the planned claims' edges and evidence
-//! as far as the caller can read them ([`PlanEffects`]: edges widened or
-//! kept as narrow, evidence moved or kept behind).
+//! ([`PlanEffects`]: edges widened or kept as narrow, evidence moved or kept
+//! behind), an edge only when the caller can read both of its ends. The act may
+//! change others too, which every such preview says.
 //!
 //! The effects name no group the caller is not in. They cover only the
 //! claims the act would MOVE (`publicize` / `share`), never an
@@ -2097,8 +2098,9 @@ pub struct PlannedEvidence {
 }
 
 /// What a dry run's trial of the act did to the edges and evidence of the
-/// planned claims it MOVES (not an `already_public` one), as far as the
-/// caller can read them, naming no group the caller is not in (backlog
+/// planned claims it MOVES (not an `already_public` one): the edges whose two
+/// ends the caller reads, and the evidence the caller reads, naming no group
+/// the caller is not in (backlog
 /// 02d9e9a1, the
 /// plan's "edges that widen or stay narrowed, evidence that stays pinned").
 /// The act's own cascade decided it (migration 206's re-meet, 110's pins,
@@ -2206,6 +2208,12 @@ pub struct ActReport {
     publishes: bool,
 }
 
+/// On every preview that would act, whether or not a link was left out: said
+/// only when one was, it would tell the caller that something hidden is there.
+const LINKS_LISTED: &str = "A link is listed only when you can read both of its ends. Links with \
+                            an end you cannot read are not listed, and the act may change them \
+                            too. ";
+
 /// What a publicize preview says before the caller goes ahead.
 fn publish_notice(effects: Option<&PlanEffects>) -> String {
     let mut said = String::from("Nothing was changed: this is a preview. ");
@@ -2239,6 +2247,7 @@ fn publish_notice(effects: Option<&PlanEffects>) -> String {
             );
         }
     }
+    said.push_str(LINKS_LISTED);
     said.push_str(
         "Everyone will be able to read what is published, its earlier values included, not only \
          the current text. To go ahead, make the same call with dry_run: false.",
@@ -2272,19 +2281,21 @@ impl ActReport {
             let effects = self.plan.as_ref().and_then(|p| p.effects.as_ref());
             return Some(publish_notice(effects));
         }
-        let said = if self.would_act && workflow {
-            "Nothing was changed: this is a preview. Before sharing with a team, know that it \
-             will be able to read the earlier values of everything shared, not only the \
-             current text. A workflow is always shared with the earlier versions of its steps. \
-             Undoing the share ends that access. To go ahead, make the same call with \
-             dry_run: false."
-        } else if self.would_act {
-            "Nothing was changed: this is a preview. Before sharing with a team, know that it \
-             will be able to read the earlier values of everything shared, not only the \
-             current text. Earlier versions are included by default; hull: false leaves them \
-             out, and the shared claims' own old values are still readable then. Undoing the \
-             share ends that access. To go ahead, make the same call with dry_run: false."
-        } else if self.plan.as_ref().is_some_and(|p| p.capped) {
+        if self.would_act {
+            let revisions = if workflow {
+                "A workflow is always shared with the earlier versions of its steps. "
+            } else {
+                "Earlier versions are included by default; hull: false leaves them out, and the \
+                 shared claims' own old values are still readable then. "
+            };
+            return Some(format!(
+                "Nothing was changed: this is a preview. {LINKS_LISTED}Before sharing with a \
+                 team, know that it will be able to read the earlier values of everything shared, \
+                 not only the current text. {revisions}Undoing the share ends that access. To go \
+                 ahead, make the same call with dry_run: false."
+            ));
+        }
+        let said = if self.plan.as_ref().is_some_and(|p| p.capped) {
             "Nothing was changed, and the call would be refused as it stands: it reaches more \
              claims than one call moves (plan.capped). Select or name fewer claims."
         } else if self.publishes
