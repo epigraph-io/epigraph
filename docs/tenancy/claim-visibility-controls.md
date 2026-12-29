@@ -569,7 +569,8 @@ changes nothing, and is refused with a `reason`, so that a server too old to kno
 requires one, refuses it too. Its
 answer carries `authors`: the author names the caller's act had shown that are hidden again, and
 those that stay because something else names them (migration 516;
-`docs/tenancy/papers-tenancy-followup.md` section 8).
+`docs/tenancy/papers-tenancy-followup.md` section 8), and `documents`: the documents that act had
+opened with the claims, back in their group or kept with why (migration 570, the same section).
 
 `hull` (share, default true) turns the saved revisions of §4.3 off.
 

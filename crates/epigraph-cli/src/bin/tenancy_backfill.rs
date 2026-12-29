@@ -6795,6 +6795,12 @@ mod definer_register_tests {
         // those definers and by a maintenance session; no other role holds EXECUTE.
         "epigraph_lock_claims_for_audience_change",
         "epigraph_lock_claims_for_narrowing",
+        // 570: the steps of the narrowing that take a document an act opened back
+        // with its claims. Each runs as the maintenance owner of
+        // `epigraph_narrow_claims`, registered above; no other role holds EXECUTE.
+        "epigraph_paper_take_back_candidates",
+        "epigraph_lock_documents_for_narrowing",
+        "epigraph_narrow_act_papers",
         // 538: the rule of the `events` read policies. It runs as the session
         // that reads; what each uuid names it asks the tenancy lookups by ids,
         // which are registered above.

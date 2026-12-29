@@ -318,6 +318,7 @@ pub async fn narrow_claims(
         unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
         workflows: report.workflows,
         authors: report.authors,
+        documents: report.documents,
         results: report
             .results
             .into_iter()

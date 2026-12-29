@@ -8734,6 +8734,23 @@ the commit that closes it. No block is open.
   over any other body. No row changes. Pinned by `epigraph-db/tests/take_back_569_570.rs`. Undo:
   `docs/runbooks/569-undo.sql`, before 545's. **Deploy order:** after 545; none against the binaries.
   **Validated on throwaway databases only.**
+- **570**: `documents_go_back_with_claims`. A document that `publicize_claims` or
+  `share_claims_with_team` opened together with its claims goes back when `narrow_claims` takes them
+  back, unless something outside the group relies on it; its authors are asked after it. NEW
+  `epigraph_paper_take_back_candidates`, `epigraph_lock_documents_for_narrowing` and
+  `epigraph_narrow_act_papers`, INVOKER bodies of the maintenance-owned narrowing; no other role
+  executes them. `epigraph_narrow_claims`, `epigraph_lock_claims_for_narrowing` (545),
+  `epigraph_author_take_back_candidates` and `epigraph_narrow_act_authors` (516; both get one more
+  argument) are edited in place; refuses (55000) over any other body of the four. The audit rows
+  `paper.widened` and `paper.narrowed` are reserved to the definers (RESTRICTIVE policy
+  `security_events_paper_act_privileged`), and those that were there before are not believed
+  (two columns of `share_settings`), so a document opened before 570 stays where it is. No row of
+  `papers` changes. **Locks:** `security_events` and `share_settings`, briefly. Start from 570's
+  bodies, read with `pg_get_functiondef`, when you edit one of the four. Pinned by
+  `epigraph-db/tests/take_back_569_570.rs` and `epigraph-mcp/tests/author_widening_app_role.rs`.
+  Undo: `docs/runbooks/570-undo.sql`, first of all. **Deploy order:** after 569, in the same run;
+  none against the binaries (an older one does not list the documents). **Validated on throwaway
+  databases only.**
 
 ## `-- no-transaction` migrations
 

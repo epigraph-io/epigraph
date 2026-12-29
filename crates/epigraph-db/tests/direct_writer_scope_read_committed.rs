@@ -947,6 +947,7 @@ async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
     let undo = repo_text("docs/runbooks/361-undo.sql");
     let migration = repo_text("migrations/361_direct_writer_scope_read_committed.sql");
     for later in [
+        repo_text("docs/runbooks/570-undo.sql"),
         repo_text("docs/runbooks/569-undo.sql"),
         repo_text("docs/runbooks/545-undo.sql"),
         repo_text("docs/runbooks/544-undo.sql"),

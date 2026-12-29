@@ -222,9 +222,9 @@ pub use repos::{
 };
 pub use repos::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use repos::{
-    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome,
-    NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome,
-    WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, DocumentOutcome,
+    NarrowOutcome, NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant,
+    VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,

@@ -20,7 +20,9 @@
 //!   Taking a publicize or a share back needs a registered person's own
 //!   sign-in, as those acts do (migration 455). The author names such an act
 //!   had shown are hidden again unless something else names them (migration
-//!   516): `authors` lists them;
+//!   516): `authors` lists them. A document such an act had opened goes back
+//!   too, unless something outside the group relies on it (migration 570):
+//!   `documents` lists it;
 //! * `PUT /api/v1/agents/me/default-group` `{group_id}` | `{private: true}` |
 //!   `{}` / `null`: the caller's default (D-V1; private since migration 209);
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an
@@ -163,8 +165,8 @@ pub struct NarrowClaimsItem {
 /// The response of `POST /api/v1/claims/narrow`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NarrowClaimsResponse {
-    /// Whether this was a dry run: nothing was changed, and `results` and
-    /// `authors` say what would happen.
+    /// Whether this was a dry run: nothing was changed, and the other fields
+    /// say what would happen.
     pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims still with the wider audience.
@@ -185,6 +187,12 @@ pub struct NarrowClaimsResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<Object>)]
     pub authors: Vec<epigraph_db::AuthorOutcome>,
+    /// The documents the caller's publicize or share had opened with these
+    /// claims, `{paper_id, outcome, why?}`: `returned`, or `kept` with why
+    /// (`epigraph_db::DocumentOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub documents: Vec<epigraph_db::DocumentOutcome>,
 }
 
 /// A root claim and the closure to walk from it
@@ -539,6 +547,7 @@ pub async fn narrow_claims(
         unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
         workflows: report.workflows,
         authors: report.authors,
+        documents: report.documents,
         results: report
             .results
             .into_iter()

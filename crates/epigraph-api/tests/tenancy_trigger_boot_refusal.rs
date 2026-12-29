@@ -47,6 +47,7 @@ async fn a_database_below_354_boots(pool: PgPool) {
     // 517 re-states three functions of 503, and 503 476's merge functions, so
     // their undos run first of all.
     // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's: theirs first.
+    undo(&pool, "../../docs/runbooks/570-undo.sql").await;
     undo(&pool, "../../docs/runbooks/569-undo.sql").await;
     undo(&pool, "../../docs/runbooks/545-undo.sql").await;
     undo(&pool, "../../docs/runbooks/544-undo.sql").await;
@@ -492,6 +493,7 @@ async fn a_database_with_368_undone_still_boots(pool: PgPool) {
     // 475 re-states 368's follower, so its undo runs after 517's, 516's, 503's,
     // 554's, 484's, 479's and 476's.
     // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's: theirs first.
+    undo(&pool, "../../docs/runbooks/570-undo.sql").await;
     undo(&pool, "../../docs/runbooks/569-undo.sql").await;
     undo(&pool, "../../docs/runbooks/545-undo.sql").await;
     undo(&pool, "../../docs/runbooks/544-undo.sql").await;
@@ -606,6 +608,7 @@ async fn a_dropped_421_follow_trigger_is_refused(pool: PgPool) {
 async fn a_database_with_421_undone_still_boots(pool: PgPool) {
     // 544's trigger on `analyses` names columns 472's undo drops, so 545's and
     // 544's undos run first.
+    undo(&pool, "../../docs/runbooks/570-undo.sql").await;
     undo(&pool, "../../docs/runbooks/569-undo.sql").await;
     undo(&pool, "../../docs/runbooks/545-undo.sql").await;
     undo(&pool, "../../docs/runbooks/544-undo.sql").await;
@@ -672,6 +675,7 @@ async fn a_dropped_426_follow_trigger_is_refused(pool: PgPool) {
 async fn a_database_with_426_undone_still_boots(pool: PgPool) {
     // 545's and 544's undos first: 544's trigger on `analyses` names columns
     // 472's undo drops.
+    undo(&pool, "../../docs/runbooks/570-undo.sql").await;
     undo(&pool, "../../docs/runbooks/569-undo.sql").await;
     undo(&pool, "../../docs/runbooks/545-undo.sql").await;
     undo(&pool, "../../docs/runbooks/544-undo.sql").await;
@@ -1006,6 +1010,7 @@ async fn a_dropped_472_follow_trigger_is_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_472_undone_still_boots(pool: PgPool) {
     // 544's trigger on `analyses` names columns this undo drops.
+    undo(&pool, "../../docs/runbooks/570-undo.sql").await;
     undo(&pool, "../../docs/runbooks/569-undo.sql").await;
     undo(&pool, "../../docs/runbooks/545-undo.sql").await;
     undo(&pool, "../../docs/runbooks/544-undo.sql").await;
@@ -1095,6 +1100,7 @@ async fn a_dropped_544_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_544_undone_still_boots(pool: PgPool) {
+    undo(&pool, "../../docs/runbooks/570-undo.sql").await;
     undo(&pool, "../../docs/runbooks/569-undo.sql").await;
     undo(&pool, "../../docs/runbooks/545-undo.sql").await;
     undo(&pool, "../../docs/runbooks/544-undo.sql").await;

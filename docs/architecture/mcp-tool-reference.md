@@ -997,13 +997,26 @@ A public workflow stays public with either `to`, on a dry run and on the act:
 (`refused_stays_public`). Everyone still reads its name, goal, run records and
 outcome reports; an operator takes it back.
 
+**Documents.** A document your publicize or share had opened together with its
+claims goes back with them, its title included, unless something outside your group
+relies on it. `documents` lists each, `{paper_id, outcome, why?}`: `returned`, or
+`kept` with `why`:
+
+- `still_referenced`: another public claim of the document, or somebody else's
+  link, ingest or merged copy. The answer does not say which. Take back the other
+  claims of the document in the same call, and it can go.
+- `newer_copy`: your group has stored the same document again since.
+
+The claims go back either way. A document that was public from the start, one that
+an act merged into another group's row, and one opened before migration 570 was
+applied stay, and are not listed.
+
 **Author names.** The author records your publicize or share had made readable
 with these claims are hidden again, unless something else names them to the same
-readers: another public (or team) claim, or the document itself, which stays
-public (or the team's) when it was published or shared with its claims, another
-group's work even where only that group reads it, or a link to a person.
-`authors` lists each, those listed only on such a document included: `hidden`,
-or `kept` with `why`:
+readers: another public (or team) claim, a document that stays public (or the
+team's), another group's work even where only that group reads it, or a link to a
+person. `authors` lists each, those listed only on such a document included:
+`hidden`, or `kept` with `why`:
 
 - `still_named`: one of the things above names it. The answer does not say which,
   for it may be another group's private matter.
@@ -1021,13 +1034,13 @@ it refuses a dry run instead of acting.) Left out, the call acts, unlike
 `publicize_claims` and `share_claims_with_team`. An unknown field is refused.
 `AGM12` asks for a retry: other writes were using the author records, and nothing
 was changed. `VIS04` with `data.code` `lock_conflict` asks for one too: a claim, or a
-link being written to it, stayed in use for 5 seconds. `publicize_claims` and
+link being written to it, or its document stayed in use for 5 seconds. `publicize_claims` and
 `share_claims_with_team` answer the same.
 
 **Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |
 undo_no_reader_loses}], workflows, unreadable_parts_left_out,
-revisions_left_behind, authors}`: `revisions_left_behind`
+revisions_left_behind, documents, authors}`: `revisions_left_behind`
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 

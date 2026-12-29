@@ -421,9 +421,10 @@
 //!
 //! The author records that a publicize or share had opened go back with the
 //! claims, so the names it had shown are hidden again (migration 516), unless
-//! something else still names them to that audience: another public (or team)
-//! claim, or the document, which stays public or the team's when the act moved
-//! it too. [`NarrowReport::authors`] lists them. A front end's dry run is
+//! something else still names them to that audience, such as another public (or
+//! team) claim. [`NarrowReport::authors`] lists them. A document that the act had
+//! opened with the claims goes back first (migration 570), unless something
+//! outside the group relies on it; [`NarrowReport::documents`] lists it. A front end's dry run is
 //! [`NarrowRun::Rehearsal`]: the same narrowing without its lock on every
 //! edge write, rolled back.
 //!
@@ -445,7 +446,7 @@ use epigraph_db::repos::admin_cascade;
 use epigraph_db::repos::claim_role;
 use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::{
-    AuthorOutcome, ClaimRepository, DbError, DivergenceRepository, EdgeRepository,
+    AuthorOutcome, ClaimRepository, DbError, DivergenceRepository, DocumentOutcome, EdgeRepository,
     EvidenceRepository, ExperimentRepository, HypothesisRepository, PublishedExperiment,
     ScopedBeliefRepository, VisibilityActOutcome, WorkflowRepository, WorkflowRowOutcome,
 };
@@ -843,11 +844,13 @@ pub async fn narrow_claims(
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &narrowed, false).await?;
     let authors = ClaimRepository::narrowed_author_outcomes_conn(&mut *conn).await?;
+    let documents = ClaimRepository::narrowed_document_outcomes_conn(&mut *conn).await?;
     Ok(NarrowReport {
         results,
         workflows,
         revisions_left_behind,
         authors,
+        documents,
     })
 }
 
@@ -906,6 +909,9 @@ pub struct NarrowReport {
     /// The author records an act had opened with these claims: `hidden`, or
     /// `kept` with why (migration 516).
     pub authors: Vec<AuthorOutcome>,
+    /// The documents an act had opened with these claims: `returned`, or
+    /// `kept` with why (migration 570).
+    pub documents: Vec<DocumentOutcome>,
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,
@@ -2330,9 +2336,10 @@ impl ActReport {
 }
 
 /// How to take a widening act back inside the undo window: the
-/// `narrow_claims` call that reverses it. A widened paper stays widened, and a
-/// merged author merged; a widened author goes back unless something else, such
-/// as that paper, names it (migration 516).
+/// `narrow_claims` call that reverses it. A merged paper or author stays merged;
+/// a widened paper goes back unless something outside the group relies on it
+/// (migration 570), and a widened author unless something else names it
+/// (migration 516).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Undo {
     /// `narrow_claims`' `to`.

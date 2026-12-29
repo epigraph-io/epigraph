@@ -3690,8 +3690,8 @@ pub struct NarrowClaimsParams {
 /// The response of `narrow_claims`.
 #[derive(Debug, Serialize)]
 pub struct NarrowClaimsResponse {
-    /// Whether this was a dry run: nothing was changed, and `results` and
-    /// `authors` say what would happen.
+    /// Whether this was a dry run: nothing was changed, and the other fields
+    /// say what would happen.
     pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims that are still with the wider audience;
@@ -3710,6 +3710,10 @@ pub struct NarrowClaimsResponse {
     /// `hidden`, or `kept` with why (`epigraph_db::AuthorOutcome`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<epigraph_db::AuthorOutcome>,
+    /// The documents your publicize or share had opened with these claims:
+    /// `returned`, or `kept` with why (`epigraph_db::DocumentOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<epigraph_db::DocumentOutcome>,
 }
 
 #[derive(Debug, Serialize)]

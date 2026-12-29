@@ -1825,6 +1825,7 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
         "../../docs/runbooks/546-undo.sql",
+        "../../docs/runbooks/570-undo.sql",
         "../../docs/runbooks/569-undo.sql",
         "../../docs/runbooks/545-undo.sql",
         "../../docs/runbooks/544-undo.sql",

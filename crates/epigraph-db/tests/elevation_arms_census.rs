@@ -803,6 +803,7 @@ async fn restore_126_tables(pool: &PgPool) {
     // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's, so their undos run
     // before those.
     for undo in [
+        include_str!("../../../docs/runbooks/570-undo.sql"),
         include_str!("../../../docs/runbooks/569-undo.sql"),
         include_str!("../../../docs/runbooks/545-undo.sql"),
         include_str!("../../../docs/runbooks/544-undo.sql"),
