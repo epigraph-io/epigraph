@@ -5755,22 +5755,21 @@ impl PrivatizationRepository {
     /// # Row locks (migration 227) and their order (backlog d1818fd0)
     ///
     /// Before statement 1 this function locks every claim row of `items`
-    /// `FOR NO KEY UPDATE` in ascending id order
-    /// ([`Self::lock_claims_in_id_order_conn`]): the order migration 206's
-    /// `epigraph_publicize_claims` and `epigraph_share_claims_with_team` take
-    /// them in (`ORDER BY c.id FOR NO KEY UPDATE`). So the seal waits on a
-    /// concurrent publicize there, before it writes anything, and the
-    /// publicize then either commits first (and 227's trigger, which reads
-    /// each claim's visibility `FOR NO KEY UPDATE` on the lock the seal now
-    /// holds, refuses the seal) or waits for the seal (and is refused by 074).
-    /// Under the route's `lock_timeout` a contended claim surfaces as a
-    /// `55P03` from that first lock, which aborts the transaction with nothing
-    /// written. Before this the rows were locked in the caller's order, by
-    /// 227's trigger as statement 1 inserted each row, and a seal sent
-    /// `[b, a]` beside a publicize of `[a, b]` aborted one of them with
-    /// `40P01`. `items` is also sorted by `claim_id` and statement 1 inserts
-    /// `ORDER BY claim_id`, so the trigger's own locks follow the same order
-    /// even where its locking read finds no row to lock.
+    /// `FOR UPDATE` in ascending id order ([`Self::lock_claims_in_id_order_conn`]),
+    /// through migration 545's lock function: as `epigraph_publicize_claims`
+    /// and `epigraph_share_claims_with_team` take them. So the seal waits on a
+    /// concurrent publicize there, before it writes anything, and the publicize
+    /// then either commits first (and 227's trigger, which reads each claim's
+    /// visibility `FOR NO KEY UPDATE` on the lock the seal now holds, refuses
+    /// the seal) or waits for the seal (and is refused by 074). A claim still
+    /// contended after the session's `lock_timeout`, or 5 s when that is longer
+    /// or unset, surfaces as `VIS04` (`40001`) from that first lock, which
+    /// aborts the transaction with nothing written. Before this the rows were
+    /// locked in the caller's order, by 227's trigger as statement 1 inserted
+    /// each row, and a seal sent `[b, a]` beside a publicize of `[a, b]`
+    /// aborted one of them with `40P01`. `items` is also sorted by `claim_id`
+    /// and statement 1 inserts `ORDER BY claim_id`, so the trigger's own locks
+    /// follow the same order even where its locking read finds no row to lock.
     ///
     /// A re-delivered commit running beside the first waits at that lock,
     /// then finds the ciphertext rows (`ON CONFLICT DO NOTHING`) and returns
@@ -5784,12 +5783,14 @@ impl PrivatizationRepository {
     /// # Errors
     ///
     /// [`DbError`] for a query fault. A `42501` from statement 1 is the PRV01
-    /// guard refusing an unrestricted claim; a `55P03` from the first lock is
-    /// a lock wait that timed out (above). A `40P01` is still possible against
-    /// a writer that does not take claim rows in id order, or that locks other
-    /// rows first: the seal locks the matcher's links in id order, after the
-    /// claims and their candidates, and a supersession or a merge moves the links
-    /// of a claim in no such order. Nothing is written and the commit may be
+    /// guard refusing an unrestricted claim; a `40001` (`VIS04`) from the first
+    /// lock is a lock wait that timed out (above); the commit route has locked
+    /// the same rows before, with [`Self::lock_claims_for_seal_conn`], where
+    /// that is a `55P03`. A `40P01` is still possible against a writer that
+    /// does not take claim rows in id order, or that locks other rows first:
+    /// the seal locks the matcher's links in id order, after the claims and
+    /// their candidates, and a supersession or a merge moves the links of a
+    /// claim in no such order. Nothing is written and the commit may be
     /// retried.
     pub async fn seal_claims_conn(
         conn: &mut PgConnection,
@@ -5801,7 +5802,7 @@ impl PrivatizationRepository {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        // Ascending claim id, first occurrence kept: the lock order 206's
+        // Ascending claim id, first occurrence kept: the lock order a
         // publicize uses (see "Row locks" above). A stable sort, so
         // `dedup_by_key` keeps the caller's first copy of a duplicate.
         let mut ordered: Vec<&SealCommitItem> = items.iter().collect();
