@@ -1432,28 +1432,42 @@ fn require_edges_write(
 }
 
 /// Closing an edge with a workflow at either end changes what the workflow
-/// runs or references, so it takes `claims:write` beside `edges:write`, as
-/// creating one does (MCP `workflow_authority::require_workflow_edge_scope`).
+/// runs or references, so it takes `claims:write` beside `edges:write`, as MCP
+/// `patch_edge` asks (`workflow_authority::require_workflow_edge_scope`).
 /// `closes` is whether the request sets `valid_to`; a patch of properties
-/// alone asks for nothing more. An edge the caller cannot read asks for nothing
-/// here: the write that follows answers "not found".
+/// alone asks for nothing more.
+///
+/// The types are read as `EdgeRepository::end_types_for_change` reads them. When
+/// they are not known the edge is closed for a `claims:write` caller only, by
+/// the write's own rules; anybody else gets the answer an unknown id gets, named
+/// `entity`, before the write.
 #[cfg(feature = "db")]
 async fn require_workflow_end_scope(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     auth: &crate::middleware::bearer::AuthContext,
-    id: Uuid,
+    (entity, id): (&str, Uuid),
     closes: bool,
 ) -> Result<(), ApiError> {
-    let edge = EdgeRepository::get_visible(&mut *conn, viewer, id).await?;
-    let changes_a_workflow =
-        closes && edge.is_some_and(|e| e.source_type == "workflow" || e.target_type == "workflow");
-    let asked: &[&str] = if changes_a_workflow {
+    let ends = EdgeRepository::end_types_for_change(&mut *conn, viewer, id).await?;
+    let unknown = ends.is_none();
+    let may_be_a_workflows = ends.is_none_or(|(s, t)| s == "workflow" || t == "workflow");
+    let asked: &[&str] = if closes && may_be_a_workflows {
         &["claims:write"]
     } else {
         &[]
     };
-    crate::middleware::scopes::check_scopes(auth, asked)
+    crate::middleware::scopes::check_scopes(auth, asked).map_err(|refusal| {
+        if unknown {
+            ApiError::NotFound {
+                entity: entity.to_string(),
+                id: id.to_string(),
+            }
+        } else {
+            refusal
+        }
+    })?;
+    Ok(())
 }
 
 /// Delete an edge by ID
@@ -1485,7 +1499,7 @@ pub async fn delete_edge(
     // Stamped with the CALLER's viewer (migration 120): the edge's owner or
     // co-owner retracts it; anybody else who can read it is refused by name.
     let mut tx = state.write_as(&viewer, "delete_edge").await?;
-    require_workflow_end_scope(&mut tx, &viewer, auth, id, true).await?;
+    require_workflow_end_scope(&mut tx, &viewer, auth, ("Edge", id), true).await?;
     let deleted = match EdgeRepository::retract_by_id(&mut tx, id).await {
         Ok(deleted) => deleted,
         Err(e @ epigraph_db::DbError::WriteRefused { .. }) => {
@@ -1819,7 +1833,7 @@ pub async fn patch_edge(
     // the From impl in crates/epigraph-api/src/errors.rs.
     let mut tx = state.write_as(&viewer, "patch_edge").await?;
     let closes = request.valid_to.is_some();
-    require_workflow_end_scope(&mut tx, &viewer, auth, id, closes).await?;
+    require_workflow_end_scope(&mut tx, &viewer, auth, ("edge", id), closes).await?;
     let mut updated = match EdgeRepository::update_valid_to_and_properties(
         &mut tx,
         id,

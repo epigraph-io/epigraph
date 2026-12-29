@@ -23,8 +23,9 @@
 //! * no other relationship of a workflow is gated: a writer still patches and
 //!   retracts a private plan's `variant_of` edge;
 //! * closing any edge with a workflow at either end asks for `claims:write`
-//!   beside `edges:write`; a patch of properties, and an edge between two
-//!   claims, do not.
+//!   beside `edges:write`, also when an end is gone or not readable to the
+//!   edge's owner; a patch of properties, and an edge between two claims, do
+//!   not. A caller whose edge types are not known closes nothing without it.
 #![cfg(feature = "db")]
 
 #[allow(dead_code)]
@@ -599,7 +600,7 @@ async fn closers(doors: &Doors, edge: Uuid, agent: Uuid, scopes: &[&str]) -> [(S
     ]
 }
 
-/// Closing a workflow's reference takes the scope creating one takes. The
+/// Closing a workflow's reference takes `claims:write` beside `edges:write`. The
 /// stranger's answers come first: a caller that cannot read the edge is told
 /// "not found", never which scope the edge would ask for.
 #[sqlx::test(migrations = "../../migrations")]
@@ -711,4 +712,175 @@ async fn closing_an_edge_of_a_workflow_asks_for_claims_write_as_well(pool: PgPoo
             .await
             .ok();
     }
+}
+
+/// An edge of `team` whose far end its writer cannot read, or that is gone: it
+/// closes for `claims:write` beside `edges:write` when an end is a workflow, at
+/// either end, and for `edges:write` when none is. A stranger closes none, and
+/// is told of an edge it cannot read what it is told of an unknown one.
+async fn a_far_end_changes_no_scope(pool: PgPool, harness: Harness) {
+    let doors = Doors::open(&pool, harness).await;
+    let (writer, _) = fixture::seed_human_operator(&pool, "far-writer").await;
+    let (stranger, _) = fixture::seed_human_operator(&pool, "far-stranger").await;
+    let (other, _) = fixture::seed_human_operator(&pool, "far-other").await;
+    let team = fixture::verb_team_group(&pool, "Synthetic far team", writer).await;
+    let theirs = fixture::verb_team_group(&pool, "Synthetic far others", other).await;
+    let near = (
+        plan(&pool, "group", team).await,
+        fixture::seed_group_claim(&pool, writer, team, "a near claim").await,
+    );
+    let hidden = (
+        plan(&pool, "group", theirs).await,
+        fixture::seed_group_claim(&pool, other, theirs, "a hidden claim").await,
+    );
+    let mut wrong = Vec::new();
+    let mut seen = 0;
+    for (what, source, target, of_workflow) in [
+        (
+            "workflow to hidden workflow",
+            (near.0, "workflow"),
+            (hidden.0, "workflow"),
+            true,
+        ),
+        (
+            "workflow to no workflow",
+            (near.0, "workflow"),
+            (Uuid::new_v4(), "workflow"),
+            true,
+        ),
+        (
+            "claim to hidden workflow",
+            (near.1, "claim"),
+            (hidden.0, "workflow"),
+            true,
+        ),
+        (
+            "workflow to hidden claim",
+            (near.0, "workflow"),
+            (hidden.1, "claim"),
+            true,
+        ),
+        (
+            "claim to hidden claim",
+            (near.1, "claim"),
+            (hidden.1, "claim"),
+            false,
+        ),
+    ] {
+        for visibility in ["public", "group"] {
+            // No writer makes some of these, so the triggers are off.
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SET LOCAL session_replication_role = replica")
+                .execute(&mut *tx)
+                .await
+                .expect("triggers off");
+            let e: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, visibility, owner_group_id, writer_group_id) \
+                 VALUES ($1, $2, $3, $4, 'related_to', $5::text, $6, $6) RETURNING id",
+            )
+            .bind(source.0)
+            .bind(source.1)
+            .bind(target.0)
+            .bind(target.1)
+            .bind(visibility)
+            .bind(team)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("the edge");
+            tx.commit().await.expect("commit");
+
+            let mut check = |who: &str, door: &str, answer: Answer, closed: bool, ok: bool| {
+                seen += 1;
+                if !ok {
+                    wrong.push(format!(
+                        "{visibility} {what}: {who}, {door}: closed={closed} {answer:?}"
+                    ));
+                }
+            };
+            // On the superuser harness row security does not back the owner
+            // rule up, so only what the scope decides is asked there.
+            if of_workflow || matches!(harness, Harness::AppRole) {
+                for (door, answer) in closers(&doors, e, stranger, EDGES_ONLY).await {
+                    let closed = state_of(&pool, e).await.1.is_some();
+                    let hides = visibility == "public"
+                        || matches!(&answer, Err((Refusal::NotFound, t)) if !t.contains("claims:write"));
+                    let ok = answer.is_err() && !closed && hides;
+                    check("stranger", &door, answer, closed, ok);
+                }
+            }
+            for (who, scopes, admitted) in [
+                ("owner without claims:write", EDGES_ONLY, !of_workflow),
+                ("owner with both", SCOPES, true),
+            ] {
+                for (door, mcp, act) in [
+                    ("PATCH", false, Act::Window),
+                    ("patch_edge", true, Act::Window),
+                    ("DELETE", false, Act::Retract),
+                ] {
+                    sqlx::query("UPDATE edges SET valid_to = NULL WHERE id = $1")
+                        .bind(e)
+                        .execute(&pool)
+                        .await
+                        .expect("reopen");
+                    let answer = if mcp {
+                        doors.mcp(act, e, writer, scopes).await
+                    } else {
+                        doors.rest(act, e, writer, scopes).await
+                    };
+                    let closed = state_of(&pool, e).await.1.is_some();
+                    let ok = if admitted {
+                        answer.is_ok() && closed
+                    } else {
+                        !closed
+                            && matches!(&answer, Err((k, t))
+                                if *k == NO_CLAIMS_WRITE.0 && t.contains(NO_CLAIMS_WRITE.1))
+                    };
+                    check(who, door, answer, closed, ok);
+                }
+                for (door, answer) in [
+                    (
+                        "PATCH of properties",
+                        doors.rest(Act::Patch, e, writer, scopes).await,
+                    ),
+                    (
+                        "patch_edge of properties",
+                        doors.mcp(Act::Patch, e, writer, scopes).await,
+                    ),
+                ] {
+                    let ok = answer.is_ok();
+                    check(who, door, answer, false, ok);
+                }
+            }
+            // One edge of a kind between two ends at a time.
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SET LOCAL session_replication_role = replica")
+                .execute(&mut *tx)
+                .await
+                .expect("triggers off");
+            sqlx::query("DELETE FROM edges WHERE id = $1")
+                .bind(e)
+                .execute(&mut *tx)
+                .await
+                .expect("delete");
+            tx.commit().await.expect("commit");
+        }
+    }
+    assert!(seen >= 124, "CALIBRATION: {seen} answers");
+    assert!(
+        wrong.is_empty(),
+        "{} of {seen} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_far_end_changes_no_scope_app_role(pool: PgPool) {
+    a_far_end_changes_no_scope(pool, Harness::AppRole).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_far_end_changes_no_scope_superuser(pool: PgPool) {
+    a_far_end_changes_no_scope(pool, Harness::Superuser).await;
 }

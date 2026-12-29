@@ -41,7 +41,7 @@
 //! `claim_helper::begin_author_stamped_tx`), with their events on the same
 //! transaction. READ authority is the CALLER's: before either write, the edge is
 //! read through the caller's viewer on that transaction
-//! (`EdgeRepository::get_visible`), and an edge the caller cannot see is
+//! (`EdgeRepository::visible_to`), and an edge the caller cannot see is
 //! reported as "not found" with nothing written. Before that gate (batch H-a
 //! review) neither tool took a viewer, so any `claims:write` caller could
 //! retire or relabel an edge touching a server-group-private claim it could not
@@ -67,10 +67,10 @@
 //! `retract_by_id`), and the refusal is a coded `INVALID_REQUEST` here, a 403
 //! over HTTP.
 //!
-//! Setting `valid_to` on an edge with a workflow at either end asks an HTTP
-//! caller for `claims:write` beside the tool's `edges:write`, as creating one
-//! does (`workflow_authority::require_workflow_edge_scope`); the HTTP routes ask
-//! the same.
+//! Closing an edge with a workflow at either end (`valid_to`) asks an HTTP
+//! caller for `claims:write` beside the tool's `edges:write`
+//! (`workflow_authority::require_workflow_edge_scope`); the HTTP routes ask the
+//! same.
 //!
 //! # `valid_to: "now"`
 //!
@@ -198,17 +198,20 @@ async fn refuse_or_map(
     }
 }
 
-/// The caller-read gate both tools apply, on the write transaction: the edge as
-/// the caller reads it, or "not found".
+/// The caller-read gate both tools apply, on the write transaction.
 async fn require_visible_edge(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     edge_id: uuid::Uuid,
-) -> Result<epigraph_db::EdgeRow, McpError> {
-    EdgeRepository::get_visible(&mut *conn, viewer, edge_id)
+) -> Result<(), McpError> {
+    if EdgeRepository::visible_to(&mut *conn, viewer, edge_id)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| invalid_params(format!("edge {edge_id} not found")))
+    {
+        Ok(())
+    } else {
+        Err(invalid_params(format!("edge {edge_id} not found")))
+    }
 }
 
 /// Core logic factored out so integration tests can call it directly without
@@ -266,15 +269,7 @@ pub async fn do_patch_edge(
     let actor = server.write_identity(auth, viewer).await?;
     let actor_id = actor.agent_id();
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, "patch_edge").await?;
-    let edge = require_visible_edge(&mut tx, viewer, edge_id).await?;
-    // Closing a workflow's edge changes the workflow, as creating one does.
-    if requested_valid_to.is_some() {
-        crate::tools::workflow_authority::require_workflow_edge_scope(
-            auth,
-            "patch_edge",
-            [&edge.source_type, &edge.target_type],
-        )?;
-    }
+    require_visible_edge(&mut tx, viewer, edge_id).await?;
     // The transaction's `now()`: `"now"` resolves to it, and `retired` below
     // is judged on it, so a `"now"` retirement is retired by the same clock
     // that reads it (an application-clock instant ahead of the database's
@@ -283,6 +278,19 @@ pub async fn do_patch_edge(
         .await
         .map_err(internal_error)?;
     let valid_to = requested_valid_to.map(|v| v.at(now));
+    // Closing a workflow's edge changes the workflow. Types that are not known
+    // refuse, with the answer an unknown edge gets.
+    if valid_to.is_some() {
+        let (source, target) = EdgeRepository::end_types_for_change(&mut tx, viewer, edge_id)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| invalid_params(format!("edge {edge_id} not found")))?;
+        crate::tools::workflow_authority::require_workflow_edge_scope(
+            auth,
+            "patch_edge",
+            [&source, &target],
+        )?;
+    }
     // Kept for the provenance row: the repo call below consumes the original.
     let patched_properties = params.properties.clone();
     let mut updated = match EdgeRepository::update_valid_to_and_properties(

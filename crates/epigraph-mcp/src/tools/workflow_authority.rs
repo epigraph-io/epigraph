@@ -160,10 +160,10 @@ use epigraph_db::{Control, ControlVerb};
 /// `epigraph_retire_plan_members` re-checks the same level in the database.
 pub(crate) const DELETE_STEP_NEEDS: Control = Control::Admin;
 
-/// The scope that creating or closing an edge with a workflow at either end asks
-/// for, over and above `edges:write`: it changes what a workflow runs or
-/// references, so it takes the scope of `add_step` and `evolve_step`. Asked
-/// before anything is written.
+/// The scope that MCP `link_hierarchical`, `link_alternative` and a closing
+/// `patch_edge` ask for an edge with a workflow at either end, over and above
+/// `edges:write`: it changes what a workflow runs or references, so it takes the
+/// scope of `add_step` and `evolve_step`. Asked before anything is written.
 /// Stdio carries no token and has no scope gate.
 pub(crate) fn require_workflow_edge_scope(
     auth: Option<&epigraph_auth::AuthContext>,

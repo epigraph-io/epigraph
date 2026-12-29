@@ -198,7 +198,7 @@ pub const TWINS: &[Twin] = &[
     also(
         same("patch_edge", "PATCH /api/v1/edges/:id", EDGES_OF_WORKFLOWS),
         "claims:write",
-        "closing an edge with a workflow at either end, as creating one asks",
+        "closing an edge with a workflow at either end, on both transports",
     ),
     // The route stores the evidence and its edges and never writes the claim
     // row. The tool also recombines the cached belief.

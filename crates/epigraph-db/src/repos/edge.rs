@@ -3635,6 +3635,42 @@ impl EdgeRepository {
         }))
     }
 
+    /// The source and target type of the edge `id`, for a caller who asks to
+    /// change it: when `viewer` reads the edge row and writes for its owner or
+    /// co-owner, whether or not it reads the two ends, and otherwise when it
+    /// reads the edge ([`Self::get_visible`]). `None` when neither holds, an
+    /// unknown id included: the types are then not known, and a check that
+    /// depends on them must refuse. Run it on the transaction of the write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if a database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn end_types_for_change(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<(String, String)>, DbError> {
+        let sql = viewer.splice(
+            "SELECT e.source_type::text, e.target_type::text FROM edges e \
+              WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */ \
+                AND (e.owner_group_id = ANY ($2::uuid[]) \
+                     OR e.co_owner_group_id = ANY ($2::uuid[]))",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (String, String)>(&sql)
+            .bind(id)
+            .bind(viewer.writable_groups());
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        if let Some(own) = q.fetch_optional(&mut *conn).await? {
+            return Ok(Some(own));
+        }
+        Ok(Self::get_visible(&mut *conn, viewer, id)
+            .await?
+            .map(|e| (e.source_type, e.target_type)))
+    }
+
     /// The in-force claim-to-claim edges `viewer` can read, as
     /// `(source_id, target_id, relationship, properties)`: the edge set
     /// `POST /api/v1/reasoning/analyze` reasons over when its caller supplies

@@ -2976,8 +2976,9 @@ rewriting or withdrawing it changes the plan's membership. The same rule covers
 
 **Scope.** `edges:write` over HTTP. Closing an edge with a workflow at either
 end (`patch_edge` or `PATCH /api/v1/edges/:id` with `valid_to`, and `DELETE
-/api/v1/edges/:id`) needs `claims:write` as well, as creating one does. A patch
-of properties alone does not. `delete_edge` needs `claims:admin`.
+/api/v1/edges/:id`) needs `claims:write` as well, as `link_hierarchical` and
+`link_alternative` ask for such an edge. A patch of properties alone does not.
+`delete_edge` needs `claims:admin`.
 
 **Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
 shortened the served description; its usage detail is back in the
