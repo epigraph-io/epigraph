@@ -933,3 +933,46 @@ async fn a_link_to_a_sealed_claim_carries_no_word(pool: PgPool) {
         }
     }
 }
+
+/// `PATCH /api/v1/edges/:id` still blanks what a link said before the seal: a
+/// `null` for a key the link has is stored, one for a key it does not have is
+/// dropped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_patch_blanks_old_words_of_a_link_to_a_sealed_claim(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-link").await;
+    let scopes = ["claims:read", "edges:write"];
+    oauth_client(&pool, agent, &scopes).await;
+    let auth = token(agent, agent, &scopes);
+    let a = seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let b = seed_group_claim(&pool, agent, group, "stays open").await;
+    let made = json!({
+        "source_id": a, "source_type": "claim", "target_id": b, "target_type": "claim",
+        "relationship": "supports", "properties": { "strength": 0.4, "note": WORD },
+    });
+    let (status, made) = send(&app, &auth, "POST", "/api/v1/edges", &made).await;
+    assert_eq!(status, 201, "the link to patch: {made}");
+    seal(&pool, a, group).await;
+    let uri = format!("/api/v1/edges/{}", made["id"].as_str().expect("id"));
+    for (patch, stored) in [
+        (
+            json!({ "note": null }),
+            json!({ "strength": 0.4, "note": null }),
+        ),
+        (
+            json!({ "new": null }),
+            json!({ "strength": 0.4, "note": null, "properties_withheld": "claim_sealed" }),
+        ),
+    ] {
+        let body = json!({ "properties": patch });
+        let (status, answer) = send(&app, &auth, "PATCH", &uri, &body).await;
+        assert_eq!(status, 200, "{patch}: {answer}");
+        assert_eq!(answer["properties"], stored, "{patch}");
+        let row: Value = sqlx::query_scalar("SELECT properties FROM edges WHERE source_id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        assert_eq!(row, stored, "{patch}");
+    }
+}

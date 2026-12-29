@@ -292,13 +292,18 @@ fn holds_no_words(value: &serde_json::Value) -> bool {
 
 /// Keep of `properties` what a link of a sealed claim may carry, and mark it
 /// ([`PROPERTIES_WITHHELD_KEY`]) when anything was dropped. Whether it was.
-fn withhold_words(properties: &mut serde_json::Value) -> bool {
+///
+/// `held` are the keys the link has already: a `null` for one of them is kept,
+/// since it only takes away what is there. For any other key it is not, because
+/// the key would be new text.
+fn withhold_words(properties: &mut serde_json::Value, held: &[String]) -> bool {
     let kept: serde_json::Map<String, serde_json::Value> = properties
         .as_object()
         .into_iter()
         .flatten()
         .filter(|(key, value)| {
-            SEALED_LINK_PROPERTIES.contains(&key.as_str()) && holds_no_words(value)
+            (SEALED_LINK_PROPERTIES.contains(&key.as_str()) && holds_no_words(value))
+                || (value.is_null() && held.contains(key))
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
@@ -331,6 +336,16 @@ pub async fn withhold_link_words_conn(
     ends: [(Uuid, &str); 2],
     properties: Option<&mut serde_json::Value>,
 ) -> Result<bool, DbError> {
+    withhold_conn(conn, ends, properties, &[]).await
+}
+
+/// Both callers' act; `held` as [`withhold_words`] takes it.
+async fn withhold_conn(
+    conn: &mut sqlx::PgConnection,
+    ends: [(Uuid, &str); 2],
+    properties: Option<&mut serde_json::Value>,
+    held: &[String],
+) -> Result<bool, DbError> {
     let Some(properties) = properties else {
         return Ok(false);
     };
@@ -347,12 +362,13 @@ pub async fn withhold_link_words_conn(
     .bind(&claims)
     .fetch_one(&mut *conn)
     .await?;
-    Ok(sealed && withhold_words(properties))
+    Ok(sealed && withhold_words(properties, held))
 }
 
 /// [`withhold_link_words_conn`] for the properties a patch merges into the link
-/// `edge`. `Ok(false)` for a link this session cannot read, which the patch
-/// answers as missing.
+/// `edge`, except that a `null` for a key the link has already is kept: with it a
+/// patch blanks words that were there before the seal. `Ok(false)` for a link this
+/// session cannot read, which the patch answers as missing.
 ///
 /// # Errors
 /// `DbError::QueryFailed` when a read fails.
@@ -364,20 +380,24 @@ pub async fn withhold_patched_link_words_conn(
     if properties.is_none() {
         return Ok(false);
     }
-    let ends: Option<(Uuid, String, Uuid, String)> = sqlx::query_as(
-        r#"-- VISIBILITY-EXEMPT: WRITE path. Reads the ends of the link the caller's own patch changes; no row is returned to a caller.
-        SELECT source_id, source_type, target_id, target_type FROM edges WHERE id = $1"#,
+    let link: Option<(Uuid, String, Uuid, String, Vec<String>)> = sqlx::query_as(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. Reads the ends and the property keys of the link the caller's own patch changes; no row is returned to a caller.
+        SELECT source_id, source_type, target_id, target_type,
+               ARRAY(SELECT jsonb_object_keys(
+                         CASE WHEN jsonb_typeof(properties) = 'object' THEN properties END))
+          FROM edges WHERE id = $1"#,
     )
     .bind(edge)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((source, source_type, target, target_type)) = ends else {
+    let Some((source, source_type, target, target_type, held)) = link else {
         return Ok(false);
     };
-    withhold_link_words_conn(
+    withhold_conn(
         conn,
         [(source, &source_type), (target, &target_type)],
         properties,
+        &held,
     )
     .await
 }
@@ -409,26 +429,48 @@ mod tests {
         let id = Uuid::nil().to_string();
         let mut wordless = serde_json::json!({"strength": 0.5, "target_claim_id": id});
         let before = wordless.clone();
-        assert!(!withhold_words(&mut wordless));
+        assert!(!withhold_words(&mut wordless, &[]));
         assert_eq!(wordless, before);
         let mut empty = serde_json::json!({});
-        assert!(!withhold_words(&mut empty));
+        assert!(!withhold_words(&mut empty, &[]));
 
         let mut mixed = serde_json::json!({
             "strength": 0.5, "weight": "heavy", "note": 1, "score": {"a": 1}, "order": [1],
         });
-        assert!(withhold_words(&mut mixed));
+        assert!(withhold_words(&mut mixed, &[]));
         assert_eq!(
             mixed,
             serde_json::json!({"strength": 0.5, "properties_withheld": "claim_sealed"})
         );
         for mut other in [serde_json::json!("words"), serde_json::json!(["words"])] {
-            assert!(withhold_words(&mut other));
+            assert!(withhold_words(&mut other, &[]));
             assert_eq!(
                 other,
                 serde_json::json!({"properties_withheld": "claim_sealed"})
             );
         }
+    }
+
+    /// A `null` blanks a key the link has; a key it does not have would be new.
+    #[test]
+    fn a_null_is_kept_only_for_a_key_the_link_has() {
+        let held = ["note".to_string()];
+        let mut blanks = serde_json::json!({"note": null, "strength": 0.5});
+        let before = blanks.clone();
+        assert!(!withhold_words(&mut blanks, &held));
+        assert_eq!(blanks, before);
+        let mut mixed = serde_json::json!({"note": null, "words": null, "strength": null});
+        assert!(withhold_words(&mut mixed, &held));
+        assert_eq!(
+            mixed,
+            serde_json::json!({"note": null, "properties_withheld": "claim_sealed"})
+        );
+        let mut again = serde_json::json!({"note": "words"});
+        assert!(withhold_words(&mut again, &held));
+        assert_eq!(
+            again,
+            serde_json::json!({"properties_withheld": "claim_sealed"})
+        );
     }
 
     /// The SQL fragment and the Rust sentinel name one body.

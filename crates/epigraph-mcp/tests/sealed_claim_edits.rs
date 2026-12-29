@@ -862,3 +862,44 @@ async fn a_link_to_a_sealed_claim_carries_no_word(pool: PgPool) {
         }
     }
 }
+
+/// `patch_edge` still blanks what a link said before the seal: a `null` for a key
+/// the link has is stored, one for a key it does not have is dropped, and other
+/// keys stay as they are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_patch_blanks_old_words_of_a_link_to_a_sealed_claim(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed-link").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let auth = token(agent, Uuid::new_v4(), &["claims:read", "edges:write"]);
+    let a = fixture::seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let b = fixture::seed_group_claim(&pool, agent, group, "stays open").await;
+    let made = link(&server, &viewer, &auth, "link_epistemic", (a, b)).await;
+    seal(&pool, a, group).await;
+    for (patch, stored) in [
+        (
+            json!({ "note": null }),
+            json!({ "strength": 0.4, "note": null, WORD: 1 }),
+        ),
+        (
+            json!({ WORD: null, "new": null }),
+            json!({
+                "strength": 0.4, "note": null, WORD: null,
+                "properties_withheld": "claim_sealed",
+            }),
+        ),
+    ] {
+        let params = json!({ "edge_id": made["edge_id"], "properties": patch });
+        let params = serde_json::from_value(params).expect("params");
+        let out = tools::edge_mutation::patch_edge(&server, &viewer, params, Some(&auth))
+            .await
+            .unwrap_or_else(|e| panic!("{patch}: {e:?}"));
+        assert_eq!(common::first_text(&out)["properties"], stored, "{patch}");
+        let row: Value = sqlx::query_scalar("SELECT properties FROM edges WHERE source_id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        assert_eq!(row, stored, "{patch}");
+    }
+}

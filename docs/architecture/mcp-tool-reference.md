@@ -2223,7 +2223,9 @@ an id. When something was dropped the stored link carries
 `properties_withheld: "claim_sealed"`, and the answer a `properties_withheld`
 note. The same holds for `link_epistemic`, `batch_link_epistemic` (on the row),
 `stage_candidate_edge`, `link_alternative` (whose `rationale` is dropped) and
-`patch_edge`, which returns the stored properties.
+`patch_edge`, which returns the stored properties. A `patch_edge` may also set a
+key the link already has to `null`, which blanks what was written there before the
+seal.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows

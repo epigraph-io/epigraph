@@ -3109,8 +3109,9 @@ plaintext is one `pg_dump` away.
   store the link, and of its properties the keys in `SEALED_LINK_PROPERTIES` that
   hold a number, a boolean or an id. When something was dropped the link carries
   `properties_withheld: "claim_sealed"` and the answer says so. A patch leaves
-  what the link already had, and a link that races the seal is stored as one
-  written before it.
+  what the link already had, except that a `null` for a key the link has is stored,
+  so its writer can still blank old words. A link that races the seal is stored as
+  one written before it.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.
