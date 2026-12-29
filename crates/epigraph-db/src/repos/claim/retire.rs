@@ -1393,7 +1393,7 @@ async fn migrate_superseded_edges(
                     AND EXISTS (SELECT 1 FROM claims r \
                                  WHERE r.id = edges.source_id AND r.labels && $14)) \
            AND NOT {} \
-           FOR UPDATE) \
+           ORDER BY id FOR UPDATE) \
          UPDATE edges SET target_id = $1 FROM movers m \
           WHERE edges.id = m.id AND NOT {} \
          RETURNING edges.id",
@@ -1436,7 +1436,7 @@ async fn migrate_superseded_edges(
                     AND EXISTS (SELECT 1 FROM claims r \
                                  WHERE r.id = edges.target_id AND r.labels && $9)) \
            AND NOT {} \
-           FOR UPDATE) \
+           ORDER BY id FOR UPDATE) \
          UPDATE edges SET source_id = $1 FROM movers m \
           WHERE edges.id = m.id AND NOT {} AND NOT {} \
          RETURNING edges.id",

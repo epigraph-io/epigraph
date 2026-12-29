@@ -227,7 +227,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-db/src/repos/seal_ledger.rs", Write, "covered_ledger_rows verify_carried_conn", "the ledger rows of the claims a seal covers or an unseal restores, whatever their state"),
     ("crates/epigraph-db/src/repos/seal_map_rows.rs", Write, "const:QUOTES_CLAIM const:SEALED_IDS", "the seal act clears the map's copy of a sealed text"),
     ("crates/epigraph-db/src/repos/sources.rs", Unmarked, "agents name_people papers web", "who and what the claims named rest on"),
-    ("crates/epigraph-db/src/repos/supersede_delta.rs", Write, "claim_cache_rows const:MOVED_SUPPORT_BBAS_SQL const:RETIRED_SOURCE_EDGE_BBAS_SQL const:RETIRED_SOURCE_RETRACTED_BBAS_SQL const:SUPERSEDES_EDGE_BBAS_SQL", "what a supersede will change"),
+    ("crates/epigraph-db/src/repos/supersede_delta.rs", Write, "claim_cache_rows const:RETIRED_SOURCE_EDGE_BBAS_SQL const:RETIRED_SOURCE_RETRACTED_BBAS_SQL const:SUPERSEDES_EDGE_BBAS_SQL", "what a supersede will change"),
     ("crates/epigraph-db/src/repos/trace.rs", ById, "get_by_claim get_by_id get_children get_parents", "the reasoning traces of the claim named"),
     ("crates/epigraph-db/src/repos/triple.rs", Count, "claim_has_triples index_counts index_populated", "whether there are triples, and how many"),
     ("crates/epigraph-db/src/repos/workflow.rs", Marked, "find_by_embedding find_by_text list_flat_page resolve_steps_to_heads_batched*2 search_hierarchical_by_thesis_in_space step_texts_for_hierarchical", "the workflow lists and searches mark each workflow and step"),

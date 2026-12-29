@@ -546,6 +546,7 @@ pub async fn report_for_caller(
         .chain(&report.recomputed)
         .chain(&report.unbacked)
         .chain(&report.unchanged)
+        .chain(&report.support_left_out)
         .copied()
         .collect();
     // Only the context's ids decide an entry (`caller_error_line`); ids inside
@@ -595,6 +596,7 @@ pub async fn report_for_caller(
             .map(|e| caller_error_line(e, |id| visible.contains(id)))
             .collect(),
         retracted_key_kept: report.retracted_key_kept,
+        support_left_out: keep(&report.support_left_out),
     }
 }
 
@@ -938,6 +940,7 @@ async fn record_belief(
         "recomputed": report.recomputed,
         "unbacked": report.unbacked,
         "unchanged": report.unchanged,
+        "support_left_out": report.support_left_out,
         "errors": report.errors,
     });
     let written: Result<Uuid, String> = async {
@@ -993,6 +996,7 @@ fn belief_counts(report: &CascadeReport) -> serde_json::Value {
         "recomputed": report.recomputed.len(),
         "unbacked": report.unbacked.len(),
         "unchanged": report.unchanged.len(),
+        "support_left_out": report.support_left_out.len(),
         "errors": report.errors.len(),
     })
 }

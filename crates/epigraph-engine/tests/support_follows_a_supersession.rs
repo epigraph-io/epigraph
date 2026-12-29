@@ -25,12 +25,14 @@ mod retracted;
 
 use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::{ClaimRepository, MassFunctionRepository, PgPool, SupersedeActor, SupersedeTool};
-use epigraph_engine::admin_cascade::{apply_after_supersede, CascadeCause, CascadeTrigger};
+use epigraph_engine::admin_cascade::{
+    apply_after_supersede, CascadeCause, CascadeStatus, CascadeTrigger,
+};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, auto_wire_edge_if_epistemic, ensure_binary_frame,
     recompute_claim_cached_belief, EdgeFactorOutcome,
 };
-use epigraph_engine::retraction_cascade::CascadeReport;
+use epigraph_engine::retraction_cascade::{cascade_after_supersede, CascadeReport};
 use uuid::Uuid;
 
 const OWN: f64 = 0.6;
@@ -485,4 +487,449 @@ async fn a_chain_ends_the_same_at_once_and_deferred(pool: PgPool) {
         expect(&w, t, T_SHOWS, &what).await;
         assert_eq!(holders(&w, edge).await, vec![last], "{what}");
     }
+}
+
+/// The cascade with its errors handed back.
+async fn try_cascade(w: &World, old: Uuid, new: Uuid) -> (CascadeStatus, CascadeReport) {
+    let trigger = CascadeTrigger::new(CascadeCause::Supersede, Some(w.agent), None, old, Some(new));
+    let mut conn = w.maint.acquire().await.expect("acquire maintenance");
+    apply_after_supersede(&mut conn, &w.viewer, &w.viewer, &trigger, old, new).await
+}
+
+/// The supporters the report says were left out.
+fn left_out(report: &CascadeReport) -> Vec<Uuid> {
+    let report = serde_json::to_value(report).expect("a report");
+    serde_json::from_value(report["support_left_out"].clone()).unwrap_or_default()
+}
+
+async fn exec(w: &World, sql: &str) {
+    sqlx::raw_sql(sql).execute(&w.pool).await.expect("exec");
+}
+
+/// `X` and `S` support each other and only `X` has evidence. The successor does
+/// not inherit it, so neither claim has any support left: what `X` gave `S`
+/// does not come back through `S`. (Read from `S`'s belief as it was, the
+/// successor showed 1 - (1 - 0.56 * 0.336) / 2 = 0.59408.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_claims_own_evidence_does_not_return_through_its_supporter(pool: PgPool) {
+    let w = world(pool).await;
+    let (x, s) = (believed(&w, "X").await, bare(&w, "S").await);
+    supports(&w, x, s).await;
+    let back = supports(&w, s, x).await;
+    expect(&w, s, X_SHOWS, "PREMISE").await;
+
+    let new = act(&w, x).await;
+    for when in ["the first run", "a second one", "a third one"] {
+        let report = cascade(&w, x, new).await;
+        assert_eq!(betp(&w, new).await, None, "{when}");
+        expect(&w, s, 0.5, when).await;
+        assert!(holders(&w, back).await.is_empty(), "{when}");
+        assert!(left_out(&report).is_empty(), "{when}: {report:?}");
+    }
+}
+
+/// The same loop where `S` has evidence of its own, 0.6: the successor counts
+/// that and nothing else, 0.668, and gives `S` 0.56 * 0.336 in turn.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supporter_in_a_loop_counts_with_its_own_evidence(pool: PgPool) {
+    let w = world(pool).await;
+    let (x, s) = (believed(&w, "X").await, believed(&w, "S").await);
+    supports(&w, x, s).await;
+    let back = supports(&w, s, x).await;
+
+    let new = act(&w, x).await;
+    let s_shows = 1.0 - (1.0 - OWN) * (1.0 - PASSED_ON * PASSED_ON * OWN) / 2.0;
+    for when in ["the first run", "a second one", "a third one"] {
+        cascade(&w, x, new).await;
+        expect(&w, new, X_SHOWS, when).await;
+        expect(&w, s, s_shows, when).await;
+        assert_eq!(holders(&w, back).await, vec![new], "{when}");
+    }
+}
+
+/// `X` supports `T`, `T` supports `S`, `S` supports `X`, and only `X` has
+/// evidence. `S` still holds what came from `X`, which one step cannot take out
+/// of it, so it does not count on the successor: the report names it, and its
+/// BBA stays where it was. An ordinary supporter beside it counts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supporter_further_down_the_loop_is_left_out_and_named(pool: PgPool) {
+    let w = world(pool).await;
+    for with_another in [false, true] {
+        let (x, t, s) = (
+            believed(&w, "X").await,
+            bare(&w, "T").await,
+            bare(&w, "S").await,
+        );
+        supports(&w, x, t).await;
+        supports(&w, t, s).await;
+        let back = supports(&w, s, x).await;
+        if with_another {
+            let other = believed(&w, "another supporter").await;
+            supports(&w, other, x).await;
+        }
+        let new = act(&w, x).await;
+        for when in ["the first run", "a second one"] {
+            let report = cascade(&w, x, new).await;
+            if with_another {
+                expect(&w, new, X_SHOWS, when).await;
+                expect(&w, t, T_SHOWS, when).await;
+            } else {
+                assert_eq!(betp(&w, new).await, None, "{when}");
+                expect(&w, t, 0.5, when).await;
+            }
+            assert_eq!(left_out(&report), vec![s], "{when}: {report:?}");
+            assert_eq!(holders(&w, back).await, vec![x], "{when}");
+        }
+    }
+}
+
+async fn make_compound(w: &World, claim: Uuid) {
+    for n in 0..2 {
+        let atom = bare(w, &format!("atom {n} of {claim}")).await;
+        link(w, claim, atom, "decomposes_to").await;
+    }
+}
+
+/// A run that finds nothing to move leaves what a compound successor passes on:
+/// the second and third run, and a first one where the compound has evidence of
+/// its own and nobody supported the retired claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_compound_successor_passes_the_same_on_in_every_run(pool: PgPool) {
+    let w = world(pool).await;
+    for supported in [true, false] {
+        let (x, t) = (bare(&w, "X").await, bare(&w, "T").await);
+        let s = believed(&w, "S").await;
+        let into = supports(&w, s, x).await;
+        supports(&w, x, t).await;
+        make_compound(&w, x).await;
+        let new = act(&w, x).await;
+        if !supported {
+            sqlx::query("UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1")
+                .bind(into)
+                .execute(&w.pool)
+                .await
+                .expect("retire the support");
+            evidence(&w, new, PASSED_ON * OWN).await;
+            // A compound's cache is its atoms' business, not this fold's.
+            sqlx::query(
+                "UPDATE claims SET belief = NULL, plausibility = NULL, pignistic_prob = NULL \
+                  WHERE id = $1",
+            )
+            .bind(new)
+            .execute(&w.pool)
+            .await
+            .expect("clear the cache");
+        }
+        for when in ["the first run", "a second one", "a third one"] {
+            cascade(&w, x, new).await;
+            expect(&w, t, T_SHOWS, &format!("supported: {supported}, {when}")).await;
+        }
+    }
+}
+
+/// Refuse, while a row stands in `test_block`, a write of a BBA held by the
+/// claim it names (`insert`) or of that claim's cache (`fold`).
+async fn install_block(w: &World) {
+    exec(
+        w,
+        "CREATE TABLE public.test_block (id uuid, what text); \
+         GRANT SELECT ON public.test_block TO PUBLIC; \
+         CREATE FUNCTION public.test_block_bba() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF EXISTS (SELECT 1 FROM public.test_block b \
+                       WHERE b.id = NEW.claim_id AND b.what = 'insert') \
+           THEN RAISE EXCEPTION 'blocked'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER test_block_bba BEFORE INSERT ON mass_functions \
+           FOR EACH ROW EXECUTE FUNCTION public.test_block_bba(); \
+         CREATE FUNCTION public.test_block_fold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF EXISTS (SELECT 1 FROM public.test_block b \
+                       WHERE b.id = NEW.id AND b.what = 'fold') \
+           THEN RAISE EXCEPTION 'blocked'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER test_block_fold BEFORE UPDATE OF belief ON claims \
+           FOR EACH ROW EXECUTE FUNCTION public.test_block_fold();",
+    )
+    .await;
+}
+
+async fn block(w: &World, claim: Uuid, what: &str) {
+    sqlx::query("INSERT INTO test_block VALUES ($1, $2)")
+        .bind(claim)
+        .bind(what)
+        .execute(&w.pool)
+        .await
+        .expect("block");
+}
+
+/// When what a compound successor passes on cannot be read, its links stay as
+/// they are and the report says so; the next run that can read it is right.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unreadable_compound_leaves_what_it_supports_alone(pool: PgPool) {
+    let w = world(pool).await;
+    install_block(&w).await;
+    let (s, x, t) = (
+        believed(&w, "S").await,
+        bare(&w, "X").await,
+        bare(&w, "T").await,
+    );
+    supports(&w, s, x).await;
+    supports(&w, x, t).await;
+    make_compound(&w, x).await;
+    let new = act(&w, x).await;
+    block(&w, new, "fold").await;
+    let (_, report) = try_cascade(&w, x, new).await;
+    assert!(!report.errors.is_empty(), "PREMISE: {report:?}");
+    expect(&w, t, T_SHOWS, "unreadable").await;
+    exec(&w, "DELETE FROM test_block").await;
+    cascade(&w, x, new).await;
+    expect(&w, t, T_SHOWS, "readable again").await;
+}
+
+/// Move the edges of a supersession, without its belief step.
+async fn migrate(conn: &mut sqlx::PgConnection, w: &World, old: Uuid, new: Uuid) {
+    ClaimRepository::migrate_superseded_edges_to_head_conn(conn, &w.viewer, old, new)
+        .await
+        .expect("move the edges");
+}
+
+/// Until a statement waits for a lock, two minutes at most.
+async fn until_someone_waits(w: &World) {
+    for _ in 0..1200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                             AND pid IN (SELECT pid FROM pg_stat_activity \
+                                          WHERE datname = current_database()))",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .expect("read the locks");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("nobody waited for a lock");
+}
+
+/// The successor is replaced while its cascade waits for it. The support goes to
+/// where the links point by then, not to the claim the cascade was started for.
+#[sqlx::test(migrations = "../../migrations")]
+async fn support_follows_a_successor_that_is_replaced_during_the_cascade(pool: PgPool) {
+    let w = world(pool).await;
+    let (s, x, t) = (
+        believed(&w, "S").await,
+        bare(&w, "X").await,
+        bare(&w, "T").await,
+    );
+    let into = supports(&w, s, x).await;
+    let out = supports(&w, x, t).await;
+    let mid = act(&w, x).await;
+    let mut maint = w.maint.acquire().await.expect("acquire maintenance");
+    migrate(&mut maint, &w, x, mid).await;
+
+    // The later supersession, act and edge migration, not yet committed.
+    let mut later = w.pool.begin().await.expect("begin");
+    let (last, _) = ClaimRepository::supersede_act_conn(
+        &mut later,
+        None,
+        ClaimId::from_uuid(mid),
+        "restated once more",
+        TruthValue::clamped(0.5),
+        "restated",
+        SupersedeActor::new(w.agent, SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("the later act");
+    migrate(&mut later, &w, mid, last).await;
+
+    let first = cascade_after_supersede(&mut maint, &w.viewer, x, mid);
+    let commit = async {
+        until_someone_waits(&w).await;
+        later.commit().await.expect("commit the later supersession");
+    };
+    let (report, ()) = tokio::join!(first, commit);
+    assert!(report.errors.is_empty(), "{report:?}");
+    drop(maint);
+    assert_eq!(holders(&w, into).await, vec![last], "after the first one");
+    expect(&w, last, X_SHOWS, "after the first one").await;
+
+    for when in ["its own cascade", "a replay of it"] {
+        cascade(&w, mid, last).await;
+        expect(&w, last, X_SHOWS, when).await;
+        expect(&w, t, T_SHOWS, when).await;
+        assert_eq!(holders(&w, into).await, vec![last], "{when}");
+        assert_eq!(holders(&w, out).await, vec![t], "{when}");
+        assert!(!betp(&w, mid).await.is_some_and(|b| b > 0.5), "{when}");
+    }
+}
+
+/// The two supersessions of a chain cascading at the same time, started at
+/// different moments: every link ends on the last claim, once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_supersessions_in_a_row_leave_no_support_behind(pool: PgPool) {
+    let w = world(pool).await;
+    for wait in [0u64, 20, 60, 150] {
+        let (x, t) = (bare(&w, "X").await, bare(&w, "T").await);
+        let mut into = Vec::new();
+        for n in 0..25 {
+            let s = bare(&w, &format!("S{n}")).await;
+            evidence(&w, s, 0.05).await;
+            into.push(supports(&w, s, x).await);
+        }
+        supports(&w, x, t).await;
+        let (x_was, t_was) = (betp(&w, x).await.unwrap(), betp(&w, t).await.unwrap());
+        let mid = act(&w, x).await;
+        let second = async {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            let last = act(&w, mid).await;
+            cascade(&w, mid, last).await;
+            last
+        };
+        let (_, last) = tokio::join!(cascade(&w, x, mid), second);
+        let what = format!("started after {wait} ms");
+        for edge in into {
+            assert_eq!(holders(&w, edge).await, vec![last], "{what}");
+        }
+        expect(&w, last, x_was, &what).await;
+        expect(&w, t, t_was, &what).await;
+    }
+}
+
+/// The later supersession cascades first (the earlier one failed, or is still
+/// queued): it takes the support left on every earlier version, and what the
+/// claim supports keeps its number. The late cascade then changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_supersession_that_cascades_first_takes_all_the_support(pool: PgPool) {
+    let w = world(pool).await;
+    let (s, x, t) = (
+        believed(&w, "S").await,
+        bare(&w, "X").await,
+        bare(&w, "T").await,
+    );
+    let into = supports(&w, s, x).await;
+    let out = supports(&w, x, t).await;
+    let (x_was, t_was) = (betp(&w, x).await.unwrap(), betp(&w, t).await.unwrap());
+    // Each act's edge move is committed, and no belief step has run.
+    let mut maint = w.maint.acquire().await.expect("acquire maintenance");
+    let one = act(&w, x).await;
+    migrate(&mut maint, &w, x, one).await;
+    let two = act(&w, one).await;
+    migrate(&mut maint, &w, one, two).await;
+    let three = act(&w, two).await;
+    drop(maint);
+
+    for (old, new) in [(two, three), (x, one), (one, two), (two, three)] {
+        cascade(&w, old, new).await;
+        expect(&w, three, x_was, "the claim now current").await;
+        expect(&w, t, t_was, "what it supports").await;
+        assert_eq!(holders(&w, into).await, vec![three]);
+        assert_eq!(holders(&w, out).await, vec![t]);
+    }
+}
+
+/// The order of the locks: the claims a cascade writes come before the links it
+/// moves. While it waits for the successor it holds no link, so a supersession
+/// that has the claim and wants the link is not blocked by it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cascade_that_waits_for_a_claim_holds_no_link(pool: PgPool) {
+    let w = world(pool).await;
+    let (s, x) = (believed(&w, "S").await, bare(&w, "X").await);
+    let into = supports(&w, s, x).await;
+    let new = act(&w, x).await;
+    let mut maint = w.maint.acquire().await.expect("acquire maintenance");
+    migrate(&mut maint, &w, x, new).await;
+
+    let mut other = w.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(new)
+        .execute(&mut *other)
+        .await
+        .expect("hold the successor");
+    let release = async {
+        until_someone_waits(&w).await;
+        let free = sqlx::query("SELECT 1 FROM edges WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(into)
+            .execute(&mut *other)
+            .await;
+        other.rollback().await.expect("let the cascade go on");
+        free
+    };
+    let (report, free) = tokio::join!(
+        cascade_after_supersede(&mut maint, &w.viewer, x, new),
+        release
+    );
+    free.expect("the waiting cascade holds no link");
+    assert!(report.errors.is_empty(), "{report:?}");
+    expect(&w, new, X_SHOWS, "after the wait").await;
+}
+
+/// The cascade of one supersession run twice at the same time counts each
+/// supporter once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_runs_at_the_same_time_count_the_support_once(pool: PgPool) {
+    let w = world(pool).await;
+    for n in 0..8 {
+        let (s, x, t) = (
+            believed(&w, "S").await,
+            bare(&w, &format!("X{n}")).await,
+            bare(&w, &format!("T{n}")).await,
+        );
+        let into = supports(&w, s, x).await;
+        let out = supports(&w, x, t).await;
+        let new = act(&w, x).await;
+        tokio::join!(cascade(&w, x, new), cascade(&w, x, new));
+        assert_eq!(holders(&w, into).await, vec![new]);
+        assert_eq!(holders(&w, out).await, vec![t]);
+        expect(&w, new, X_SHOWS, "the successor").await;
+        expect(&w, t, T_SHOWS, "what it supports").await;
+    }
+}
+
+/// A link that was retired after its edge moved gives the successor nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_link_moves_no_support(pool: PgPool) {
+    let w = world(pool).await;
+    let (s, x) = (believed(&w, "S").await, bare(&w, "X").await);
+    let into = supports(&w, s, x).await;
+    let new = act(&w, x).await;
+    let mut maint = w.maint.acquire().await.expect("acquire maintenance");
+    migrate(&mut maint, &w, x, new).await;
+    drop(maint);
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1")
+        .bind(into)
+        .execute(&w.pool)
+        .await
+        .expect("retire the link");
+    cascade(&w, x, new).await;
+    assert_eq!(betp(&w, new).await, None);
+    assert_eq!(holders(&w, into).await, vec![x], "it was not moved");
+}
+
+/// The successor's number is written once, however many links move to it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_successor_is_folded_once_for_all_its_supporters(pool: PgPool) {
+    let w = world(pool).await;
+    exec(
+        &w,
+        "CREATE TABLE public.test_folds (id uuid); \
+         GRANT INSERT ON public.test_folds TO PUBLIC; \
+         CREATE FUNCTION public.test_count_fold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           INSERT INTO public.test_folds VALUES (NEW.id); RETURN NEW; END $$; \
+         CREATE TRIGGER test_count_fold BEFORE UPDATE OF belief ON claims \
+           FOR EACH ROW EXECUTE FUNCTION public.test_count_fold();",
+    )
+    .await;
+    let x = bare(&w, "X").await;
+    for n in 0..5 {
+        let s = believed(&w, &format!("S{n}")).await;
+        supports(&w, s, x).await;
+    }
+    let new = act(&w, x).await;
+    cascade(&w, x, new).await;
+    let folds: i64 = sqlx::query_scalar("SELECT count(*) FROM test_folds WHERE id = $1")
+        .bind(new)
+        .fetch_one(&w.pool)
+        .await
+        .expect("count");
+    assert_eq!(folds, 1);
+    let want = 1.0 - (1.0 - PASSED_ON * OWN).powi(5) / 2.0;
+    expect(&w, new, want, "five supporters").await;
 }

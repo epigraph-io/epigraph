@@ -49,33 +49,104 @@ SELECT mf.id, mf.claim_id, e.id, e.source_id, lower(e.relationship),
    AND ($1::uuid[] IS NULL OR e.source_id = ANY($1::uuid[]))
  ORDER BY e.id, mf.claim_id, mf.id"#;
 
-/// Live BBAs a supersession left on the claim it retired: keyed on an edge
-/// that now targets the successor. `$1`: the retired claim; `$2`: the
-/// successor.
+/// The support links a supersession moved off the claim it retired whose BBA
+/// it left behind. `$1`: the retired claim; `$2`: its successor.
 ///
-/// The edge migration re-points an incoming support edge onto the successor
-/// and leaves its BBA where it was stored, so the successor shows a live
-/// support link that counts nowhere. The row on the retired claim is what says
-/// the link counted before, so an edge that never carried a BBA, or whose BBA
-/// was retracted by hand, is not selected; neither is one that stayed on the
-/// retired claim. Only an edge in force from a current claim into a current
-/// successor is: a retired claim supports nothing, and nothing need be worked
-/// out for a successor that is retired itself. The relationship is returned as
-/// it is spelled.
-pub const MOVED_SUPPORT_BBAS_SQL: &str = r#"-- VISIBILITY-EXEMPT: maintenance read; the supersede cascade runs on the privileged connection.
-SELECT mf.id, mf.claim_id, e.id, e.source_id, e.relationship, true
-  FROM mass_functions mf
+/// The edge migration re-points an incoming support edge and leaves its BBA
+/// where it was stored, so the claim the edge now targets shows a live support
+/// link that counts nowhere. The row on the retired claim is what says the
+/// link counted before, so an edge that never carried a BBA, or whose BBA was
+/// retracted by hand, is not selected; neither is one that stayed on the
+/// retired claim. Only an edge in force from a current claim is. The target is
+/// where the edge points NOW: the successor, or a claim that replaced the
+/// successor since. The relationship is returned as it is spelled.
+///
+/// The claims it reads are the retired one and every earlier version of the
+/// successor (`retired_into` with `retired_kind` `revision`), of which only the
+/// links that point at the successor now. A supersession of the successor can
+/// cascade before the support of an earlier one has moved, and what is left
+/// behind counts for the claims after it.
+///
+/// The second arm (last column true): the edge stayed on the retired claim
+/// because the successor held the same link already, and that one carries
+/// nothing. The successor's own edge is returned, one for each link.
+///
+/// Columns: the claim that holds the BBA, then the edge, its source, its
+/// target, its relationship, and whether it is such a twin.
+pub const MOVED_SUPPORT_SQL: &str = r#"-- VISIBILITY-EXEMPT: maintenance read; the supersede cascade runs on the privileged connection.
+WITH RECURSIVE held(id) AS (
+    SELECT $1::uuid
+    UNION
+    SELECT c.id FROM claims c WHERE c.retired_into = $2 AND c.retired_kind = 'revision'
+    UNION
+    SELECT c.id FROM held h JOIN claims c ON c.retired_into = h.id
+     WHERE c.retired_kind = 'revision'
+)
+SELECT DISTINCT mf.claim_id, e.id, e.source_id, e.target_id, e.relationship::text, false
+  FROM held h
+  JOIN mass_functions mf ON mf.claim_id = h.id
   JOIN edges e ON mf.slot_kind = 'edge' AND e.id = mf.slot_id
   JOIN claims s ON s.id = e.source_id
-  JOIN claims h ON h.id = e.target_id
- WHERE mf.claim_id = $1
+ WHERE h.id <> $2
    AND mf.retracted_at IS NULL
    AND e.source_type = 'claim' AND e.target_type = 'claim'
-   AND e.target_id = $2
+   AND e.target_id <> h.id
+   AND (h.id = $1 OR e.target_id = $2)
    AND (e.valid_to IS NULL OR e.valid_to > now())
    AND COALESCE(s.is_current, true)
-   AND COALESCE(h.is_current, true)
- ORDER BY e.id, mf.id"#;
+UNION ALL
+(SELECT DISTINCT ON (t.source_id, lower(t.relationship))
+        mf.claim_id, t.id, t.source_id, t.target_id, t.relationship::text, true
+  FROM held h
+  JOIN mass_functions mf ON mf.claim_id = h.id
+  JOIN edges o ON mf.slot_kind = 'edge' AND o.id = mf.slot_id
+  JOIN claims s ON s.id = o.source_id
+  JOIN edges t ON t.source_id = o.source_id AND t.target_id = $2
+              AND lower(t.relationship) = lower(o.relationship)
+ WHERE h.id <> $2
+   AND mf.retracted_at IS NULL
+   AND o.source_type = 'claim' AND o.target_type = 'claim' AND o.target_id = h.id
+   AND t.source_type = 'claim' AND t.target_type = 'claim'
+   AND lower(o.relationship) NOT IN ('contradicts', 'refutes')
+   AND public.epigraph_relationship_moves_belief(o.relationship)
+   AND (o.valid_to IS NULL OR o.valid_to > now())
+   AND (t.valid_to IS NULL OR t.valid_to > now())
+   AND t.candidate_state = 'committed'
+   AND COALESCE(s.is_current, true)
+   AND NOT EXISTS (SELECT 1 FROM edges w
+                     JOIN mass_functions k ON k.slot_kind = 'edge' AND k.slot_id = w.id
+                    WHERE w.source_id = o.source_id AND w.target_id = $2
+                      AND w.source_type = 'claim' AND w.target_type = 'claim'
+                      AND lower(w.relationship) = lower(o.relationship))
+ ORDER BY t.source_id, lower(t.relationship), t.visibility <> 'public', t.created_at, t.id)
+ ORDER BY 2, 1"#;
+
+/// Which of the claims `$2` the claims `$1` lead to over in-force, committed
+/// links that carry belief, not passing through a claim of `$1`: `(id, far)`.
+/// `far` is false for one that only a claim of `$1` itself links to, and true
+/// for one that another claim on the way links to.
+///
+/// It follows the links and not the BBAs on them: a BBA in the middle of a loop
+/// can be gone while the claims after it still hold what it gave them.
+pub const REACHED_FROM_SQL: &str = r#"-- VISIBILITY-EXEMPT: maintenance read; the supersede cascade runs on the privileged connection.
+WITH RECURSIVE near(id) AS (
+    SELECT DISTINCT e.target_id FROM edges e
+     WHERE e.source_id = ANY($1) AND e.target_id <> ALL($1)
+       AND e.source_type = 'claim' AND e.target_type = 'claim'
+       AND e.candidate_state = 'committed'
+       AND (e.valid_to IS NULL OR e.valid_to > now())
+       AND public.epigraph_relationship_moves_belief(e.relationship)
+), walk(id, far) AS (
+    SELECT id, false FROM near
+    UNION
+    SELECT e.target_id, true FROM walk w JOIN edges e ON e.source_id = w.id
+     WHERE e.target_id <> ALL($1)
+       AND e.source_type = 'claim' AND e.target_type = 'claim'
+       AND e.candidate_state = 'committed'
+       AND (e.valid_to IS NULL OR e.valid_to > now())
+       AND public.epigraph_relationship_moves_belief(e.relationship)
+)
+SELECT id, bool_or(far) FROM walk WHERE id = ANY($2) GROUP BY id"#;
 
 /// Live BBAs keyed on a `supersedes` edge of either spelling, held by a
 /// current claim. Same keying rule as [`RETIRED_SOURCE_EDGE_BBAS_SQL`].
@@ -140,17 +211,30 @@ SELECT count(*)
    AND COALESCE(h.is_current, true)
    AND mf.retracted_at IS NOT NULL"#;
 
-/// One row of [`RETIRED_SOURCE_EDGE_BBAS_SQL`], [`SUPERSEDES_EDGE_BBAS_SQL`] or
-/// [`MOVED_SUPPORT_BBAS_SQL`].
+/// One row of [`MOVED_SUPPORT_SQL`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedLink {
+    /// The retired claim that holds the BBA.
+    pub held_by: Uuid,
+    pub edge_id: Uuid,
+    pub source_id: Uuid,
+    /// The claim the edge targeted when it was read.
+    pub target_id: Uuid,
+    pub relationship: String,
+    /// The target's own edge, which carries nothing: there is no BBA to move,
+    /// only one to store.
+    pub unwired_twin: bool,
+}
+
+/// One row of [`RETIRED_SOURCE_EDGE_BBAS_SQL`] or [`SUPERSEDES_EDGE_BBAS_SQL`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EdgeKeyedBba {
     pub mass_function_id: Uuid,
-    /// The claim holding the row: a current one, except in
-    /// [`MOVED_SUPPORT_BBAS_SQL`], where it is the retired claim.
+    /// The claim holding the row, a current one.
     pub holder_id: Uuid,
     pub edge_id: Uuid,
     pub source_id: Uuid,
-    /// Lower-cased, except in [`MOVED_SUPPORT_BBAS_SQL`].
+    /// Lower-cased.
     pub relationship: String,
     pub edge_in_force: bool,
 }
@@ -211,21 +295,50 @@ impl SupersedeDeltaRepository {
         Ok(edge_keyed(rows))
     }
 
-    /// [`MOVED_SUPPORT_BBAS_SQL`] for one supersession.
+    /// [`MOVED_SUPPORT_SQL`] for one supersession, in edge order.
     ///
     /// # Errors
     /// The query's error.
-    pub async fn moved_support_bbas(
+    pub async fn moved_support(
         conn: &mut sqlx::PgConnection,
         retired: Uuid,
         successor: Uuid,
-    ) -> Result<Vec<EdgeKeyedBba>, sqlx::Error> {
-        let rows: Vec<EdgeKeyedRow> = sqlx::query_as(MOVED_SUPPORT_BBAS_SQL)
+    ) -> Result<Vec<MovedLink>, sqlx::Error> {
+        let rows: Vec<(Uuid, Uuid, Uuid, Uuid, String, bool)> = sqlx::query_as(MOVED_SUPPORT_SQL)
             .bind(retired)
             .bind(successor)
             .fetch_all(&mut *conn)
             .await?;
-        Ok(edge_keyed(rows))
+        Ok(rows
+            .into_iter()
+            .map(
+                |(held_by, edge_id, source_id, target_id, relationship, unwired_twin)| MovedLink {
+                    held_by,
+                    edge_id,
+                    source_id,
+                    target_id,
+                    relationship,
+                    unwired_twin,
+                },
+            )
+            .collect())
+    }
+
+    /// [`REACHED_FROM_SQL`]: which of `claims` the claims `from` lead to, and
+    /// whether by way of another claim.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn reached_from(
+        conn: &mut sqlx::PgConnection,
+        from: &[Uuid],
+        claims: &[Uuid],
+    ) -> Result<Vec<(Uuid, bool)>, sqlx::Error> {
+        sqlx::query_as(REACHED_FROM_SQL)
+            .bind(from)
+            .bind(claims)
+            .fetch_all(&mut *conn)
+            .await
     }
 
     /// [`SUPERSEDES_EDGE_BBAS_SQL`].

@@ -955,6 +955,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_targets_in_force",
+        "`lock_in_force` over a list of edges, returning the id and the target of each one in \
+         force. Its caller is the supersede cascade, about to count those links on the claims \
+         they point at, on the privileged maintenance connection.",
+    ),
+    (
+        "edge.rs",
         "reaches_in_force_conn",
         "READ of `edges` only, returning one boolean: whether one node reaches another along \
          in-force edges of the named relationships (backlog 41d7b27a, the cycle guard for \
@@ -3490,8 +3497,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "supersede_delta.rs",
-        "moved_support_bbas",
-        "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs a supersession left on the claim it retired, keyed on edges that now target the successor. Read by the supersede cascade alone, on the privileged maintenance connection: a scoped viewer would make it leave other groups' support uncounted on the successor. Ids and the relationship; nothing of the supporters' content or belief.",
+        "moved_support",
+        "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs a supersession left on the claim it retired, keyed on edges that now target another claim, and the successor's own unwired copies of links that stayed. Read by the supersede cascade alone, on the privileged maintenance connection: a scoped viewer would make it leave other groups' support uncounted on the successor. Ids and the relationship; nothing of the supporters' content or belief.",
+    ),
+    (
+        "supersede_delta.rs",
+        "reached_from",
+        "READ of `edges`: which of the given claims the given claims lead to, so that the supersede cascade does not feed a retired claim's own evidence back to its successor. Read by that cascade alone, on the privileged maintenance connection: a scoped viewer would miss a loop through another group's claim. Ids and one boolean.",
     ),
     (
         "supersede_delta.rs",

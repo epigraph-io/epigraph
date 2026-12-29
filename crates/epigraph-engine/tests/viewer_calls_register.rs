@@ -471,16 +471,35 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // the retired claim before it is wired onto the successor.
     (
         "retraction_cascade.rs",
-        "rewire_moved_support",
-        &["is_compound_target", "supersede_delta::moved_support_bbas"],
+        "move_support",
+        &["is_compound_target", "supersede_delta::moved_support"],
     ),
     (
         "retraction_cascade.rs",
-        "rewire_one_moved",
+        "move_round",
         &[
-            "EdgeRepository::lock_in_force",
-            "MassFunctionRepository::delete_for_edge",
+            "EdgeRepository::lock_targets_in_force",
+            "supersede_delta::reached_from",
         ],
+    ),
+    (
+        "retraction_cascade.rs",
+        "move_one",
+        &["MassFunctionRepository::delete_for_edge"],
+    ),
+    // maintenance: a trial fold, always rolled back.
+    (
+        "retraction_cascade.rs",
+        "interval_without",
+        &[
+            "MassFunctionRepository::delete_for_edge",
+            "claim_holds_belief_cache",
+        ],
+    ),
+    (
+        "retraction_cascade.rs",
+        "rederive_outgoing",
+        &["is_compound_target"],
     ),
     // write: the cascade's invalidations and repairs.
     (

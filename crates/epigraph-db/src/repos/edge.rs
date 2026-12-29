@@ -4316,6 +4316,31 @@ impl EdgeRepository {
         Ok(found.unwrap_or(false))
     }
 
+    /// Lock `edge_ids` as [`Self::lock_in_force`] does, all in one statement and
+    /// in id order, and return `(edge, target)` of each that is in force under
+    /// the lock. Neither can change until the transaction ends.
+    ///
+    /// Maintenance connection only: an edge the session may not update is not
+    /// returned.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, edge_ids))]
+    pub async fn lock_targets_in_force(
+        conn: &mut sqlx::PgConnection,
+        edge_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+        let in_force = EDGE_IN_FORCE.replace("now()", "clock_timestamp()");
+        Ok(sqlx::query_as(&format!(
+            "-- VISIBILITY-EXEMPT: maintenance lock; the caller's own selection of edges, read on the privileged connection.\n\
+             SELECT e.id, e.target_id FROM edges e \
+              WHERE e.id = ANY($1) AND {in_force} ORDER BY e.id FOR SHARE"
+        ))
+        .bind(edge_ids)
+        .fetch_all(&mut *conn)
+        .await?)
+    }
+
     /// Whether `to` is reachable from `from` along IN-FORCE edges whose
     /// relationship is one of `relationships`, followed source -> target
     /// (backlog 41d7b27a: the cycle guard for the workflow references

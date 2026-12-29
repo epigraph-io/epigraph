@@ -62,7 +62,7 @@ pub mod r173;
 // and row types are re-exported here under their old names.
 use epigraph_db::repos::supersede_delta::SupersedeDeltaRepository;
 pub use epigraph_db::repos::supersede_delta::{
-    EdgeKeyedBba, FactorlessEdge, MOVED_SUPPORT_BBAS_SQL, R131_FACTORLESS_EDGES_SQL,
+    EdgeKeyedBba, FactorlessEdge, MovedLink, MOVED_SUPPORT_SQL, R131_FACTORLESS_EDGES_SQL,
     RETIRED_SOURCE_EDGE_BBAS_SQL, SUPERSEDES_EDGE_BBAS_SQL,
 };
 use uuid::Uuid;
@@ -99,16 +99,30 @@ pub async fn r131_factorless_edges(
     SupersedeDeltaRepository::r131_factorless_edges(conn).await
 }
 
-/// [`MOVED_SUPPORT_BBAS_SQL`] for one supersession.
+/// [`MOVED_SUPPORT_SQL`] for one supersession, in edge order.
 ///
 /// # Errors
 /// The query's error.
-pub async fn moved_support_bbas(
+pub async fn moved_support(
     conn: &mut sqlx::PgConnection,
     retired: Uuid,
     successor: Uuid,
-) -> Result<Vec<EdgeKeyedBba>, sqlx::Error> {
-    SupersedeDeltaRepository::moved_support_bbas(conn, retired, successor).await
+) -> Result<Vec<MovedLink>, sqlx::Error> {
+    SupersedeDeltaRepository::moved_support(conn, retired, successor).await
+}
+
+/// Which of `claims` the claims `from` lead to over links that carry belief,
+/// and whether by way of another claim
+/// (`epigraph_db::repos::supersede_delta::REACHED_FROM_SQL`).
+///
+/// # Errors
+/// The query's error.
+pub async fn reached_from(
+    conn: &mut sqlx::PgConnection,
+    from: &[Uuid],
+    claims: &[Uuid],
+) -> Result<Vec<(Uuid, bool)>, sqlx::Error> {
+    SupersedeDeltaRepository::reached_from(conn, from, claims).await
 }
 
 /// The factor slots a mint over `edges` would fill: one per distinct slot no
