@@ -4,17 +4,22 @@
 //! A link the matcher wrote copies the verifier's `verifier_rationale`, made from
 //! both claims' text, into its properties, and older ones carry in `features` the
 //! three notes that hold a digest of that text. The seal removes those keys from
-//! every link with the matcher's `source` and a sealed end, a retracted link
-//! included. The ids, the scores, the verdict and who decided stay, and so does
-//! every link that somebody else wrote.
+//! every link with the matcher's `source` that has a sealed end, or that was written
+//! for a candidate of a sealed claim and moved since; a retracted link included. The
+//! ids, the scores, the verdict and who decided stay, and so does every link that
+//! somebody else wrote. The attestation made over the words goes with them.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use epigraph_core::{ClaimId, TruthValue};
+use epigraph_crypto::AgentSigner;
+use epigraph_db::repos::edge_signature::EdgeSigningKey;
 use epigraph_db::repos::match_candidate::{
     MatchCandidateRepo, DECLINED_BASIS_KEY, FAILED_BASIS_KEY, VERDICT_BASIS_KEY,
 };
 use epigraph_db::repos::privatization::PrivatizationRepository;
+use epigraph_db::{ClaimRepository, EdgeRepository, SupersedeActor, SupersedeTool};
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -139,4 +144,132 @@ async fn a_seal_takes_the_matchers_words_off_the_links_of_the_claim(pool: PgPool
         .await
         .expect("clear again");
     assert_eq!(again, 0, "a second run finds nothing to clear");
+}
+
+/// A candidate of the pair, and the link the matcher wrote for it, signed.
+async fn matched(pool: &PgPool, agent: Uuid, a: Uuid, b: Uuid) -> Uuid {
+    let signer = AgentSigner::from_bytes(&[0x58; 32]).expect("signer");
+    let candidate: Uuid = sqlx::query_scalar(
+        "INSERT INTO match_candidates (claim_a, claim_b, score, features, status) \
+         VALUES (LEAST($1, $2), GREATEST($1, $2), 0.8, '{}', 'promoted') RETURNING id",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("a candidate");
+    let mut properties = written("cross_source_matcher");
+    properties["candidate_id"] = json!(candidate);
+    let mut conn = pool.acquire().await.expect("acquire");
+    let link = EdgeRepository::create_signed_conn(
+        &mut conn,
+        Some(EdgeSigningKey {
+            signer: &signer,
+            signer_id: agent,
+        }),
+        a,
+        "claim",
+        b,
+        "claim",
+        "CORROBORATES",
+        Some(properties),
+        None,
+        None,
+    )
+    .await
+    .expect("a signed link");
+    assert_eq!(state(pool, link).await, (true, 3), "CONTROL: words, signed");
+    link
+}
+
+/// Whether the link holds words, and how many parts of an attestation it has.
+async fn state(pool: &PgPool, link: Uuid) -> (bool, i32) {
+    let attested = sqlx::query_scalar(
+        "SELECT num_nonnulls(signature, signer_id, content_hash) FROM edges WHERE id = $1",
+    )
+    .bind(link)
+    .fetch_one(pool)
+    .await
+    .expect("the link is there");
+    let p = props(pool, link).await;
+    let words = p.get("verifier_rationale").is_some() || p["features"] != json!({"cos": 0.5});
+    (words, attested)
+}
+
+async fn is_an_end(pool: &PgPool, link: Uuid, claim: Uuid) -> bool {
+    sqlx::query_scalar("SELECT $2 IN (source_id, target_id) FROM edges WHERE id = $1")
+        .bind(link)
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("the link is there")
+}
+
+/// The matcher's links about four claims: one whose link stayed, one that was
+/// superseded and one that was merged since, and one that stays open.
+struct Moved {
+    group: Uuid,
+    subjects: [Uuid; 3],
+    links: [Uuid; 3],
+    open: Uuid,
+}
+
+async fn moved(pool: &PgPool) -> Moved {
+    let (agent, group) = fixture::seed_agent_with_group(pool, "moved").await;
+    let mut claims = Vec::new();
+    for i in 0..9 {
+        claims.push(fixture::seed_group_claim(pool, agent, group, &format!("claim {i}")).await);
+    }
+    let [stays, superseded, merged] = [claims[0], claims[1], claims[2]];
+    let links = [
+        matched(pool, agent, stays, claims[3]).await,
+        matched(pool, agent, superseded, claims[4]).await,
+        matched(pool, agent, merged, claims[5]).await,
+    ];
+    let open = matched(pool, agent, claims[6], claims[7]).await;
+    ClaimRepository::supersede(
+        pool,
+        ClaimId::from_uuid(superseded),
+        "what replaces it",
+        TruthValue::clamped(0.8),
+        "a later reading",
+        SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede");
+    ClaimRepository::mark_duplicate(
+        pool,
+        ClaimId::from_uuid(merged),
+        ClaimId::from_uuid(claims[8]),
+    )
+    .await
+    .expect("merge");
+    assert!(is_an_end(pool, links[0], stays).await);
+    assert!(
+        !is_an_end(pool, links[1], superseded).await,
+        "CONTROL: moved"
+    );
+    assert!(!is_an_end(pool, links[2], merged).await, "CONTROL: moved");
+    Moved {
+        group,
+        subjects: [stays, superseded, merged],
+        links,
+        open,
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_that_moved_loses_the_words_about_the_claim_it_was_written_for(pool: PgPool) {
+    let m = moved(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (subject, link) in m.subjects.into_iter().zip(m.links) {
+        assert!(state(&pool, link).await.0, "CONTROL: words until the seal");
+        seal(&mut conn, m.group, subject).await;
+        assert_eq!(
+            state(&pool, link).await,
+            (false, 0),
+            "neither the words nor the attestation made over them"
+        );
+    }
+    assert_eq!(state(&pool, m.open).await, (true, 3), "about open claims");
 }

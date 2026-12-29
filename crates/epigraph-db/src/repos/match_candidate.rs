@@ -1401,13 +1401,24 @@ impl MatchCandidateRepo {
 }
 
 /// Take the verifier's rationale and the three notes in `features` off every link
-/// of `sealed` that carries the matcher's `source`, a retracted one included. The
-/// ids, the scores, the verdict and `decided_by` stay. How many links held any.
+/// with the matcher's `source` that says something about a claim of `sealed`, a
+/// retracted one included. The ids, the scores, the verdict and `decided_by` stay.
+/// How many links held any.
+///
+/// Such a link has the claim at an end, or names a candidate of the claim: a
+/// supersession or a merge moves a link to another claim, and the candidate it was
+/// written for still says which two claims its words are about. The end is asked
+/// as well, since a link need not name a candidate that is still there.
+///
+/// Its attestation goes with the words (`signature`, `signer_id`, `content_hash`,
+/// as migration 117's `edges_repoint_unsign` does): it was made over them.
 ///
 /// The links are locked in id order, after the candidates, as a retirement takes
 /// them. The matcher writes its link in the transaction that stored the words on
 /// the candidate, under the claims' lock that migration 542's trigger took, and
 /// copies them from that row. So a link is here to be cleared or has no words.
+///
+/// `@>` and not `->>`: `idx_edges_properties` (GIN) answers it.
 async fn clear_link_words_conn(
     conn: &mut sqlx::PgConnection,
     sealed: &[Uuid],
@@ -1416,7 +1427,11 @@ async fn clear_link_words_conn(
         "WITH held AS MATERIALIZED (
              SELECT e.id FROM edges e
              WHERE ((e.source_type = 'claim' AND e.source_id = ANY($1))
-                    OR (e.target_type = 'claim' AND e.target_id = ANY($1)))
+                    OR (e.target_type = 'claim' AND e.target_id = ANY($1))
+                    OR e.properties @> ANY (ARRAY(
+                           SELECT jsonb_build_object('candidate_id', m.id)
+                             FROM match_candidates m
+                            WHERE m.claim_a = ANY($1) OR m.claim_b = ANY($1))))
                AND e.properties ->> 'source' = 'cross_source_matcher'
                AND (e.properties ->> 'verifier_rationale' IS NOT NULL
                     OR (jsonb_typeof(e.properties -> 'features') = 'object'
@@ -1428,7 +1443,8 @@ async fn clear_link_words_conn(
                     || CASE WHEN jsonb_typeof(e.properties -> 'features') = 'object'
                             THEN jsonb_build_object('features',
                                     (e.properties -> 'features') - $2)
-                            ELSE '{}'::jsonb END
+                            ELSE '{}'::jsonb END,
+                signature = NULL, signer_id = NULL, content_hash = NULL
            FROM held WHERE e.id = held.id",
     )
     .bind(sealed)

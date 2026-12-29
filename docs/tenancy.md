@@ -3090,12 +3090,13 @@ plaintext is one `pg_dump` away.
   the verifier declined or failed on the pair stays noted, and a promotion is
   refused for it as before. A sealed claim is not offered to the matcher or to a
   rerank run. An unseal does not bring the words back.
-  The seal takes the same words off the links the matcher wrote to the claims it
-  seals (those with `source: "cross_source_matcher"`), retracted ones too; their
-  ids, scores, verdict and `decided_by` stay. A signed link that loses words this
-  way reports that it changed since it was signed. A link that somebody else wrote
-  before the seal keeps its properties. A claim sealed by an older binary keeps
-  the words on its links.
+  The seal takes the same words off the links the matcher wrote about the claims it
+  seals (those with `source: "cross_source_matcher"`): links with the claim at an
+  end, and links written for one of its candidates that a supersession or a merge
+  has moved to another claim, retracted ones too. Their ids, scores, verdict and
+  `decided_by` stay. A link that loses words loses its signature and digest, which
+  were made over them, and reads as unsigned. A link
+  that somebody else wrote before the seal keeps its properties.
 - **Belief inputs and edge properties are not sealed.** The numbers, evidence type
   and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
   and the properties its edges had before the seal, but for the matcher's words
