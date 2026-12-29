@@ -119,6 +119,13 @@
 //! may only be for another audience, and is a fold of what the compound holds
 //! without the replaced BBAs, stays.
 //!
+//! **A source that gives nothing.** The old BBA of an edge the walk repairs goes
+//! even where the source gives nothing at that moment: it can hold what the new
+//! readers may not see. A number may be lower until its links are derived again.
+//! `epigraph-operator factor-audit` lists the links without a BBA whose source
+//! has something to give, and `backfill_factors --phase missing-factors` derives
+//! those of a list.
+//!
 //! **What the act's caller cannot repair.** A target it cannot write (or an
 //! edge it cannot re-derive) keeps its BBA and its cache together, and one it
 //! cannot read, or beyond [`MAX_ACT_DOWNSTREAM`] claims, is not visited. The

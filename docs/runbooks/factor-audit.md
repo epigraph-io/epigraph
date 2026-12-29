@@ -103,6 +103,10 @@ not stored again.
   names that link. The dry run of step 4 counts such links apart and does not
   list them. Of repeats that all hold none, it lists each, and the repair stores
   one entry.
+- **A chain takes more than one round.** A number may be lower until its links
+  are derived again, and a link is listed only once its source has a belief to
+  give. So after an `--apply`, repeat the dry run of step 4 and repair what it
+  lists then, until it lists none that you want repaired.
 - **Sealed links are repaired like others.** A seal of a claim or of a link
   leaves its factors and belief entries in place, and so does a normal write.
   Their lines end in `sealed`, and the last line counts them (`sealed=`).
