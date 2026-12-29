@@ -1737,6 +1737,7 @@ pub async fn run(
             ""
         }
     )?;
+    super::say_without_555(conn, out).await?;
     writeln!(
         out,
         "PLAN: {} requested, {} eligible, {} held, {} already ('group', target)",

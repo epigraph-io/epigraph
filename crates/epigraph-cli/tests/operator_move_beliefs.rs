@@ -436,6 +436,24 @@ async fn a_group_claim_stops_counting_one_regrouped_away_until_it_is_back(pool: 
     a_feeder_leaves_and_comes_back(&world(pool).await, Move::Regroup).await;
 }
 
+/// How often a dry run, an apply and a reversal each say that 555 is not there.
+async fn says_555_is_absent(w: &World, act: Move, times: usize) {
+    let c = claim(w, "asked about", act == Move::Restrict).await;
+    let (args, _) = args_of(w, act, &[c], 500);
+    let dry: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--apply")
+        .collect();
+    let (_, dry) = run_op(w, &dry).await;
+    let (manifest, applied) = apply_said(w, act, &[c], 500).await;
+    let (_, reversed) = reverse_what_may(w, &manifest).await;
+    for (what, said) in [("dry", dry), ("apply", applied), ("reverse", reversed)] {
+        let lines = said.lines().filter(|l| l.contains("migration 555")).count();
+        assert_eq!(lines, times, "{what}: {said}");
+    }
+}
+
 /// The operator's commands are installed before the migrations: without 555 a
 /// command, its follow-up, its reversal and the replay do what they did before it.
 async fn without_555(w: &World, act: Move) {
@@ -449,6 +467,7 @@ async fn without_555(w: &World, act: Move) {
         .expect("undo 555");
     a_feeder_leaves_and_comes_back(w, act).await;
     replay(w).await;
+    says_555_is_absent(w, act, 1).await;
     let open: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM security_events e WHERE e.event_type = $1 AND NOT EXISTS ( \
            SELECT 1 FROM security_events a WHERE a.event_type = $2 AND a.success \
@@ -460,6 +479,13 @@ async fn without_555(w: &World, act: Move) {
     .await
     .expect("the batches' records");
     assert_eq!(open, 0, "every batch is followed up");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn with_555_no_command_says_that_it_is_absent(pool: PgPool) {
+    let w = world(pool).await;
+    says_555_is_absent(&w, Move::Restrict, 0).await;
+    says_555_is_absent(&w, Move::Regroup, 0).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
