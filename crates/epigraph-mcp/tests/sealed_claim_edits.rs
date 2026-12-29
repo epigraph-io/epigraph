@@ -888,6 +888,13 @@ async fn a_patch_blanks_old_words_of_a_link_to_a_sealed_claim(pool: PgPool) {
                 "properties_withheld": "claim_sealed",
             }),
         ),
+        (
+            json!({ "properties_withheld": null }),
+            json!({
+                "strength": 0.4, "note": null, WORD: null,
+                "properties_withheld": "claim_sealed",
+            }),
+        ),
     ] {
         let params = json!({ "edge_id": made["edge_id"], "properties": patch });
         let params = serde_json::from_value(params).expect("params");

@@ -352,7 +352,8 @@ pub async fn withhold_link_words_conn(
 
 /// Take out of a patch's `properties` each `null` for a key of `held`, the keys
 /// the link has already: it only takes away what is there. A `null` for any other
-/// key stays with the rest, because the key would be new text.
+/// key stays with the rest, because the key would be new text, and so does one for
+/// the mark itself ([`PROPERTIES_WITHHELD_KEY`]), which a patch does not blank.
 fn take_blanks(
     properties: &mut serde_json::Value,
     held: &[String],
@@ -360,9 +361,9 @@ fn take_blanks(
     let Some(all) = properties.as_object_mut() else {
         return serde_json::Map::new();
     };
-    let (blanks, rest) = std::mem::take(all)
-        .into_iter()
-        .partition(|(key, value)| value.is_null() && held.contains(key));
+    let (blanks, rest) = std::mem::take(all).into_iter().partition(|(key, value)| {
+        value.is_null() && held.contains(key) && key != PROPERTIES_WITHHELD_KEY
+    });
     *all = rest;
     blanks
 }
@@ -474,6 +475,9 @@ mod tests {
             patch,
             serde_json::json!({"strength": 0.5, "properties_withheld": "claim_sealed"})
         );
+        let held = [PROPERTIES_WITHHELD_KEY.to_string()];
+        let mut mark = serde_json::json!({ "properties_withheld": null });
+        assert!(take_blanks(&mut mark, &held).is_empty(), "the mark stands");
         let mut no_object = serde_json::json!(["note"]);
         assert!(take_blanks(&mut no_object, &held).is_empty());
         assert_eq!(no_object, serde_json::json!(["note"]));
