@@ -2189,6 +2189,204 @@ async fn two_plans_give_a_third_groups_undeclared_link_back(pool: PgPool) {
     }
 }
 
+/// Evidence written for a stored link holds the link until its transaction ends. A
+/// plan and its revert do not wait for it at a link they leave as it is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_and_its_revert_pass_evidence_open_on_a_link_they_leave(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let third = fx::World::seed(&pool).await.target_group;
+    let target = world.target_group;
+    let claim = published_claim(&pool, &team, "moves").await;
+    let open_end = published_claim(&pool, &team, "stays public").await;
+    let private_end =
+        viewer_fixture::seed_group_claim(&pool, world.actor, target, "stays private").await;
+    let mut links = undeclared_links(&pool, team.actor, claim, private_end, (target, None)).await;
+    // Those between a follower and the claim's evidence are on neither private end.
+    links.retain(|(kinds, _)| !kinds.contains("evidence"));
+
+    let evidence_open = |links: Vec<Uuid>| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            for link in links {
+                assert!(epigraph_db::EdgeRepository::lock_in_force(&mut tx, link)
+                    .await
+                    .expect("the evidence's lock"));
+            }
+            tx
+        }
+    };
+    let ids = |links: &[(String, Uuid)]| links.iter().map(|l| l.1).collect::<Vec<_>>();
+
+    let writer = evidence_open(ids(&links)).await;
+    let plan = hold(&pool, &scoped, &world, claim).await;
+    writer.commit().await.expect("commit the evidence");
+
+    // Stated since the plan was applied: it noted none of them.
+    // (Between claims: the job writes a follower's link on the way, and back.)
+    let stated = undeclared_links(&pool, team.actor, claim, open_end, (third, None)).await;
+    links.extend(stated.into_iter().filter(|(k, _)| k == "claim to claim"));
+    let mut before = Vec::new();
+    for (_, link) in &links {
+        before.push(whole(&pool, *link).await);
+    }
+    let writer = evidence_open(ids(&links)).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    writer.commit().await.expect("commit the evidence");
+    assert_eq!(fx::tenancy(&pool, claim).await.0, "public");
+    for ((kinds, link), was) in links.iter().zip(before) {
+        assert_eq!(whole(&pool, *link).await, was, "{kinds}");
+    }
+}
+
+/// Until `n` sessions of this database wait for a lock.
+async fn waiting(pool: &PgPool, n: i64) {
+    for _ in 0..500 {
+        let now: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count the waiting sessions");
+        if now >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("{n} sessions never waited");
+}
+
+/// Somebody restates, re-owns or retires private links while a plan's job runs, before
+/// the job reads them or after. The job writes no pair over that decision and
+/// gives no such link back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_decision_about_a_link_beside_a_running_plan_stands(pool: PgPool) {
+    const RESTATE: &str = "UPDATE edges SET visibility = 'group', owner_group_id = $2, \
+        co_owner_group_id = NULL, declared_owner_group_id = $2, \
+        declared_co_owner_group_id = NULL WHERE id = $1";
+    const REOWN: &str = "UPDATE edges SET visibility = 'group', owner_group_id = $2, \
+        co_owner_group_id = NULL WHERE id = $1";
+    const RETIRE: &str =
+        "UPDATE edges SET valid_to = now(), labels = ARRAY[$2::text] WHERE id = $1";
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let world = team_beside(&pool, &team).await;
+    let third = fx::World::seed(&pool).await.target_group;
+    let fourth = fx::World::seed(&pool).await.target_group;
+    let mut wrong = Vec::new();
+    for reverting in [true, false] {
+        for (what, act) in [("restate", RESTATE), ("re-own", REOWN), ("retire", RETIRE)] {
+            for job_first in [false, true] {
+                let claim =
+                    viewer_fixture::seed_group_claim(&pool, team.actor, team.target_group, "moves")
+                        .await;
+                let far = published_claim(&pool, &team, "stays").await;
+                let stated = |pair| undeclared_links(&pool, team.actor, claim, far, pair);
+                // A plan notes these, and not the meet of the ends.
+                let mut links = stated((third, None)).await;
+                let mut plan = None;
+                if reverting {
+                    fx::publicize(&pool, &team, claim).await;
+                    plan = Some(hold(&pool, &scoped, &world, claim).await);
+                    links.extend(stated((third, None)).await);
+                    links.extend(stated((world.target_group, None)).await);
+                } else {
+                    links.extend(stated((team.target_group, None)).await);
+                }
+                let mut ids: Vec<Uuid> = links.iter().map(|l| l.1).collect();
+                ids.sort();
+
+                let decide = async {
+                    let mut tx = pool.begin().await.expect("begin");
+                    // As an operator's own SQL: the tuple is written as it is given.
+                    sqlx::query("SET LOCAL session_replication_role = replica")
+                        .execute(&mut *tx)
+                        .await
+                        .expect("triggers off");
+                    for id in &ids {
+                        sqlx::query(act)
+                            .bind(id)
+                            .bind(fourth)
+                            .execute(&mut *tx)
+                            .await
+                            .expect(what);
+                    }
+                    tx
+                };
+                let job = async {
+                    match plan {
+                        Some(plan) => {
+                            fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+                        }
+                        None => {
+                            hold_from_a_plan(&pool, &scoped, &world, claim).await;
+                        }
+                    }
+                };
+                if job_first {
+                    // The job has read the links when it comes to the claim's evidence.
+                    let mut stop = pool.begin().await.expect("begin");
+                    sqlx::query("SELECT id FROM evidence WHERE claim_id = $1 FOR UPDATE")
+                        .bind(claim)
+                        .execute(&mut *stop)
+                        .await
+                        .expect("hold the claim's evidence");
+                    let decided = tokio::sync::Notify::new();
+                    tokio::join!(
+                        job,
+                        async {
+                            waiting(&pool, 1).await;
+                            decide.await.commit().await.expect("commit");
+                            decided.notify_one();
+                        },
+                        async {
+                            // It waits for the job, or did not have to.
+                            tokio::select! {
+                                () = async {
+                                    waiting(&pool, 1).await;
+                                    waiting(&pool, 2).await;
+                                } => {}
+                                () = decided.notified() => {}
+                            }
+                            stop.commit().await.expect("let the job go on");
+                        }
+                    );
+                } else {
+                    let tx = decide.await;
+                    tokio::join!(job, async {
+                        waiting(&pool, 1).await;
+                        tx.commit().await.expect("commit");
+                    });
+                }
+
+                for (kinds, link) in &links {
+                    let now = whole(&pool, *link).await;
+                    let retired: bool =
+                        sqlx::query_scalar("SELECT valid_to IS NOT NULL FROM edges WHERE id = $1")
+                            .bind(link)
+                            .fetch_one(&pool)
+                            .await
+                            .expect("read the link");
+                    let stands = if act == RETIRE {
+                        retired
+                    } else {
+                        now.0 == "group" && needs(&now).contains(&fourth)
+                    };
+                    if !stands {
+                        wrong.push(format!(
+                            "reverting {reverting}, {what}, job first {job_first}, {kinds}: {now:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An apply moves only the rows that still stand where the preview froze them,
 /// so the pre-image of every row it moved is where the row came from. Whether a
 /// revert may still use that pre-image is a second question, which
