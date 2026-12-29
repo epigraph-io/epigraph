@@ -1368,10 +1368,10 @@ needs it: `frames` (158, for `epigraph-operator delete-frames`; moved off the
 role by 410 to the custodial delete definer's owner),
 `recall_events` and `events` (186, for `prune_recall_events`), and
 `cluster_centroids` (560, for `delete_empty_centroids`, which deletes the
-centroids no cluster member is left of; a dry run without `--apply`). The
-sealed-content tables are deliberately not granted. 119 also removes the
-application role's ability to enqueue any job: `jobs_app`'s WITH CHECK admits
-only a privileged session.
+centroids no cluster member is left of; a dry run without `--apply`; do not
+apply while a clustering script runs). The sealed-content tables are
+deliberately not granted. 119 also removes the application role's ability to
+enqueue any job: `jobs_app`'s WITH CHECK admits only a privileged session.
 
 The login you create for `MAINTENANCE_DATABASE_URL` gets all of this through
 its membership (section 2, step 5). A login that satisfies

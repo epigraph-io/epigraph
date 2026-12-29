@@ -11,7 +11,8 @@
 //!
 //! stdout is one JSON object: `{"applied", "count", "centroids":
 //! [{"cluster_run_id", "cluster_id", "claim_count"}], "kept"}` (`kept`: the
-//! newest run's centroids that wait for their first assignment).
+//! newest run's memberless centroids that stay, each with its `why`). Do not
+//! apply while a clustering script runs.
 //!
 //! # Authority
 //!

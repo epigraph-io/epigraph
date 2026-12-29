@@ -142,7 +142,10 @@ async fn only_memberless_centroids_go_and_only_with_apply(pool: PgPool) {
             "applied": applied,
             "count": 3,
             "centroids": [row(old, 1, 0), row(old, 2, 5), row(newest, 1, 4)],
-            "kept": [row(newest, 0, 0)],
+            "kept": [{
+                "cluster_run_id": newest, "cluster_id": 0, "claim_count": 0,
+                "why": "waits for its first assignment",
+            }],
         })
     };
 
@@ -197,6 +200,7 @@ async fn only_memberless_centroids_go_and_only_with_apply(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn without_the_grant_apply_fails_and_deletes_nothing(pool: PgPool) {
     centroids(&pool, Uuid::from_u128(1), 9, &[(0, 3)]).await;
+    centroids(&pool, Uuid::from_u128(2), 1, &[(0, 0)]).await;
     let undo = include_str!("../../../docs/runbooks/560-undo.sql");
     sqlx::raw_sql(undo).execute(&pool).await.expect("the undo");
     let app = login(&pool, "epigraph_app").await;
@@ -212,8 +216,48 @@ async fn without_the_grant_apply_fails_and_deletes_nothing(pool: PgPool) {
         "{}",
         refused.stderr
     );
-    assert_eq!(stored(&pool).await.len(), 1);
+    assert_eq!(stored(&pool).await.len(), 2);
     assert_eq!(audited(&pool).await, Vec::<Value>::new());
+}
+
+/// A run that stores no centroids took every member of the newest run. The
+/// newest run keeps its centroids, or `--assign-only` would go on with an older
+/// run; the older run loses its own as usual.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_newest_run_never_loses_its_last_centroids(pool: PgPool) {
+    let (old, newest, later) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    let (author, group) = viewer_fixture::seed_agent_with_group(&pool, "centroids").await;
+    centroids(&pool, old, 9, &[(0, 2), (1, 2)]).await;
+    centroids(&pool, newest, 1, &[(0, 1), (1, 3)]).await;
+    let one = viewer_fixture::seed_group_claim(&pool, author, group, "one").await;
+    let two = viewer_fixture::seed_group_claim(&pool, author, group, "two").await;
+    assign(&pool, one, 0, old).await;
+    assign(&pool, two, 0, later).await;
+    let app = login(&pool, "epigraph_app").await;
+    let maint = login(&pool, "epigraph_maintenance").await;
+    let apply = ["--apply", "--reason", REASON];
+
+    let dry = run(&[], &app, Some(&maint)).summary();
+    let done = run(&apply, &app, Some(&maint));
+    assert_eq!(
+        stored(&pool).await,
+        [(old, 0), (newest, 0), (newest, 1)],
+        "{}",
+        done.stdout
+    );
+    let summary = done.summary();
+    assert_eq!(dry["kept"], summary["kept"], "the dry run says the same");
+    let kept: Vec<_> = summary["kept"].as_array().expect("kept").iter().collect();
+    assert_eq!(kept.len(), 2, "{summary}");
+    for row in kept {
+        assert_eq!(row["cluster_run_id"], json!(newest));
+        assert_eq!(row["why"], "the newest run would keep no centroid", "{row}");
+    }
+
+    // One member back: the other cluster was split away and goes.
+    assign(&pool, two, 0, newest).await;
+    assert_eq!(run(&apply, &app, Some(&maint)).summary()["count"], 1);
+    assert_eq!(stored(&pool).await, [(old, 0), (newest, 0)]);
 }
 
 /// An apply waits for an assignment that has not committed, then counts it.

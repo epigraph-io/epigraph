@@ -9,9 +9,18 @@
 //! # What is kept
 //!
 //! The newest run (by `created_at`, as the script picks it) may be seeded and
-//! not assigned yet, or be under assignment now: its counts are written at the
-//! end. So a memberless centroid of that run goes only when its `claim_count`
-//! says it had members once. The others are reported as kept.
+//! not assigned yet, or be in its first assignment: its counts are written at
+//! the end. So a memberless centroid of that run goes only when its
+//! `claim_count` says it had members once.
+//!
+//! The newest run also never loses all its centroids: `--assign-only` would go
+//! on with an older run and not say so. When every one of them could go (a run
+//! that stores no centroids took all the members), they all stay.
+//!
+//! Both kinds are reported as kept, with why. Neither covers a run that is
+//! being assigned AGAIN: the script holds the centroids in memory, and one
+//! deleted meanwhile leaves members without a centroid. Do not apply while a
+//! clustering script runs.
 //!
 //! `epigraph-operator privatization purge-sealed-centroids` is another pass: it
 //! also takes centroids that still have SOME members, and it needs DELETE on
@@ -37,45 +46,64 @@ pub struct EmptyCentroid {
     pub claim_count: i32,
 }
 
+/// A memberless centroid of the newest run that stays, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Kept {
+    #[serde(flatten)]
+    pub centroid: EmptyCentroid,
+    pub why: &'static str,
+}
+
 /// What a run found.
 #[derive(Debug, Default)]
 pub struct Found {
     /// Deleted, or in a dry run what `--apply` would delete.
     pub deleted: Vec<EmptyCentroid>,
-    /// Memberless centroids of the newest run that never had a member counted.
-    pub kept: Vec<EmptyCentroid>,
+    /// See the module documentation.
+    pub kept: Vec<Kept>,
 }
 
-/// The memberless centroids, each with whether it is kept.
+/// The memberless centroids, those that go and those that are kept.
 async fn find(conn: &mut PgConnection) -> anyhow::Result<Found> {
-    let rows: Vec<(Uuid, i32, i32, bool)> = sqlx::query_as(
+    let rows: Vec<(Uuid, i32, i32, bool, bool)> = sqlx::query_as(
         "-- VISIBILITY-EXEMPT: maintenance count of cluster members; returns run ids, cluster
          -- numbers and counts, no claim.
-         SELECT cc.cluster_run_id, cc.cluster_id, cc.claim_count,
-                (cc.claim_count = 0
-                 AND cc.cluster_run_id = (SELECT n.cluster_run_id FROM cluster_centroids n
-                                           ORDER BY n.created_at DESC, n.id LIMIT 1)) AS kept
-           FROM cluster_centroids cc
-          WHERE NOT EXISTS (SELECT 1 FROM claim_clusters m
+         WITH c AS (
+             SELECT cc.cluster_run_id, cc.cluster_id, cc.claim_count,
+                    cc.cluster_run_id = (SELECT n.cluster_run_id FROM cluster_centroids n
+                                          ORDER BY n.created_at DESC, n.id LIMIT 1) AS newest,
+                    EXISTS (SELECT 1 FROM claim_clusters m
                              WHERE m.cluster_run_id = cc.cluster_run_id
-                               AND m.cluster_id = cc.cluster_id)
-          ORDER BY cc.cluster_run_id, cc.cluster_id",
+                               AND m.cluster_id = cc.cluster_id) AS has_member
+               FROM cluster_centroids cc)
+         SELECT c.cluster_run_id, c.cluster_id, c.claim_count,
+                c.newest AND c.claim_count = 0 AS waits,
+                c.newest AND NOT EXISTS (SELECT 1 FROM c o
+                                          WHERE o.newest AND (o.has_member OR o.claim_count = 0))
+                    AS last
+           FROM c
+          WHERE NOT c.has_member
+          ORDER BY c.cluster_run_id, c.cluster_id",
     )
     .fetch_all(&mut *conn)
     .await
     .context("reading the centroids")?;
     let mut found = Found::default();
-    for (cluster_run_id, cluster_id, claim_count, kept) in rows {
-        let row = EmptyCentroid {
+    for (cluster_run_id, cluster_id, claim_count, waits, last) in rows {
+        let centroid = EmptyCentroid {
             cluster_run_id,
             cluster_id,
             claim_count,
         };
-        if kept {
-            found.kept.push(row);
+        let why = if waits {
+            "waits for its first assignment"
+        } else if last {
+            "the newest run would keep no centroid"
         } else {
-            found.deleted.push(row);
-        }
+            found.deleted.push(centroid);
+            continue;
+        };
+        found.kept.push(Kept { centroid, why });
     }
     Ok(found)
 }
