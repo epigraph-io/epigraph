@@ -5,11 +5,24 @@
 --
 -- READ FIRST: the database then re-meets a moved claim's links without reading an
 -- analysis, experiment or result at their other end, and a publish decides on
--- its own which links become public. ROLL THE BINARIES BACK FIRST: one with 546
--- reads `plan_kept_links`, and its privatization jobs fail without it (nothing is
--- moved). Revert the plans that touched such links before this, or note the
--- table's rows: they alone say what the links were. No link changes: one that 546
--- narrowed, held or kept private stays so.
+-- its own which links become public. No link changes: one that 546 narrowed, held
+-- or kept private stays so.
+--
+-- STEPS, in this order:
+--   1. Stop the API, the MCP servers and every other writer. Keep the
+--      `epigraph-operator` and `drain_jobs` built with 546, and apply no plan.
+--   2. With those two, revert the plans whose links are in `plan_kept_links`
+--      (`epigraph-operator privatization revert`, then `drain_jobs`). An older
+--      build does not read the table: its revert does not give those links back.
+--   3. Look at the rows that are left. A row stays when another plan still holds
+--      an end of its link, when the link was decided about since, or after two
+--      plans on one claim. Note `origin`: only this table says what the link was.
+--   4. Run the undos, newest first: `547-undo.sql`, this file, then those of 545
+--      and 544 where they are in. This file does NOT check for rows: it drops the
+--      table with whatever is in it, without a warning, and a link a plan narrowed
+--      stays narrower.
+--   5. Install the older binaries and start them. One built with 546 cannot run a
+--      privatization job without the table (nothing is moved).
 --
 -- ORDER: before `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and
 -- `426-undo.sql` (546's propagation reads the columns the last two drop), and

@@ -8607,7 +8607,9 @@ the commit that closes it. No block is open.
   hypothesis it is and of their results; it still only narrows. A private link with no declaration
   and with a group neither end was private to before the move keeps its own groups and is asked for
   its ends' too (held, 470, when that is more than two); a privatization plan's job notes such a link in the new
-  table `plan_kept_links` (maintenance only) and its revert gives it back exactly. A new
+  table `plan_kept_links` (maintenance only) and its revert gives it back from there; after two plans
+  on one claim, both reverted, it can stay narrower than it was. This is the rule for the links the
+  trigger re-meets, not for those of a claim's evidence (396, 516). A new
   BEFORE UPDATE trigger on `edges`, `edges_tenancy_source_link_hold` (definer body
   `epigraph_edges_source_link_hold`), lets a publish make a claim or workflow link public only when the
   person who publishes, or the person who stated the link, writes for the group of its source;
@@ -8621,7 +8623,10 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/links_follow_both_ends_546.rs`. Undo: `docs/runbooks/546-undo.sql` (md5-guarded,
   idempotent), BEFORE `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and `426-undo.sql` (which refuse
   until then). **Deploy order:** after 472, 482 and 491, and before the binaries built with it (their
-  privatization jobs read the new table); to undo, the binaries first. No row is changed. **Validated on throwaway databases only.**
+  privatization jobs read the new table). To undo: stop the servers, revert the
+  plans whose links are in the table with the `epigraph-operator` and `drain_jobs` built with it, run
+  the undo, which drops the table without checking for rows, and only then install the older binaries
+  (steps in its header). No row is changed. **Validated on throwaway databases only.**
 
 - **547**: `revert_order_and_sealed_refusal` (follow-up audit rows 66 and 73). A BEFORE INSERT trigger
   on `security_events` numbers the event of a publish, share or take back (`details.audit_order`) from
