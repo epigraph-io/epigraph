@@ -1209,7 +1209,17 @@ pub struct ImproveWorkflowHierarchyResponse {
     /// As [`IngestWorkflowResponse::workflow_id`].
     pub workflow_id: String,
     pub claims_ingested: usize,
+    /// As [`IngestWorkflowResponse::restores_rejected_links`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restores_rejected_links: Vec<epigraph_db::RestoredLink>,
     pub already_ingested: bool,
+    /// Where the new generation landed: `group` or `public`, its lineage's
+    /// visibility.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<&'static str>,
+    /// The group that owns it, with `visibility`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_group_id: Option<uuid::Uuid>,
     /// As [`IngestWorkflowResponse::row_created`]; not part of the answer.
     #[serde(skip)]
     pub row_created: bool,
@@ -1285,7 +1295,10 @@ async fn improve_workflow_hierarchy_with_inserted(
         new_generation,
         workflow_id: response.workflow_id,
         claims_ingested: response.claims_ingested,
+        restores_rejected_links: response.restores_rejected_links,
         already_ingested: response.already_ingested,
+        visibility: response.visibility,
+        owner_group_id: response.owner_group_id,
         row_created: response.row_created,
         embed_opt_out: response.embed_opt_out,
     };
@@ -1338,7 +1351,10 @@ pub async fn improve_workflow_hierarchy_via_pool(
         new_generation,
         workflow_id: response.workflow_id,
         claims_ingested: response.claims_ingested,
+        restores_rejected_links: response.restores_rejected_links,
         already_ingested: response.already_ingested,
+        visibility: response.visibility,
+        owner_group_id: response.owner_group_id,
         row_created: response.row_created,
         embed_opt_out: response.embed_opt_out,
     })

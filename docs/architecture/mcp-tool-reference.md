@@ -629,7 +629,8 @@ their `executes` edges take one tenancy.
   `restores_rejected_links` (`{edge_id, rejected_edge_id, source_id,
   target_id, relationship}`), as far as you can read the rejected one. The same
   list is kept as the audit event `workflows.rejected_link_restated`. A link
-  that still waits for review is not listed.
+  that still waits for review is not listed. `improve_workflow_hierarchy`
+  answers the same way.
 
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.
@@ -1696,6 +1697,10 @@ param; cross-lineage variants are not supported. The new generation keeps the
 lineage's visibility: a public lineage stays public (in its group when you
 write it, else in your own group), a group lineage stays in its group, which
 you must write.
+
+The response names where the new generation landed, `visibility` (`group` or
+`public`) and `owner_group_id`, and lists in `restores_rejected_links` the
+links of the new plan that a reviewer had rejected, as `ingest_workflow` does.
 
 Each call produces a new generation, so the extraction must carry at least one
 step: an extraction with no steps (including steps under an unrecognised key,

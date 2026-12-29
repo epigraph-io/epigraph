@@ -733,7 +733,8 @@ async fn a_new_generation_repeats_a_stored_cross_reference(pool: PgPool) {
 /// A plan states what a reviewer rejected: the rejected row may be spelled in
 /// upper case or, for a symmetric relationship, filed the other way round. The
 /// answer names it, and so does one audit row by the caller. A rejected link of
-/// another relationship is not named.
+/// another relationship is not named. `improve_workflow_hierarchy` answers as
+/// `ingest_workflow` does, and says where the new generation landed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_plan_that_restores_a_rejected_link_says_so(pool: PgPool) {
     let c = cast(pool).await;
@@ -775,27 +776,45 @@ async fn a_plan_that_restores_a_rejected_link_says_so(pool: PgPool) {
     };
     let upper = reject(first, second, "CONTRADICTS").await;
     let turned = reject(second, first, "alternative_of").await;
+    let refuted = reject(first, second, "REFUTES").await;
     reject(first, second, "elaborates").await;
 
     for (generation, relationship, rejected) in [
         (1, "contradicts", Some(upper)),
         (2, "alternative_of", Some(turned)),
         (3, "supports", None),
+        (4, "refutes", Some(refuted)),
     ] {
-        let answer = tools::workflow_ingest::ingest_workflow(
-            &c.server,
-            &viewer,
-            IngestWorkflowParams {
-                extraction: cross_reference(extraction(&steps, generation), 0, 1, relationship),
+        let extraction = cross_reference(extraction(&steps, generation), 0, 1, relationship);
+        let token = token(c.writer);
+        let improves = generation == 4;
+        let answer = if improves {
+            tools::workflow_ingest::improve_workflow_hierarchy(
+                &c.server,
+                &viewer,
+                ImproveWorkflowHierarchyParams {
+                    parent_canonical_name: NAME.to_string(),
+                    extraction,
+                },
+                Some(&token),
+            )
+            .await
+        } else {
+            let params = IngestWorkflowParams {
+                extraction,
                 tenancy: None,
                 embed: None,
                 force_new: None,
-            },
-            Some(&token(c.writer)),
-        )
-        .await
+            };
+            tools::workflow_ingest::ingest_workflow(&c.server, &viewer, params, Some(&token)).await
+        }
         .unwrap_or_else(|e| panic!("{relationship}: {e:?}"));
         let answer = common::first_text(&answer);
+        if improves {
+            assert_eq!(answer["new_generation"], json!(generation), "{answer}");
+            assert_eq!(answer["visibility"], json!("public"), "{answer}");
+            assert_eq!(answer["owner_group_id"], json!(c.team), "{answer}");
+        }
         let live: Uuid = sqlx::query_scalar(
             "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
                 AND relationship = $3 AND candidate_state = 'committed'",
