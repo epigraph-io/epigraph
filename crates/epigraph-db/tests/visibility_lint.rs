@@ -3351,6 +3351,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_links_between_claims_conn",
+        "WRITE-PATH LOCK, crate-private to the moves of a supersession, a merge and a \
+         consolidation: `FOR UPDATE` on the links in force between the retired claims and other \
+         claims, in id order, after the claims. It returns nothing.",
+    ),
+    (
+        "edge.rs",
         "lock_claims_of_links_around_conn",
         "WRITE-PATH LOCK (backlog wave e9): the locks of `lock_claims_of_retirement_conn` and \
          `lock_claims_of_unmark_conn`, in one id order. It returns nothing.",

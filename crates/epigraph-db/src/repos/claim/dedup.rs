@@ -1742,6 +1742,8 @@ async fn repair_marked_duplicate(
     )
     .await?;
     lock_repoint_destination(&mut *conn, canon_uuid).await?;
+    crate::repos::edge::EdgeRepository::lock_links_between_claims_conn(&mut *conn, &[dup_uuid])
+        .await?;
     // The duplicate's role, before any edge below moves or is retracted.
     let compound_duplicate = crate::repos::claim_role::is_compound_by_definer(&mut *conn, dup_uuid)
         .await?

@@ -12450,6 +12450,8 @@ async fn migrate_consolidated_edges(
     // The workflows of the links it moves come before any claim row.
     crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(&mut *tx, source_ids).await?;
     lock_repoint_destination(&mut *tx, merged_id).await?;
+    crate::repos::edge::EdgeRepository::lock_links_between_claims_conn(&mut *tx, source_ids)
+        .await?;
     let unique: std::collections::HashSet<Uuid> = source_ids.iter().copied().collect();
     // Collect every LIVE non-supersedes edge (either spelling: a legacy
     // upper-case `SUPERSEDES` is lineage too, SPEC §5.1) touching a source,

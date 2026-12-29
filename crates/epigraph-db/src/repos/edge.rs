@@ -1123,6 +1123,39 @@ impl EdgeRepository {
         Ok(())
     }
 
+    /// The links in force between `claims` and other claims, locked in id order. For a
+    /// writer that is about to re-point or retract them, after the claims
+    /// ([`Self::lock_claims_of_links_conn`]). It moves the links to a claim and those
+    /// from it in two statements, and a link between two claims that are retired at once
+    /// is in the first statement of one move and the second of the other: without one
+    /// order, two such links deadlock the moves. Only another claim's retirement
+    /// moves the same link, so a link to anything else is left out.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_links_between_claims_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"-- VISIBILITY-EXEMPT: WRITE path (locks); it returns nothing about a row.
+            SELECT 1 FROM edges l
+             WHERE l.id = ANY(ARRAY(
+                       SELECT e.id FROM edges e
+                        WHERE e.source_id = ANY($1) AND e.source_type = 'claim'
+                          AND e.target_type = 'claim' AND e.valid_to IS NULL
+                       UNION
+                       SELECT e.id FROM edges e
+                        WHERE e.target_id = ANY($1) AND e.target_type = 'claim'
+                          AND e.source_type = 'claim' AND e.valid_to IS NULL))
+             ORDER BY l.id FOR UPDATE"#,
+        )
+        .bind(claims)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// The locks a writer that retires `retired` onto `onto` needs, before it
     /// writes anything: the workflows and the claims of
     /// [`Self::lock_claims_of_links_conn`], with `retired`'s own row `FOR UPDATE` at
