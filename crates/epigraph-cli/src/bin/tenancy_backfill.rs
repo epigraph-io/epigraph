@@ -3618,6 +3618,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // unsealed and the words are stored with no error (fails OPEN, silently). The
     // owner is the control here.
     ("epigraph_match_candidate_sealed_words", 542),
+    // 546: whether a publish may make a link public for the group of its source.
+    // It reads the FORCEd `group_memberships` and `groups`: under a non-member
+    // owner it finds no writer and leaves the link private with no error (fails
+    // CLOSED, silently; the source team's own links then stay private).
+    ("epigraph_edges_source_link_hold", 546),
     // 555: which claims feeding others an act has yet to follow up. It reads the
     // FORCEd `security_events`: under a non-member owner an application session's
     // publicize or share is told only of its caller's own acts, with no error, and
@@ -6782,6 +6787,9 @@ mod definer_register_tests {
         // which are registered above.
         "epigraph_event_subjects_readable",
         "epigraph_event_edge_exists",
+        // 547: numbers the audit event of a publish, share or take back, as the
+        // session that writes the event (the act's definer body). It reads nothing.
+        "epigraph_visibility_act_order",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
@@ -7977,6 +7985,8 @@ mod definer_register_tests {
         "epigraph_audience_change_waits_for_links",
         // 542: no matcher words about a sealed claim.
         "epigraph_match_candidate_sealed_words",
+        // 546: a publish asks who states a claim's or a workflow's link.
+        "epigraph_edges_source_link_hold",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

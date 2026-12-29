@@ -8644,6 +8644,39 @@ the commit that closes it. No block is open.
   ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
   databases only.**
 
+- **546**: `links_follow_both_ends` (follow-up audit rows 71 and 221). `epigraph_propagate_tenancy`
+  (491's body) also meets the pair of an `analysis`, `experiment` and `experiment_result` end, and
+  re-meets the links of every analysis that concludes on a changed claim, of every experiment whose
+  hypothesis it is and of their results; it still only narrows. A private link with no declaration
+  and with a group neither end was private to before the move keeps its own groups and is asked for
+  its ends' too (held, 470, when that is more than two); a privatization plan's job notes such a link in the new
+  table `plan_kept_links` (maintenance only) and its revert gives it back exactly. A new
+  BEFORE UPDATE trigger on `edges`, `edges_tenancy_source_link_hold` (definer body
+  `epigraph_edges_source_link_hold`), lets a publish make a claim or workflow link public only when the
+  person who publishes, or the person who stated the link, writes for the group of its source;
+  otherwise the link keeps its pair and the publish goes through. An agent also writes for the teams
+  its live human operator writes (392), and while 370's scopes are armed an agent needs a live
+  `edge_write` scope in the group. A session with no principal is not asked; a plan's revert asks
+  for itself (`give_back_boundary_meet_conn`: the links its apply recorded as public, `edge.apply`,
+  also when another standing plan had already taken them out; the links it found private, `edge.found`,
+  when their own team has published the other end since; and those its target group or their writer
+  would own). Refuses (55000) over a propagation body but 491's. Pinned by
+  `epigraph-db/tests/links_follow_both_ends_546.rs`. Undo: `docs/runbooks/546-undo.sql` (md5-guarded,
+  idempotent), BEFORE `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and `426-undo.sql` (which refuse
+  until then). **Deploy order:** after 472, 482 and 491, and before the binaries built with it (their
+  privatization jobs read the new table); to undo, the binaries first. No row is changed. **Validated on throwaway databases only.**
+
+- **547**: `revert_order_and_sealed_refusal` (follow-up audit rows 66 and 73). A BEFORE INSERT trigger
+  on `security_events` numbers the event of a publish, share or take back (`details.audit_order`) from
+  `privatization_audit`'s own sequence, and a plan's revert compares the numbers instead of
+  transaction start times; an event with no number is compared by time. 238's refusal to make a sealed
+  claim public opens with `PRV02` (still 42501), which the binaries answer as a state refusal, so the
+  plan's job ends as `failed` and the plan can be reverted again. Refuses (55000) over a body but 238's.
+  Pinned by `epigraph-db/tests/revert_order_and_sealed_refusal_547.rs` and
+  `epigraph-api/tests/privatization_revert.rs`. Undo: `docs/runbooks/547-undo.sql` (md5-guarded,
+  idempotent), BEFORE `238-undo.sql`. **Deploy order:** after 238 and 396; none against the binaries.
+  **Validated on throwaway databases only.**
+
 - **554**: `named_evidence_owner` (backlog burndown E-12). A writer can record evidence for a team on
   a public claim the team does not own. An INSERT into `evidence` with `owner_group_id` and without
   `visibility` NAMES the owner: `epigraph_attach_writer_owner()` (md5-guarded, 55000), re-stated from

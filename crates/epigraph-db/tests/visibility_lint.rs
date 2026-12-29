@@ -2124,6 +2124,70 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "give_back_boundary_meet_conn",
+        "WRITE of `edges` tenancy: `recompute_boundary_meet_conn` for a plan's revert, on the same \
+         maintenance transaction and for the same reason. The plans and the group come from the \
+         job's own plan row.",
+    ),
+    (
+        "privatization.rs",
+        "remeet_conn",
+        "The statement of `recompute_boundary_meet_conn` and `give_back_boundary_meet_conn`: \
+         same table, same maintenance transaction and the same reason.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "record",
+        "READ and row lock of `edges`, and WRITE of `plan_kept_links` (migration 546), on an apply \
+         batch's maintenance transaction: which private links the batch may move that have a group \
+         neither end is private to. A viewer predicate would leave such a link out, and the revert would \
+         then not give it back.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "settle",
+        "WRITE of `edges` tenancy, narrowing, for the links `record` returned; same transaction \
+         and `recompute_boundary_meet_conn`'s reason.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "standing",
+        "READ and row lock of `plan_kept_links` and their `edges` on a revert batch's maintenance \
+         transaction; returns ids to the job only. Same reason as `record`.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "others",
+        "READ and row lock of `edges` on a revert batch's maintenance transaction; the rows go to \
+         `settle` in the same job only. Same reason as `record`.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "give_back",
+        "WRITE of `edges` tenancy back to what `record` noted, never a value a caller supplied, for \
+         the ids `standing` returned; same transaction.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "note",
+        "WRITE of `plan_kept_links` alone: how the links stand after `settle` or `give_back`.",
+    ),
+    (
+        "privatization.rs",
+        "plan_links_conn",
+        "READ of `edges` ids on an apply batch's maintenance transaction, for the plan's audit \
+         trail: which links are there, and public, before the batch moves their ends. A viewer predicate \
+         would leave a link out of the record, and the revert would then not give it back.",
+    ),
+    (
+        "privatization.rs",
+        "record_public_links_conn",
+        "WRITE (INSERT) of `privatization_audit` rows recording the links an apply batch took out \
+         of public. Same table and argument as `record_item_audit_conn`; the ids come from \
+         `plan_links_conn`, not from a caller.",
+    ),
+    (
+        "privatization.rs",
         "sealed_item_count_conn",
         "READ of `claim_encryption` joined to `privatization_plan_items`, returning a COUNT and no \
          ids. It answers ops-F13's question — may this plan be reverted — and the count is the \

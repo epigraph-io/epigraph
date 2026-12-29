@@ -755,6 +755,13 @@ const FOREIGN_TRIGGER: &str = "CREATE OR REPLACE FUNCTION public.epigraph_edges_
 /// The undo refuses over a later re-statement, and changes nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_482_undo_refuses_a_foreign_body(pool: PgPool) {
+    // The undo refuses for another reason while 546 stands.
+    let undo_546 =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/546-undo.sql");
+    sqlx::raw_sql(&std::fs::read_to_string(undo_546).expect("the 546 undo runbook"))
+        .execute(&pool)
+        .await
+        .expect("546's undo");
     sqlx::raw_sql(FOREIGN_TRIGGER)
         .execute(&pool)
         .await

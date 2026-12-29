@@ -1024,6 +1024,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 456 undo applies next");
+    // 546 re-states 491's propagation, reads columns of 472 and 426, and reads
+    // the hold 482's undo removes, so its undo runs before theirs.
+    let undo_546 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/546-undo.sql"),
+    )
+    .expect("546-undo.sql");
+    sqlx::raw_sql(&undo_546)
+        .execute(&pool)
+        .await
+        .expect("the 546 undo applies at head");
     // 482 re-states 413's edge tenancy and 455's publicize, so its undo runs
     // before theirs (its runbook's ORDER note).
     let undo_482 = std::fs::read_to_string(

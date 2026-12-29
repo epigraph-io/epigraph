@@ -23,7 +23,9 @@
 -- `analyses` names two of the columns; this file fails on it and changes nothing);
 -- before 470's undo, which drops the function one of 472's triggers
 -- calls (it refuses, 55000, while 472 stands), and before 426's and 421's,
--- which this file's two restored bodies belong to. It REFUSES (55000, nothing changed) unless both functions are
+-- which this file's two restored bodies belong to. AFTER `546-undo.sql`: 546's
+-- tenancy propagation reads the columns this file drops, and it REFUSES
+-- (55000) while that body stands. It also REFUSES (55000, nothing changed) unless both functions are
 -- 472's bodies or the ones it restores. Idempotent.
 -- ===================================================================
 
@@ -33,6 +35,13 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 DECLARE v_node text; v_rec text;
 BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.oid = to_regprocedure('public.epigraph_propagate_tenancy()')
+                  AND strpos(p.prosrc, 'public.analyses') > 0) THEN
+        RAISE EXCEPTION '472-undo: migration 546 is in place, and its tenancy propagation reads '
+                        'columns this file drops. Run 546-undo.sql first; nothing was changed'
+              USING ERRCODE = '55000';
+    END IF;
     SELECT md5(p.prosrc) INTO v_node FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_node_tenancy(uuid, text)'::regprocedure;
     SELECT md5(p.prosrc) INTO v_rec FROM pg_catalog.pg_proc p

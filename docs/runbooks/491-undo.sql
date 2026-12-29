@@ -28,6 +28,7 @@
 --   * 271-undo, for 447-undo's reason: 271-undo unpins the edge triggers, and a
 --     definer on `pg_catalog, pg_temp` that writes an edge then fails.
 -- Any order with 447-undo: the two share no function.
+-- AFTER 546-undo: 546 re-states the tenancy propagation over 491's body.
 --
 -- WHAT IT LEAVES: 491's `_sqlx_migrations` row. Re-introducing the change is
 -- a NEW migration, never a re-run of 491.

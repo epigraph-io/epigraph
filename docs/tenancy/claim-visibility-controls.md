@@ -423,6 +423,23 @@ Then, for the `publicize` claims:
    as 120 does on INSERT. That declaration is not recorded, so the rule is narrowed: only edges
    whose whole `(visibility, owner_group_id, co_owner_group_id)` tuple equals the meet that the
    old tenancy produces get rewritten. Anything else was a declaration and is left alone.
+   A claim or workflow link whose source belongs to a group that neither the publisher nor the
+   person who stated the link writes for keeps its pair and is not counted (migration 546, trigger
+   `edges_tenancy_source_link_hold`): a public link speaks for the group of its source, so that
+   group states it. The claim itself is published. An agent whose live human operator writes a
+   team writes for it here too; while agent scopes are armed (migration 370), an agent writes for
+   a group only with a live `edge_write` scope there. A privatization plan's revert makes such a link public when the
+   plan's apply recorded it as public (`edge.apply` in `privatization_audit`), or when the group
+   that would own it is the plan's target group or the personal group of whoever stated it. A plan
+   also records a link that another plan keeps private, while that plan's move is the newest decision
+   about its end, so the last of them to be reverted gives it back. When the owner of the link's
+   target takes the target back in between, the record ends there. A publish of the link's other
+   end during the plan, by the team that owns the link, counts as well: the publish would have
+   made the link public, so the plan's revert does, for a link its apply found (`edge.found` in
+   `privatization_audit` records a private one). The team is read from the publish's own event
+   (`owner_group_ids`, step 9): a target that became the link's team's afterwards does not count,
+   and a publish by a person who writes for both teams counts for the claim's team only, so such a
+   link stays private until its team states it again.
 9. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
    the principal and details `{claim_ids, owner_group_ids, reason, edges_widened,
    evidence_kept_private, migration, session_user}`.
