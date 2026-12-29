@@ -3932,8 +3932,10 @@ epigraph-operator reown-reverse --manifest restrict-1.jsonl [--apply]
 - **Edges of what follows the claim** (its experiments, their results, the
   analyses that conclude on it) are re-met by the tenancy trigger since
   migration 546. The tool predicts, records, counts and restores them like the
-  claim's own edges, and holds the claim (`HELD-UNDER-LOCK`) when one of them
-  is private to a group other than the target.
+  claim's own edges, whichever claims an analysis concludes on besides, and
+  also when the other end of the edge belongs to a claim that is held. It
+  holds every listed claim that would move the edge (`HELD-UNDER-LOCK`) when
+  the edge is private to a group other than the target.
 - **Locks**: each batch, dry runs and reversal included, holds `SHARE ROW
   EXCLUSIVE` on `edges` and the derived tables with no key to claims
   (`LOCKED-PER-BATCH`), as `regroup-claims` does. An edge inserted on a
@@ -4038,9 +4040,10 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     the result-to-experiment edge included, are re-met by the batch that
     moves the hypothesis, and the reversal restores them with it. An analysis
     follows the claims it concludes on (migration 472) in the same way. One
-    that concludes on private claims of which a batch moves only some may end
-    in another group than the batch predicts; the batch then refuses and
-    writes nothing, so move those claims together. Once a claim it concludes
+    that concludes on private claims of which a batch moves only some goes to
+    its agent's personal group; when it has a link of the source, that holds
+    the claims that would move (`edge-would-widen`), so move them together, in
+    one batch. Once a claim it concludes
     on has been deleted, the next change of another of its claims puts an
     analysis in its agent's personal group, never in public.
     A later act that re-tenants the claim again (another regroup, a

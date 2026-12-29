@@ -953,6 +953,167 @@ async fn a_third_groups_link_of_what_follows_a_claim_holds_that_claim_only(pool:
     }
 }
 
+/// An experiment on `claim`, its result, and an analysis that concludes on `concluded`.
+async fn followers_of(
+    pool: &PgPool,
+    author: Uuid,
+    claim: Uuid,
+    concluded: &[Uuid],
+) -> [(Uuid, &'static str); 3] {
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'p') RETURNING id",
+    )
+    .bind(claim)
+    .bind(author)
+    .fetch_one(pool)
+    .await
+    .expect("seed the experiment");
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(pool)
+    .await
+    .expect("seed the result");
+    let a: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, \
+                               concluded_claim_ids) \
+         VALUES ('statistical', 'm', 'a -> b', $1, $2) RETURNING id",
+    )
+    .bind(author)
+    .bind(concluded)
+    .fetch_one(pool)
+    .await
+    .expect("seed the analysis");
+    [(x, "experiment"), (r, "experiment_result"), (a, "analysis")]
+}
+
+/// A link between `near` and `far` in each direction, stamped by the triggers.
+async fn both_ways(pool: &PgPool, near: (Uuid, &str), far: (Uuid, &str)) -> [Uuid; 2] {
+    let mut out = [Uuid::nil(); 2];
+    for (slot, (s, t)) in out.iter_mut().zip([(near, far), (far, near)]) {
+        *slot = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, $2, $3, $4, 'supports') RETURNING id",
+        )
+        .bind(s.0)
+        .bind(s.1)
+        .bind(t.0)
+        .bind(t.1)
+        .fetch_one(pool)
+        .await
+        .expect("seed the link");
+    }
+    out
+}
+
+/// An analysis that concludes on several claims goes with whichever of them is
+/// restricted, listed or not the others, and takes its links along: the batch
+/// accounts for them, and the reversal puts them back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_analysis_of_several_claims_is_counted_with_any_of_them(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let mut pair = [Uuid::nil(); 2];
+    for c in &mut pair {
+        *c = fixture::seed_public_claim(&pool, fx.operator, "one of two conclusions").await;
+    }
+    pair.sort();
+    for listed in pair {
+        let near = followers_of(&pool, fx.operator, listed, &pair).await;
+        let mut links = both_ways(&pool, near[2], (fx.b, "claim")).await.to_vec();
+        links.extend(both_ways(&pool, near[2], near[0]).await);
+        let dir = scratch_dir();
+        let ids = ids_file(&dir, "ids.txt", &[listed]);
+        let mf = dir.join("m.jsonl");
+        let before = snapshot(&pool, true).await;
+        let r = restrict(
+            &pool,
+            Restrict {
+                ids: &ids,
+                target: fx.target,
+                operator: fx.operator,
+                manifest: &mf,
+                apply_count: Some(1),
+                extra: &[],
+            },
+        )
+        .await;
+        assert_eq!(r.code, 0, "{}", r.show());
+        for e in &links {
+            let now = edge(&pool, *e).await;
+            assert_eq!(now, (fx.target, "group".to_string(), None), "{}", r.show());
+        }
+        let rv = reverse(&pool, &[&mf], &[], true).await;
+        assert_eq!(rv.code, 0, "{}", rv.show());
+        assert_same(&before, &snapshot(&pool, true).await, "a shared analysis");
+    }
+}
+
+/// One claim of a batch is held and another moves. A link between the held claim,
+/// or what follows it, and what follows the moving one goes with the moving one:
+/// the batch accounts for it, and the reversal puts it back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_between_a_held_claim_and_a_moving_ones_followers_is_counted(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let free = fixture::seed_public_claim(&pool, fx.operator, "world-owned, moves").await;
+    let ev_free = evidence(&pool, free, "evidence of the one that moves").await;
+    // H is held: it carries another group's link.
+    let held = followers_of(&pool, fx.operator, fx.h, &[fx.h]).await;
+    let moving = followers_of(&pool, fx.operator, free, &[free, fx.h]).await;
+    let ev_h = evidence(&pool, fx.h, "evidence of the held claim").await;
+    let mut links = Vec::new();
+    for near in moving.into_iter().chain([(ev_free, "evidence")]) {
+        for far in [(fx.h, "claim"), (ev_h, "evidence")]
+            .into_iter()
+            .chain(held)
+        {
+            links.extend(both_ways(&pool, near, far).await);
+        }
+    }
+    for e in &links {
+        assert_eq!(edge(&pool, *e).await.1, "public", "calibration");
+    }
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.h, free]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(2),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert!(r.stdout.contains("claims moved: 1"), "{}", r.show());
+    assert!(
+        r.stdout.contains(&format!(
+            "HELD-UNDER-LOCK\t{}\tedges {}",
+            fx.h, fx.e_hb_other
+        )),
+        "{}",
+        r.show()
+    );
+    for e in &links {
+        let now = edge(&pool, *e).await;
+        assert_eq!(now, (fx.target, "group".to_string(), None), "{}", r.show());
+    }
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(
+        &before,
+        &snapshot(&pool, true).await,
+        "links to a held claim",
+    );
+}
+
 /// Backlog e7a58564: a run that crashed mid-append leaves its manifest ending
 /// in a torn line with no newline. `reown-reverse` refuses the file as it
 /// stands; with `--allow-truncated-tail` it drops that one line, says so on a
