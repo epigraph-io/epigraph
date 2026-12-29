@@ -729,7 +729,9 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   ends, run records and outcome reports become public with it, except the records their reporter
   owns and the links declared for a group. `workflow_ids` may be given alone when the plan is public
   already. The audit event is `workflow.publicized`. The owner group is unchanged, and
-  `narrow_claims` does not take the row back: `undo` does not name it. Everyone then also reads the
+  `narrow_claims` does not take the row back: `undo` does not name it. When it takes plan claims of
+  a public workflow back, its answer, preview or act, lists the row in `workflows` as
+  `refused_stays_public`. Everyone then also reads the
   id of the agent that submitted it (`metadata.epigraph_submitted_by`). What is added to a public workflow
   later is public too, unless it is written as private: a generation (`ingest_workflow` with a
   private `tenancy` keeps it private; `improve_workflow_hierarchy` has no such choice), a step

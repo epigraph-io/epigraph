@@ -754,8 +754,9 @@ fn reported_rows(
 /// With [`NarrowTo::Private`] the rows of the workflows whose plan the claims
 /// belong to go home with them when the caller's own share moved them and the
 /// whole plan is home (module doc, "Workflows"); others are reported where
-/// they are. The workflows in `workflow_ids` MUST go home, or nothing does;
-/// with some, `claim_ids` may be empty.
+/// they are. A public row stays public with either `to`, and is reported.
+/// The workflows in `workflow_ids` MUST go home, or nothing does; with some,
+/// `claim_ids` may be empty.
 ///
 /// # Errors
 /// [`VisibilityActError::Db`] for every refusal (nothing changed): `SHR11`
@@ -823,7 +824,7 @@ pub async fn narrow_claims(
     // person's own sign-in; without it the claims move, the rows stay, and
     // the answer lists them.
     let narrowed: Vec<Uuid> = results.iter().map(|o| o.claim_id).collect();
-    let workflows = if plans.is_empty() {
+    let mut workflows = if plans.is_empty() {
         Vec::new()
     } else if !own_sign_in {
         WorkflowRepository::rows_apart_from_claims(&mut *conn, viewer, &plans, &narrowed).await?
@@ -832,6 +833,13 @@ pub async fn narrow_claims(
             WorkflowRepository::return_rows_conn(&mut *conn, &plans, run.audited_reason()).await?;
         reported_rows("narrow_claims", rows, workflow_ids)?
     };
+    // A public row goes back with no narrowing, whichever claims left it.
+    let over = plans_concerned(&mut *conn, viewer, &narrowed, workflow_ids).await?;
+    if !over.is_empty() {
+        let public = WorkflowRepository::rows_still_public(&mut *conn, viewer, &over).await?;
+        workflows.retain(|w| !public.iter().any(|p| p.workflow_id == w.workflow_id));
+        workflows.extend(public);
+    }
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &narrowed, false).await?;
     let authors = ClaimRepository::narrowed_author_outcomes_conn(&mut *conn).await?;
@@ -892,7 +900,8 @@ pub struct NarrowReport {
     /// that are still with the wider audience.
     pub revisions_left_behind: Vec<Uuid>,
     /// The workflows the claims belong to (or the call named): the rows that
-    /// went home, and those that stayed with the team and why.
+    /// went home, those that stayed with the team and why, and those that stay
+    /// public (`refused_stays_public`).
     pub workflows: Vec<WorkflowRowOutcome>,
     /// The author records an act had opened with these claims: `hidden`, or
     /// `kept` with why (migration 516).

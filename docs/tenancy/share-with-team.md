@@ -454,7 +454,7 @@ everything in terms of that set.
   the preview names other people's reports as a share's does. The submitter's id shows. Later
   generations, steps, run records and reports are public too, unless they are written as private.
   Parts the person cannot read are left out, and the preview says so. `narrow_claims` does not take
-  a published row back.
+  a published row back; it lists it (`refused_stays_public`) when it takes plan claims of it back.
 
 ### 3.3 Subgraph
 

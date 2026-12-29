@@ -3698,8 +3698,8 @@ pub struct NarrowClaimsResponse {
     /// narrow them too to take the history back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
-    /// The workflows these claims are the plan of: `returned`, or still with
-    /// the team and why.
+    /// The workflows these claims are the plan of: `returned`, still with the
+    /// team and why, or still public (`refused_stays_public`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
     /// When a workflow's rows moved: whether some of its parts were left out

@@ -992,6 +992,10 @@ one, `returned` or left and why.
 generation or a plan claim stayed because the caller may not read it.
 Without the person's own sign-in no row moves; `workflows` then lists the rows
 whose plan claims went to another group (`refused_needs_own_sign_in`).
+A public workflow stays public with either `to`, on a dry run and on the act:
+`workflows` lists each one whose plan claims were taken back
+(`refused_stays_public`). Everyone still reads its name, goal, run records and
+outcome reports; an operator takes it back.
 
 **Author names.** The author records your publicize or share had made readable
 with these claims are hidden again, unless something else names them to the same
@@ -1038,7 +1042,7 @@ reports on it become public too, and the preview names them (`reports_by_others`
 `reports_by_others_named`). The id of who submitted it shows. Later generations, steps, run records
 and outcome reports are public too, unless they are written as private. Parts of it that you cannot
 read are left out, and the answer says so (`unreadable_parts_left_out`). `narrow_claims` does not
-take a published workflow back.
+take a published workflow back; it lists the ones that stay public.
 
 **Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
 them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,

@@ -3041,6 +3041,59 @@ async fn claims_and_workflow_are_published_in_one_call(pool: PgPool) {
     assert_eq!(done["undo"].get("workflow_ids"), None, "{done}");
 }
 
+/// Taking the plan claims back leaves a published workflow public, and the
+/// answer says so, on the dry run and on the act. One that was never published
+/// is not listed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_take_back_says_which_workflow_rows_stay_public(pool: PgPool) {
+    let c = cast(&pool, "wfs").await;
+    for (name, published) in [("wfs-public", true), ("wfs-private", false)] {
+        let wf = ingest(&pool, &c.s, c.alice, c.home, name, 0).await;
+        let plan = plan_claims(&pool, &[wf], false).await;
+        let named = if published { vec![wf] } else { Vec::new() };
+        publicize(&pool, &c.s, c.alice, &plan, &named, false)
+            .await
+            .expect("publish");
+        for dry_run in [true, false] {
+            let params = NarrowClaimsParams {
+                claim_ids: plan.iter().map(Uuid::to_string).collect(),
+                workflow_ids: Vec::new(),
+                to: "group".to_string(),
+                reason: (!dry_run).then(|| "published by mistake".to_string()),
+                dry_run: Some(dry_run),
+            };
+            let alice = viewer(&pool, c.alice).await;
+            let body = narrow_claims(&c.s.server, &alice, params, Some(&token(c.alice)))
+                .await
+                .map(|r| first_text(&r))
+                .expect("take back");
+            if published {
+                assert_eq!(outcome_of(&body, wf), "refused_stays_public", "{body}");
+                assert_eq!(
+                    body["workflows"].as_array().map(Vec::len),
+                    Some(1),
+                    "{body}"
+                );
+                let detail = body["workflows"][0]["detail"].as_str().expect("detail");
+                assert!(detail.contains("stays public"), "{detail}");
+            } else {
+                assert_eq!(body.get("workflows"), None, "{body}");
+            }
+        }
+        let row = if published { "public" } else { "group" };
+        assert_eq!(
+            tenancy(&pool, "workflows", wf).await,
+            (row.to_string(), c.home)
+        );
+        for claim in plan {
+            assert_eq!(
+                tenancy(&pool, "claims", claim).await,
+                ("group".to_string(), c.home)
+            );
+        }
+    }
+}
+
 /// A workflow that may not be published refuses the call, claims included, and
 /// nothing changes: part of its plan is private, a link of it is sealed, or
 /// the caller does not administer its group or is not a person.

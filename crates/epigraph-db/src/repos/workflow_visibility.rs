@@ -236,6 +236,11 @@ fn workflow_refusal_text(outcome: &str) -> &'static str {
              reports are not published with its claims; to publish them too, name it in \
              workflow_ids"
         }
+        "refused_stays_public" => {
+            "the workflow stays public, though plan claims of it were taken back: everyone still \
+             reads its own row (its name and goal), its run records and its outcome reports; \
+             narrow_claims does not take a public workflow back, an operator does"
+        }
         "refused_no_home" => "you have no home group to take the workflow back into",
         _ => refusal_text(outcome),
     }
@@ -661,6 +666,33 @@ impl WorkflowRepository {
                     ARRAY[]::uuid[], false \
                FROM workflows w \
               WHERE w.id = ANY($1) AND w.visibility = 'group' /* {VISIBILITY:w} */ \
+              ORDER BY 2, 3, 1",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql).bind(workflow_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(outcomes(q.fetch_all(&mut *conn).await?))
+    }
+
+    /// The rows among `workflow_ids` that are public, as outcomes that say a
+    /// take-back of their plan claims left them so (`refused_stays_public`).
+    /// Only rows the caller reads. It moves nothing.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn rows_still_public(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_ids: &[Uuid],
+    ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
+        let sql = viewer.splice(
+            "SELECT w.id, w.canonical_name::text, w.generation::integer, \
+                    'refused_stays_public'::text, ARRAY[]::uuid[], 0::bigint, 0::bigint, \
+                    ARRAY[]::uuid[], false \
+               FROM workflows w \
+              WHERE w.id = ANY($1) AND w.visibility = 'public' /* {VISIBILITY:w} */ \
               ORDER BY 2, 3, 1",
             2,
         );

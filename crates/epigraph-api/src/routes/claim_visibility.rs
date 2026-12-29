@@ -170,8 +170,8 @@ pub struct NarrowClaimsResponse {
     /// Saved revisions of these claims still with the wider audience.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<Uuid>,
-    /// The workflows these claims are the plan of: `returned`, or still with
-    /// the team and why.
+    /// The workflows these claims are the plan of: `returned`, still with the
+    /// team and why, or still public (`refused_stays_public`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<Object>)]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
