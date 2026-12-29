@@ -41,7 +41,7 @@ impl Run {
     }
 }
 
-fn run(args: &[&str], app: &str, maintenance: Option<&str>) -> Run {
+fn command(args: &[&str], app: &str, maintenance: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_delete_empty_centroids"));
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -52,7 +52,15 @@ fn run(args: &[&str], app: &str, maintenance: Option<&str>) -> Run {
     if let Some(m) = maintenance {
         cmd.env("MAINTENANCE_DATABASE_URL", m);
     }
-    let out = cmd.output().expect("run delete_empty_centroids");
+    cmd
+}
+
+fn run(args: &[&str], app: &str, maintenance: Option<&str>) -> Run {
+    let out = command(args, app, maintenance).output();
+    ended(out.expect("run delete_empty_centroids"))
+}
+
+fn ended(out: std::process::Output) -> Run {
     Run {
         code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -77,6 +85,23 @@ async fn centroids(pool: &PgPool, run: Uuid, days: i32, clusters: &[(i32, i32)])
         .await
         .expect("seed the centroid");
     }
+}
+
+/// Place `claim` in a cluster, as the clustering scripts do: one row per claim.
+async fn assign(db: impl sqlx::PgExecutor<'_>, claim: Uuid, cluster: i32, run: Uuid) {
+    sqlx::query(
+        "INSERT INTO claim_clusters (claim_id, cluster_id, centroid_distance, \
+            second_centroid_dist, boundary_ratio, silhouette_score, cluster_run_id) \
+         VALUES ($1, $2, 0.1, 0.2, 0.5, 0.5, $3) \
+         ON CONFLICT (claim_id) DO UPDATE SET cluster_id = EXCLUDED.cluster_id, \
+            cluster_run_id = EXCLUDED.cluster_run_id",
+    )
+    .bind(claim)
+    .bind(cluster)
+    .bind(run)
+    .execute(db)
+    .await
+    .expect("assign the claim");
 }
 
 async fn stored(pool: &PgPool) -> Vec<(Uuid, i32)> {
@@ -105,16 +130,7 @@ async fn only_memberless_centroids_go_and_only_with_apply(pool: PgPool) {
     centroids(&pool, old, 9, &[(0, 1), (1, 0), (2, 5)]).await;
     centroids(&pool, newest, 1, &[(0, 0), (1, 4)]).await;
     let member = viewer_fixture::seed_group_claim(&pool, author, group, "member").await;
-    sqlx::query(
-        "INSERT INTO claim_clusters (claim_id, cluster_id, centroid_distance, \
-            second_centroid_dist, boundary_ratio, silhouette_score, cluster_run_id) \
-         VALUES ($1, 0, 0.1, 0.2, 0.5, 0.5, $2)",
-    )
-    .bind(member)
-    .bind(old)
-    .execute(&pool)
-    .await
-    .expect("seed the membership");
+    assign(&pool, member, 0, old).await;
     let before = stored(&pool).await;
     assert_eq!(before.len(), 5, "CALIBRATION");
 
@@ -198,4 +214,45 @@ async fn without_the_grant_apply_fails_and_deletes_nothing(pool: PgPool) {
     );
     assert_eq!(stored(&pool).await.len(), 1);
     assert_eq!(audited(&pool).await, Vec::<Value>::new());
+}
+
+/// An apply waits for an assignment that has not committed, then counts it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_waits_for_an_assignment_in_progress(pool: PgPool) {
+    let (old, newest) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let (author, group) = viewer_fixture::seed_agent_with_group(&pool, "centroids").await;
+    centroids(&pool, old, 9, &[(0, 1), (1, 1)]).await;
+    centroids(&pool, newest, 1, &[(0, 0)]).await;
+    let member = viewer_fixture::seed_group_claim(&pool, author, group, "member").await;
+    let app = login(&pool, "epigraph_app").await;
+    let maint = login(&pool, "epigraph_maintenance").await;
+
+    let mut writer = pool.begin().await.expect("begin");
+    assign(&mut *writer, member, 0, old).await;
+    let mut child = command(&["--apply", "--reason", REASON], &app, Some(&maint))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start delete_empty_centroids");
+    let mut waiting = false;
+    while !waiting && child.try_wait().expect("poll the child").is_none() {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                             WHERE relation = 'claim_clusters'::regclass AND NOT granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the locks");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    writer.commit().await.expect("commit the assignment");
+    let done = ended(child.wait_with_output().expect("the apply ends"));
+    assert_eq!(
+        stored(&pool).await,
+        [(old, 0), (newest, 0)],
+        "the cluster got a member: {}",
+        done.stdout
+    );
+    assert!(waiting, "the apply waited for the writer");
+    assert_eq!(done.summary()["count"], 1);
 }
