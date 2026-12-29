@@ -1907,8 +1907,9 @@ pub struct CorrectAuthorNameRequest {
 /// ORCID stays listed on each paper under that paper's spelling. Audited with both names. 200
 /// with `{agent_id, old_name, new_name}`. Refusals: 400 (AIL02 for an unusable
 /// name or reason and for an id that is no public author record, AIL03 for a
-/// record that is not one person's or was merged), 403 (AIL01, and a token
-/// without `claims:admin`).
+/// record not known to be only one person's or that was merged), 403 (AIL01, and
+/// a token without `claims:admin`). While admin scopes are armed the act asks
+/// for an elevated session, which writes nothing, so nothing is corrected.
 #[cfg(feature = "db")]
 pub async fn correct_author_name(
     State(state): State<AppState>,

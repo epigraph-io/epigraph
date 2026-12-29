@@ -471,7 +471,7 @@ impl IngestAuthorRepository {
     /// `DbError::Refused`: `Authority` for a caller that is not a live instance
     /// admin (AIL01); `Input` for a missing or unusable name or reason, or an
     /// id that is no public author record (AIL02), and for a record that is not
-    /// one person's or was merged into another (AIL03). Nothing is changed on
+    /// known to be only one person's or was merged into another (AIL03). Nothing is changed on
     /// any of them. `DbError::QueryFailed` otherwise.
     pub async fn correct_name_conn(
         conn: &mut sqlx::PgConnection,

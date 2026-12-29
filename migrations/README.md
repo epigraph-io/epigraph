@@ -8602,14 +8602,19 @@ the commit that closes it. No block is open.
   databases only.**
 
 - **556**: `correct_ingested_author_name` (backlog wave M1222, E-14). A definer,
-  `epigraph_correct_author_name(agent, name, reason)`, with which a live instance admin (elevated
-  while admin scopes are armed) corrects the display name of a PUBLIC author record that a document
-  ingest recorded. It writes one `platform.custodial_act` row, act `agent.name_correct`, with both
-  names. The key, the ORCID, the edges and the ingest's record stay, so a later document finds the
-  same record as before; one that gives the corrected name and no ORCID may get a record of its own.
-  An author with an ORCID stays listed on each paper under the spelling that paper's ingest recorded.
-  A group's own record is answered like an unknown id (`AIL02`); a principal, an organization, a
-  record of two ORCIDs and a merged record are refused (`AIL03`). Pinned by
+  `epigraph_correct_author_name(agent, name, reason)`, with which a live instance admin corrects the
+  name of a PUBLIC author record that a document ingest recorded. It writes one
+  `platform.custodial_act` row, act `agent.name_correct`, with both names. While admin scopes are
+  armed it asks for an elevated session, and an elevated session of the servers writes nothing: the
+  route and the tool then correct nothing. The key, the ORCID, the edges and the ingest's record
+  stay, so a document finds the same record as before; one that gives the corrected name and no
+  ORCID, the same document ingested again too, may get a record of its own. An author with an ORCID
+  stays listed on each paper under the spelling that paper's ingest recorded. A blank-looking name,
+  or one with an invisible character its script does not need, is refused, and so is a reason over
+  2000 characters or with control or bidi characters (`AIL02`). A group's own record is answered
+  like an unknown id (`AIL02`); a principal (every record whose `key_kind` is not `seed-derived`), an
+  organization, a record of two ORCIDs and a merged record are refused (`AIL03`), and the refusal
+  gives no reason that the caller could not read. Pinned by
   `epigraph-db/tests/author_name_correction_556.rs` and
   `epigraph-mcp/tests/ingest_author_orcid.rs`. Undo: `docs/runbooks/556-undo.sql` (idempotent);
   corrected names stay. **Deploy order:** after 476, before the binaries whose route and tool call

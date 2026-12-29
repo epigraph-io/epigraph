@@ -9,7 +9,11 @@
 //! * a group's own record and an unrecorded node are answered as an unknown id;
 //!   a principal, an organization, a record of two ORCIDs and a merged record
 //!   are refused;
-//! * a name that is no name is refused;
+//!   what a record the caller does not read says is never given as the reason;
+//! * a name that shows nothing or hides something is refused, and one of any
+//!   script is kept; so for the reason;
+//! * the audit row names the admin who acted, of two; a correction that waited
+//!   for a merge of the record is refused;
 //! * the function's owner, path and grants; the undo.
 //!
 //! The acts run as `epigraph_app` on a transaction stamped from the caller's
@@ -280,6 +284,35 @@ async fn a_record_that_is_no_public_author_is_refused(pool: PgPool) {
         id
     };
 
+    // Each has what makes a public author record, but for one thing: the group's
+    // own record a public recorded authorship, the last one a target that is no
+    // paper. No writer makes either, so the triggers are off.
+    let elsewhere = author_node(&pool, "Vera Tagret").await;
+    let model = by_name(&pool, "Model Author").await;
+    let claim = fixture::seed_group_claim(&pool, adm, group, "no paper").await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    for (author, target) in [(scoped, None), (elsewhere, Some(claim))] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                properties, visibility, owner_group_id, writer_group_id) \
+             SELECT $1, e.source_type, COALESCE($3, e.target_id), \
+                    CASE WHEN $3 IS NULL THEN e.target_type ELSE 'claim' END, e.relationship, \
+                    e.properties, e.visibility, e.owner_group_id, e.writer_group_id \
+               FROM edges e WHERE e.source_id = $2 AND e.relationship = 'authored'",
+        )
+        .bind(author)
+        .bind(model)
+        .bind(target)
+        .execute(&mut *tx)
+        .await
+        .expect("a recorded authorship");
+    }
+    tx.commit().await.expect("commit");
+
     // A principal, although an ingest recorded it.
     let principal = by_name(&pool, "Per Prinz").await;
     sqlx::query(
@@ -318,13 +351,18 @@ async fn a_record_that_is_no_public_author_is_refused(pool: PgPool) {
         ("unrecorded", unrecorded),
         ("private", private),
         ("scoped", scoped),
+        ("no paper", elsewhere),
     ] {
         let (kind, text) = refused(correct_as(&pool, Some(adm), id, "Right Name", "why").await);
         assert_eq!((kind, text), (RefusalKind::Input, answer(id)), "{what}");
     }
     // Told apart by its reason; a merged record has lost its authorships.
     for (what, id, says) in [
-        ("principal", principal, "AIL03: "),
+        (
+            "principal",
+            principal,
+            "one person's author record; nothing",
+        ),
         ("organization", organization, "is an organization"),
         ("two", two, "more than one ORCID"),
         ("merged", merged, "nothing was changed"),
@@ -344,37 +382,277 @@ async fn a_name_that_is_no_name_is_refused(pool: PgPool) {
     let adm = admin(&pool).await;
     let author = by_name(&pool, "Cato Rennikc").await;
     let before = state(&pool).await;
-    let long = "x".repeat(256);
-    for (name, reason) in [
-        ("", "why"),
-        (" \t\n", "why"),
-        (long.as_str(), "why"),
-        ("org:Cato Rennick", "why"),
-        ("Cato\u{7}Rennick", "why"),
-        ("Cato\u{202e}Rennick", "why"),
-        ("Cato\u{200b}Rennick", "why"),
-        ("Cato Rennikc", "why"),
-        (" Cato Rennikc ", "why"),
-        ("Cato Rennick", ""),
-        ("Cato Rennick", " \n"),
+    let refuse = |name: String, reason: String| {
+        let pool = &pool;
+        async move {
+            let (kind, text) = refused(correct_as(pool, Some(adm), author, &name, &reason).await);
+            assert_eq!(kind, RefusalKind::Input, "{name:?} {reason:?}: {text}");
+            assert!(text.starts_with("AIL02: "), "{name:?} {reason:?}: {text}");
+        }
+    };
+    // Nothing to see.
+    for name in [
+        "",
+        " \t\n",
+        "\u{a0}",
+        "\u{3000}\u{2003}",
+        "\u{200c}",
+        "\u{200d}",
+        "\u{2800}",
+        "\u{115f}",
+        "\u{1160}",
+        "\u{3164}",
+        "\u{ffa0}",
+        "\u{301}\u{302}",
+        "\u{a0}\u{200d} \u{3164}",
     ] {
-        let (kind, text) = refused(correct_as(&pool, Some(adm), author, name, reason).await);
-        assert_eq!(kind, RefusalKind::Input, "{name:?}: {text}");
-        assert!(text.starts_with("AIL02: "), "{name:?}: {text}");
+        refuse(name.into(), "why".into()).await;
+    }
+    // Something hidden, at each place of an otherwise good name.
+    for hidden in [
+        "\u{1}",
+        "\u{7}",
+        "\u{7f}",
+        "\u{85}",
+        "\u{9f}",
+        "\u{ad}",
+        "\u{34f}",
+        "\u{600}",
+        "\u{61c}",
+        "\u{6dd}",
+        "\u{70f}",
+        "\u{8e2}",
+        "\u{115f}",
+        "\u{1160}",
+        "\u{17b4}",
+        "\u{180b}",
+        "\u{180e}",
+        "\u{200b}",
+        "\u{200c}",
+        "\u{200d}",
+        "\u{200e}",
+        "\u{200f}",
+        "\u{2028}",
+        "\u{202a}",
+        "\u{202e}",
+        "\u{2060}",
+        "\u{2065}",
+        "\u{2066}",
+        "\u{2069}",
+        "\u{206f}",
+        "\u{2800}",
+        "\u{3164}",
+        "\u{fe0f}",
+        "\u{feff}",
+        "\u{ffa0}",
+        "\u{fff9}",
+        "\u{fffc}",
+        "\u{110bd}",
+        "\u{13430}",
+        "\u{1bca0}",
+        "\u{1d173}",
+        "\u{e0001}",
+        "\u{e0041}",
+        "\u{e0100}",
+    ] {
+        refuse(format!("Cato{hidden}Rennick"), "why".into()).await;
+    }
+    for hidden in ["\u{200b}", "\u{200d}", "\u{202e}", "\u{2800}", "\u{3164}"] {
+        refuse(format!("{hidden}Cato Rennick"), "why".into()).await;
+        refuse(format!("Cato Rennick{hidden}"), "why".into()).await;
+    }
+    // An organization's name, however it is led in.
+    for name in [
+        "org:Cato",
+        "Org:Cato",
+        "org :Cato",
+        "\u{a0}org:Cato",
+        "\u{200d}org:Cato",
+        "o\u{200d}rg:Cato",
+        "\u{ff4f}\u{ff52}\u{ff47}\u{ff1a}Cato",
+    ] {
+        refuse(name.into(), "why".into()).await;
+    }
+    // The name it has, and one too long.
+    for name in ["Cato Rennikc", " Cato Rennikc ", "\u{a0}Cato Rennikc\u{a0}"] {
+        refuse(name.into(), "why".into()).await;
+    }
+    refuse("x".repeat(256), "why".into()).await;
+    for reason in [
+        String::new(),
+        " \n".into(),
+        "\u{a0}\u{200b}".into(),
+        "x".repeat(2001),
+        "why\u{0b}".into(),
+        "why\r\n".into(),
+        "why\u{1b}[2J".into(),
+        "why\u{9b}".into(),
+        "why\u{202e}yhw".into(),
+        "why\u{2066}".into(),
+        "why\u{61c}".into(),
+    ] {
+        refuse("Cato Rennick".into(), reason).await;
     }
     assert_eq!(state(&pool).await, before, "nothing was changed");
-    // 255 characters fit, and letters of any script are letters.
+    // 255 characters fit, and letters of any script are letters. A joiner or a
+    // variation selector stays where the script needs it.
     for name in [
         "\u{f6}".repeat(255).as_str(),
         "\u{738b}\u{4f1f}",
         "O\u{2019}Neil, Jr.",
+        "D'Arcy Smith-J\u{f8}rgensen",
+        "Jose\u{301} Nu\u{f1}ez",
+        "Nguy\u{1ec5}n Th\u{1ecb} \u{110}\u{f4}ng",
+        "\u{414}\u{43c}\u{438}\u{442}\u{440}\u{438}\u{439}",
+        "\u{395}\u{3bb}\u{3ad}\u{3bd}\u{3b7}",
+        "\u{5d3}\u{5bc}\u{5b8}\u{5df}",
+        "\u{645}\u{62d}\u{645}\u{651}\u{62f}",
+        "\u{c774}\u{c601}\u{d76c}",
+        "\u{5c71}\u{7530}\u{3000}\u{592a}\u{90ce}",
+        "\u{e2a}\u{e21}\u{e28}\u{e31}\u{e01}\u{e14}\u{e34}\u{e4c}",
+        "Organ Pipe",
+        // Persian, Sinhala and Malayalam; Han with a variation selector.
         "\u{646}\u{200c}\u{645}",
+        "\u{dc1}\u{dca}\u{200d}\u{dbb}\u{dd3}",
+        "\u{d30}\u{d3e}\u{d1c}\u{d28}\u{d4d}\u{200d}",
+        "\u{845b}\u{e0100}\u{57ce}",
     ] {
         let done = correct_as(&pool, Some(adm), author, name, "why")
             .await
             .unwrap_or_else(|e| panic!("{name:?}: {e}"));
         assert_eq!(done.new_name, name);
     }
+    let reason = format!("{}\n\t\u{e9}", "x".repeat(1997));
+    correct_as(
+        &pool,
+        Some(adm),
+        author,
+        "\u{a0} Cato Rennick\u{3000}",
+        &reason,
+    )
+    .await
+    .map(|done| assert_eq!(done.new_name, "Cato Rennick"))
+    .expect("2000 characters of reason, on two lines");
+}
+
+/// What holds a record is judged on every record, and told only as the caller
+/// reads it: the answer of a principal otherwise.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reason_the_caller_cannot_read_is_not_given(pool: PgPool) {
+    let (reader, other) = (admin(&pool).await, admin(&pool).await);
+    let (_, group) = fixture::seed_agent_with_group(&pool, "name-second-orcid").await;
+    let member = |agent: Uuid| {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'reader')",
+        )
+        .bind(group)
+        .bind(agent)
+        .execute(&pool)
+    };
+    member(reader).await.expect("the reader's membership");
+    let author = author_node(&pool, "Two Orcids").await;
+    recorded(&pool, author, &orcid(ORCID_A)).await;
+    let second = recorded(&pool, author, &orcid(ORCID_B)).await;
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(second)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("the second record made the group's");
+    let principal = by_name(&pool, "Per Prinz").await;
+    member(principal).await.expect("the principal's membership");
+
+    let before = state(&pool).await;
+    let ask = |who: Uuid, id: Uuid| {
+        let pool = &pool;
+        async move {
+            let (kind, text) = refused(correct_as(pool, Some(who), id, "Right Name", "why").await);
+            assert_eq!(kind, RefusalKind::Input, "{text}");
+            text.replace(&id.to_string(), "ID")
+        }
+    };
+    let hidden = ask(other, author).await;
+    assert_eq!(hidden, ask(other, principal).await, "one answer for both");
+    assert!(!hidden.contains("ORCID"), "{hidden}");
+    let read = ask(reader, author).await;
+    assert!(read.contains("more than one ORCID"), "{read}");
+    assert_eq!(state(&pool).await, before, "nothing was changed");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_audit_row_names_the_admin_who_acted(pool: PgPool) {
+    let admins = [admin(&pool).await, admin(&pool).await];
+    let author = by_name(&pool, "Lena Ohlm").await;
+    for (who, name) in admins.into_iter().zip(["Lena Holm", "Lena Holme"]) {
+        correct_as(&pool, Some(who), author, name, "misspelt")
+            .await
+            .expect("each admin corrects");
+        let (actor, named, holder): (Uuid, String, Uuid) = sqlx::query_as(
+            "SELECT s.agent_id, s.details->>'actor', r.holder_person_id \
+               FROM security_events s \
+               JOIN role_assignments r ON r.id::text = s.details->>'assignment_id' \
+              WHERE s.details->'details'->>'new_name' = $1",
+        )
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .expect("one audit row");
+        assert_eq!((actor, named, holder), (who, who.to_string(), who));
+    }
+}
+
+/// A correction that waited behind a merge of its record sees the merge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_correction_behind_a_merge_is_refused(pool: PgPool) {
+    let adm = admin(&pool).await;
+    let (kept, merged) = (
+        author_node(&pool, "Mona Kept").await,
+        author_node(&pool, "Mona Kpet").await,
+    );
+    recorded(&pool, kept, &orcid(ORCID_A)).await;
+    recorded(&pool, merged, &orcid(ORCID_A)).await;
+    let mut merge = pool.begin().await.expect("begin");
+    sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'same_orcid')")
+        .bind(kept)
+        .bind(merged)
+        .execute(&mut *merge)
+        .await
+        .expect("merge");
+    let waiting = correct_as(&pool, Some(adm), merged, "Mona Keft", "why");
+    let commit = async {
+        for _ in 0..200 {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                                   AND query LIKE '%epigraph_correct_author_name%')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("activity");
+            if blocked {
+                merge.commit().await.expect("commit the merge");
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
+    };
+    let (r, blocked) = tokio::join!(waiting, commit);
+    assert!(blocked, "CALIBRATION: the correction waited for the merge");
+    let (kind, text) = refused(r);
+    assert_eq!(kind, RefusalKind::Input, "{text}");
+    assert!(text.contains("was merged into another"), "{text}");
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT display_name FROM agents WHERE id = ANY ($1) ORDER BY 1")
+            .bind([kept, merged].as_slice())
+            .fetch_all(&pool)
+            .await
+            .expect("names");
+    assert_eq!(names, ["Mona Kept", "Mona Kpet"], "nothing was changed");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

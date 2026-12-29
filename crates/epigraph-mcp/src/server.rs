@@ -1517,7 +1517,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Correct the name of an author record that a document ingest created (a misspelling, a lost accent). Admin only (a live instance admin). Audited with both names; changes only the author record's own name, no edge, claim, key or ORCID. An author with an ORCID stays listed on each paper under that paper's spelling. A later document is still matched on the ORCID or name its earlier documents gave: one that gives the corrected name and no ORCID may get an author record of its own. Refusals: AIL01 not admin, AIL02 bad name or reason, or not a public author record, AIL03 a principal, an organization, a record of two ORCIDs or a merged one. REST: PUT /api/v1/admin/agents/:id/author-name."
+        description = "Correct the name of an author record that a document ingest created (a misspelling, a lost accent). Admin only (a live instance admin); it corrects nothing while admin scopes are armed. Audited with both names; changes only the author record's own name, no edge, claim, key or ORCID. An author with an ORCID stays listed on each paper under that paper's spelling. A document, the same one again too, is still matched on the ORCID or name first recorded: one that gives the corrected name and no ORCID may get an author record of its own. Refusals: AIL01 not admin, AIL02 bad name or reason (at most 2000 characters), or not a public author record, AIL03 not known to be only one person's author record, or merged. REST: PUT /api/v1/admin/agents/:id/author-name."
     )]
     async fn correct_author_name(
         &self,
