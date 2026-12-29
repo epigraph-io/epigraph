@@ -1825,8 +1825,9 @@ async fn wire_refutation(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid) 
     wire(pool, source, agent, claim, "refutes").await;
 }
 
-/// Write an edge of `relationship` from `source` to `claim` and its BBA; the
-/// edge.
+/// Write an edge of `relationship` from `source` to `claim`, stated by `agent`,
+/// and its BBA; the edge. A publish opens a link for its publisher or for who
+/// stated it (migration 546), so an edge names its writer here as a served one does.
 async fn wire(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid, relationship: &str) -> Uuid {
     let edge: Uuid = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
@@ -1838,6 +1839,16 @@ async fn wire(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid, relationshi
     .fetch_one(pool)
     .await
     .expect("refutes");
+    let named = sqlx::query(
+        "UPDATE edges SET writer_group_id = g.id FROM groups g \
+          WHERE edges.id = $1 AND g.kind = 'personal' AND g.created_by_agent_id = $2",
+    )
+    .bind(edge)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("the writer of the edge");
+    assert_eq!(named.rows_affected(), 1, "PREMISE: a personal group");
     let (_scoped, bypass) = fixture::bypass(pool).await;
     let wired = epigraph_engine::edge_factor::auto_wire_ds_for_edge(
         &mut pool.acquire().await.expect("acquire"),
@@ -5582,6 +5593,8 @@ async fn evidence_filed_for_a_team_is_followed_like_any_other(pool: PgPool) {
     let (carol, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
     add_member(&pool, ours, eve, "admin").await;
     add_member(&pool, ours, dora, "writer").await;
+    // Who states `x`'s link writes where the operator moves `x`: 546 opens it then.
+    add_member(&pool, theirs, eve, "writer").await;
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
     let public = |g: Uuid| ("public".to_string(), g);
     let x_has = 1.0 - (1.0 - OWN) * (1.0 - STAYS);
@@ -5740,6 +5753,59 @@ async fn an_act_that_cannot_derive_such_an_edge_anew_changes_nothing(pool: PgPoo
     publicize(&pool, &s, dora, &[y]).await.expect("public");
     let shows = betp(&pool, &s, dora, y).await;
     assert!((shows - supported_by(&[OWN])).abs() < 1e-9, "{shows}");
+}
+
+/// `x`, public, supports `y`, two people's own claims, and `y`'s author publishes
+/// it. The author writes nothing for `x`'s group, so the link opens only for who
+/// stated it (migration 546). One that names nobody stays private, and `y` does not
+/// count it, at once or after the replay: 1 - 0.4 / 2 = 0.8, not 0.8672.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_that_names_no_writer_stays_private_and_is_not_counted(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (dora, doras) = fixture::seed_human_operator(&pool, "fed-author").await;
+    let (eve, eves) = fixture::seed_human_operator(&pool, "feeder-author").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    for (names_writer, stands, shows) in [
+        (false, group(doras), 0.8),
+        (true, ("public".to_string(), eves), supported_by(&[OWN])),
+    ] {
+        let label = format!("names its writer: {names_writer}");
+        let x = own_claim(&pool, &s, eve, &format!("x, {label}")).await;
+        publicize(&pool, &s, eve, &[x]).await.expect("public");
+        let y = own_claim(&pool, &s, dora, &format!("y, {label}")).await;
+        let link = wire(&pool, x, eve, y, "supports").await;
+        if !names_writer {
+            sqlx::query("UPDATE edges SET writer_group_id = NULL WHERE id = $1")
+                .bind(link)
+                .execute(&pool)
+                .await
+                .expect("no writer");
+        }
+        let before = tenancy(&pool, "edges", link).await;
+        assert_eq!(before, group(doras), "PREMISE, {label}");
+
+        publicize(&pool, &s, dora, &[y]).await.expect("public");
+        for when in ["at once", "after the replay"] {
+            if when != "at once" {
+                replay(&pool).await;
+            }
+            assert_eq!(
+                tenancy(&pool, "edges", link).await,
+                stands,
+                "{label}, {when}"
+            );
+            assert_eq!(
+                reads_row(&pool, &s, carol, "edges", link).await,
+                names_writer,
+                "{label}, {when}"
+            );
+            let number = betp(&pool, &s, carol, y).await;
+            assert!(
+                (number - shows).abs() < 1e-9,
+                "{label}, {when}: {number}, not {shows}"
+            );
+        }
+    }
 }
 
 /// The advisory lock that holds an act in [`an_act_beside`].
