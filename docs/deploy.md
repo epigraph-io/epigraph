@@ -4555,7 +4555,10 @@ moves.
 **4. Undo.** `epigraph-operator reverse-document-factors --manifest <file>`
 (dry run; `--apply --reason "<why>"` to do it) retracts the run's rows, newest
 first, each as its signer, and refolds each claim. With `--apply` it needs
-`--confirm-calibration` and the server's settings as the run did.
+`--confirm-calibration` and the server's settings as the run did. The rows of
+sealed claims are retracted only with `--reason withheld`: the dry run says how
+many there are, and with another reason they are listed and left (exit 3) while
+the rest are retracted. Repeat the command with `withheld` for those.
 
 It is not a complete undo:
 

@@ -2519,7 +2519,9 @@ enum Command {
         /// Retract. Without it, the count only.
         #[arg(long)]
         apply: bool,
-        /// Why; recorded on each retracted row. Required under `--apply`.
+        /// Why; recorded on each retracted row. Required under `--apply`. The
+        /// row of a sealed claim is retracted only with `withheld`; give it to
+        /// the dry run too, which names how many rows need it.
         #[arg(long, default_value = "")]
         reason: String,
         /// Under `--apply`, the SHA-256 of the calibration.toml the API server
