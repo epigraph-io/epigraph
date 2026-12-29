@@ -2810,10 +2810,12 @@ the client's grant. In order:
 
 Two kinds of caller the check does not see. A client that names a fixed
 `scope` list when it asks for a token gets only that list: add both scopes to
-it, and keep `claims:write`, which two kinds of call need as well:
+it, and keep `claims:write`, which three kinds of call need as well:
 `link_hierarchical` and `link_alternative` with a workflow at either end
-(refused without it), and `update_with_evidence` for labels (refused without
-it) and `truth_value` (left unwritten without it). A delegated run token (`EPIGRAPH_RUN_TOKENS=on`) holds at most
+(refused without it); closing an edge with a workflow at either end, by
+`patch_edge` or `PATCH /api/v1/edges/:id` with `valid_to` or by `DELETE
+/api/v1/edges/:id` (refused without it); and `update_with_evidence` for labels
+(refused without it) and `truth_value` (left unwritten without it). A delegated run token (`EPIGRAPH_RUN_TOKENS=on`) holds at most
 `epigraph_auth::DELEGATED_SCOPE_CEILING`, which has `edges:write` but not
 `evidence:write`, so under the remap it reaches the five edge tools and not
 the four evidence tools (`submit_ds_evidence`, `update_with_evidence`,
@@ -2827,6 +2829,22 @@ API with that change, run steps 1 to 7 above again if step 7's check does not
 report `0 client(s)`. A token minted with a fixed `scope` list needs
 `evidence:write` added for these routes (`dekg evidence submit` calls the
 first), and a delegated run token does not reach them.
+
+Before deploying a server that asks for `claims:write` to close a workflow's
+edge, list the clients that hold `edges:write` without it; the check above does
+not, it starts from `claims:write`:
+
+```sql
+SELECT id, client_type, status FROM oauth_clients
+ WHERE status = 'active'
+   AND 'edges:write' = ANY (granted_scopes)
+   AND NOT 'claims:write' = ANY (granted_scopes);
+```
+
+No row: no client is cut off by its grant. For each row, decide whether the
+client closes edges of workflows, and grant it `claims:write` first if it does. A
+refresh chain or a fixed `scope` list can be narrower than its client's grant,
+so ask the owners of such tokens as well.
 
 The undo is `reprovision-write-scopes --reverse --manifest <file> --reason
 <text> --apply`. It restores each client's exact prior arrays and its chains
