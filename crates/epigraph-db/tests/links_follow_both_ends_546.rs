@@ -1346,6 +1346,189 @@ async fn the_546_undo_restores_the_catalog_below_546(pool: PgPool) {
     assert_eq!(catalog(&pool).await, at);
 }
 
+/// The table is the only record of what a plan's kept links were, so the undo
+/// refuses while it has a row, names the plans to revert, and changes nothing.
+/// The operator can decide to drop the rows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_546_undo_refuses_while_a_link_is_recorded(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "undo-guard").await;
+    let mut claims = Vec::new();
+    for i in 0..5 {
+        claims.push(fixture::seed_public_claim(&pool, author, &format!("end {i}")).await);
+    }
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) VALUES ($1, $2, 'p') \
+         RETURNING id",
+    )
+    .bind(claims[1])
+    .bind(author)
+    .fetch_one(&pool)
+    .await
+    .expect("an experiment");
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) VALUES ($1, 'manual') \
+         RETURNING id",
+    )
+    .bind(experiment)
+    .fetch_one(&pool)
+    .await
+    .expect("a result");
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, concluded_claim_ids) \
+         VALUES ('t', 'x', $1, ARRAY[$2]) RETURNING id",
+    )
+    .bind(author)
+    .bind(claims[2])
+    .fetch_one(&pool)
+    .await
+    .expect("an analysis");
+    let far = claims[4];
+    let mut plans = Vec::new();
+    for (claim, state) in [
+        (claims[0], "applied"),
+        (claims[1], "applied"),
+        (claims[2], "applied"),
+        (claims[3], "reverted"),
+        (far, "skipped"),
+    ] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .expect("triggers off");
+        let plan: Uuid = sqlx::query_scalar(
+            "INSERT INTO privatization_plans (state, mode, target_group_id, selector, created_by) \
+             VALUES ('applied', 'restrict', $1, '{}', $2) RETURNING id",
+        )
+        .bind(group)
+        .bind(author)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("a plan");
+        sqlx::query(
+            "INSERT INTO privatization_plan_items (plan_id, kind, entity_id, depth, \
+                before_visibility, before_owner_group_id, before_had_embedding, state) \
+             VALUES ($1, 'claim', $2, 0, 'public', $3, false, $4)",
+        )
+        .bind(plan)
+        .bind(claim)
+        .bind(group)
+        .bind(state)
+        .execute(&mut *tx)
+        .await
+        .expect("its item");
+        tx.commit().await.expect("commit");
+        plans.push(plan);
+    }
+    let record = |source: Uuid, ty: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "WITH e AS (INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                              relationship) \
+                            VALUES ($1, $2, $3, 'claim', 'supports') RETURNING id) \
+                 INSERT INTO plan_kept_links (edge_id, origin, ends, stands) \
+                 SELECT e.id, ARRAY[$4, NULL]::uuid[], '{}', ARRAY[$4, NULL, NULL, NULL]::uuid[] \
+                   FROM e",
+            )
+            .bind(source)
+            .bind(ty)
+            .bind(far)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("record a link");
+        }
+    };
+    let undo = |setting: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.expect("acquire").detach();
+            sqlx::raw_sql(setting)
+                .execute(&mut conn)
+                .await
+                .expect("the setting");
+            sqlx::raw_sql(&undo_sql()).execute(&mut conn).await.err()
+        }
+    };
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM plan_kept_links")
+            .fetch_one(&pool)
+            .await
+            .expect("count the records")
+    };
+    let at = catalog(&pool).await;
+
+    // A link only a plan that is already undone, or that skipped its claim, touched.
+    record(claims[3], "claim").await;
+    let e = undo("SELECT 1").await.expect("one row refuses");
+    assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
+    let text = e.to_string();
+    assert!(text.contains("has 1 row(s)"), "{text}");
+    assert!(text.contains("No applied plan holds one"), "{text}");
+
+    for (source, ty) in [
+        (claims[0], "claim"),
+        (experiment, "experiment"),
+        (result, "experiment_result"),
+        (analysis, "analysis"),
+    ] {
+        record(source, ty).await;
+    }
+    for setting in ["SELECT 1", "SET epigraph.undo_546_drop_kept_links = 'yes'"] {
+        let e = undo(setting).await.expect("the rows refuse");
+        assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{setting}: {e}");
+        let text = e.to_string();
+        assert!(text.contains("has 5 row(s)"), "{text}");
+        for (i, plan) in plans.iter().enumerate() {
+            assert_eq!(text.contains(&plan.to_string()), i < 3, "plan {i}: {text}");
+        }
+    }
+    assert_eq!(catalog(&pool).await, at, "nothing changed");
+    assert_eq!(rows().await, 5, "nothing changed");
+
+    if let Some(e) = undo("SET epigraph.undo_546_drop_kept_links = 'on'").await {
+        panic!("the operator's decision: {e}");
+    }
+    assert_eq!(catalog(&pool).await.len(), 1, "491's body alone");
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.plan_kept_links')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("look for the table");
+    assert_eq!(table, None);
+}
+
+/// A job that is still writing a record when the undo starts is waited for, not
+/// overlooked: the undo stops on its lock and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_546_undo_waits_for_a_record_that_is_being_written(pool: PgPool) {
+    let at = catalog(&pool).await;
+    let mut job = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO plan_kept_links (edge_id, origin, ends, stands) \
+         VALUES ($1, ARRAY[$1, NULL]::uuid[], '{}', ARRAY[$1, NULL, NULL, NULL]::uuid[])",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&mut *job)
+    .await
+    .expect("record a link");
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    let e = sqlx::raw_sql(&undo_sql())
+        .execute(&mut conn)
+        .await
+        .expect_err("the job stands");
+    assert_eq!(sqlstate(&e).as_deref(), Some("55P03"), "{e}");
+    job.commit().await.expect("commit");
+    assert_eq!(catalog(&pool).await, at, "nothing changed");
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    let e = sqlx::raw_sql(&undo_sql())
+        .execute(&mut conn)
+        .await
+        .expect_err("the record refuses");
+    assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
+}
+
 #[sqlx::test(migrations = false)]
 async fn migration_546_and_its_undo_refuse_a_foreign_body(pool: PgPool) {
     migrate(&pool, 545).await.expect("below 546");

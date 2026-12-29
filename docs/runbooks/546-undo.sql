@@ -15,12 +15,15 @@
 --      (`epigraph-operator privatization revert`, then `drain_jobs`). An older
 --      build does not read the table: its revert does not give those links back.
 --   3. Look at the rows that are left. A row stays when another plan still holds
---      an end of its link, when the link was decided about since, or after two
---      plans on one claim. Note `origin`: only this table says what the link was.
+--      an end of its link, when the link was decided about since, or when a build
+--      from before this file's check moved one claim by two plans. Note `origin`:
+--      only this table says what the link was.
 --   4. Run the undos, newest first: `547-undo.sql`, this file, then those of 545
---      and 544 where they are in. This file does NOT check for rows: it drops the
---      table with whatever is in it, without a warning, and a link a plan narrowed
---      stays narrower.
+--      and 544 where they are in. While the table has a row this file REFUSES
+--      (55000, nothing changed) and names the plans that still hold the links.
+--      For rows that cannot be cleared, set
+--      `epigraph.undo_546_drop_kept_links = 'on'` in the session: that is the
+--      operator's decision to leave those links as narrow as they are.
 --   5. Install the older binaries and start them. One built with 546 cannot run a
 --      privatization job without the table (nothing is moved).
 --
@@ -63,6 +66,48 @@ BEGIN
                         'nothing was changed', v_got
               USING ERRCODE = '55000';
     END IF;
+END $$;
+
+-- The rows are counted under the lock the DROPs below take anyway, `edges` first as
+-- a plan's job takes them, so no job adds one in between.
+DO $$
+DECLARE n bigint; plans text;
+BEGIN
+    IF to_regclass('public.plan_kept_links') IS NULL THEN
+        RETURN;
+    END IF;
+    LOCK TABLE public.edges, public.plan_kept_links IN ACCESS EXCLUSIVE MODE;
+    SELECT count(*) INTO n FROM public.plan_kept_links;
+    IF n = 0 OR COALESCE(current_setting('epigraph.undo_546_drop_kept_links', true), '') = 'on' THEN
+        RETURN;
+    END IF;
+    -- A plan holds a link by a claim at its end, or one its end follows.
+    WITH node AS (
+        SELECT v.id, v.ty FROM public.plan_kept_links k
+          JOIN public.edges e ON e.id = k.edge_id
+         CROSS JOIN LATERAL (VALUES (e.source_id, e.source_type), (e.target_id, e.target_type)) v(id, ty)
+    ), claim AS (
+        SELECT node.id FROM node WHERE node.ty = 'claim'
+        UNION SELECT h.hypothesis_id FROM node JOIN public.experiments h ON h.id = node.id
+        UNION SELECT h.hypothesis_id FROM node
+                JOIN public.experiment_results r ON r.id = node.id
+                JOIN public.experiments h ON h.id = r.experiment_id
+        UNION SELECT unnest(a.concluded_claim_ids) FROM node
+                JOIN public.analyses a ON a.id = node.id
+        UNION SELECT x.target_id FROM node
+                JOIN public.edges x ON x.source_id = node.id AND x.source_type = 'workflow'
+                                   AND x.target_type = 'claim' AND x.relationship = 'executes'
+    )
+    SELECT string_agg(DISTINCT i.plan_id::text, ', ') INTO plans
+      FROM public.privatization_plan_items i
+      JOIN claim ON claim.id = i.entity_id
+     WHERE i.kind = 'claim' AND i.state = 'applied';
+    RAISE EXCEPTION '546-undo: plan_kept_links has % row(s), and this file drops the only record of '
+                    'what those links were. %. Nothing was changed. For rows that cannot be cleared, '
+                    'note them and set epigraph.undo_546_drop_kept_links = ''on'' in this session.',
+                    n, COALESCE('Revert these plans first, with the binaries built with 546: ' || plans,
+                                'No applied plan holds one of them')
+          USING ERRCODE = '55000';
 END $$;
 
 DROP TRIGGER IF EXISTS edges_tenancy_source_link_hold ON public.edges;
