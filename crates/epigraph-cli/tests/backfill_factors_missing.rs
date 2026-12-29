@@ -1196,6 +1196,81 @@ async fn an_apply_without_its_record_writes_nothing(pool: PgPool) {
     assert_eq!(state(&pool).await, before);
 }
 
+/// [`two_targets`], the held one with a stored belief that leaves open-world
+/// mass, which the repair's refold takes away.
+async fn two_targets_one_open_world(pool: &PgPool) -> (Vec<Uuid>, Uuid) {
+    let (links, held) = two_targets(pool).await;
+    exec(
+        pool,
+        "UPDATE mass_functions SET masses = '{\"0\": 0.5, \"0,1\": 0.2, \"~\": 0.3}' \
+          WHERE claim_id = $1",
+        held,
+    )
+    .await;
+    let (_scoped, viewer) = fixture::bypass(pool).await;
+    let mut tx = pool.begin().await.expect("begin");
+    epigraph_engine::edge_factor::recompute_claim_belief_binary(&mut tx, &viewer, held)
+        .await
+        .expect("fold");
+    tx.commit().await.expect("commit");
+    (links, held)
+}
+
+async fn open_world(pool: &PgPool, claim: Uuid) -> f64 {
+    sqlx::query_scalar("SELECT open_world_mass FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read open_world_mass")
+}
+
+/// The stored open-world mass of a target comes back with its belief, and a
+/// later write to it alone stops the reversal like any other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undo_puts_the_open_world_mass_back(pool: PgPool) {
+    let (links, held) = two_targets_one_open_world(&pool).await;
+    let before = state(&pool).await;
+    let was = open_world(&pool, held).await;
+    let record = Record::new();
+    let run = repair_to(&pool, &links, &["--apply"], &record).await;
+    assert_eq!(run.code, Some(0), "{}", run.all);
+    let left = open_world(&pool, held).await;
+    assert!(
+        was > 0.0 && left != was,
+        "PREMISE: the run moved it, {was} to {left}"
+    );
+
+    exec(
+        &pool,
+        "UPDATE claims SET open_world_mass = 0.125 WHERE id = $1",
+        held,
+    )
+    .await;
+    let changed = state(&pool).await;
+    let refused = undo(&pool, &record, &["--apply"]).await;
+    assert!(
+        refused.code == Some(1) && refused.all.contains(&format!("belief of claim {held}")),
+        "{}",
+        refused.all
+    );
+    assert_eq!(state(&pool).await, changed);
+    sqlx::query("UPDATE claims SET open_world_mass = $2 WHERE id = $1")
+        .bind(held)
+        .bind(left)
+        .execute(&pool)
+        .await
+        .expect("the run's value again");
+
+    let undone = undo(&pool, &record, &["--apply"]).await;
+    assert!(
+        undone.code == Some(0) && undone.stdout.contains("beliefs_restored=2"),
+        "{}",
+        undone.all
+    );
+    assert_eq!(open_world(&pool, held).await.to_bits(), was.to_bits());
+    assert_eq!(state(&pool).await, before);
+}
+
 /// What another writer adds during the run, on a pair and a target of the
 /// list, is not in the record, and the reversal leaves it.
 #[sqlx::test(migrations = "../../migrations")]

@@ -111,8 +111,9 @@ not stored again.
   writer holds, so keep a list to a few hundred links.
 - Any failure names its link and writes nothing of the list.
 - **`--apply` needs `--undo-record`**, a file that must not exist yet. The run
-  writes every row it changes there, before and after, and syncs the file
-  before it commits. Keep it as long as the run may have to be undone;
+  writes there the factors, belief entries and frame assignments it changes and
+  the stored belief of each target it moves, before and after, and syncs the
+  file before it commits. Keep it as long as the run may have to be undone;
   `factor-audit-reverse` does not read it. The file names claims and links, and
   only its owner can read it.
 - To take the run back, dry run first:
@@ -121,15 +122,17 @@ not stored again.
       backfill_factors --phase undo-missing-factors --undo-record links.undo.json --apply
 
   It removes the factors, belief entries and frame assignments the run added
-  and puts the targets' stored belief back, in one transaction. It refuses and
-  names the rows when any of them was written after the run: then keep the
-  newer writes, remove what the run added by hand and recompute those targets.
+  and puts the targets' stored belief back, `open_world_mass` included, in one
+  transaction. It refuses and names the rows when any of them was written after
+  the run: then keep the newer writes, remove what the run added by hand and
+  recompute those targets.
   `nothing to undo` means that the run never committed or was undone already.
 - Not taken back: an empty `binary_truth` frame, if the run was the first to
   need one; belief propagation messages of a removed factor, which go with it;
-  the time in `claims.belief_folded_at`; and what other runs derived from a
-  target's new belief since, which `--phase rewire-edges` refreshes. The
-  removal queues the targets in `belief_recompute_queue`, as the run did.
+  the times in `claims.belief_folded_at` and `claims.updated_at`; and what other
+  runs derived from a target's new belief since, which `--phase rewire-edges`
+  refreshes. The removal queues the targets in `belief_recompute_queue`, as the
+  run did.
   The log `mass_function_masses_writes` keeps a row for each removed entry.
 - An undo record does not outlive a migration that adds or removes a column of
   `factors`, `mass_functions` or `claim_frames`: the undo then takes every such

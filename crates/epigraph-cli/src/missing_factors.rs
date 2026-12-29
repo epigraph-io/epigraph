@@ -57,8 +57,10 @@ use epigraph_engine::edge_factor::{auto_wire_ds_for_edge, EdgeFactorOutcome};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::belief_cache::{read_cache_columns, CacheColumns};
-use crate::missing_factors_undo::{write_record, Listed, Snapshot, Wrote};
+use crate::belief_cache::CacheColumns;
+use crate::missing_factors_undo::{
+    read_stored_beliefs, write_record, Listed, Snapshot, StoredBelief, Wrote,
+};
 
 /// How long the run waits for a row another writer holds.
 pub const LOCK_TIMEOUT: &str = "10s";
@@ -109,8 +111,8 @@ impl LinkOutcome {
 #[derive(Debug, Default)]
 pub struct Report {
     pub links: Vec<(Uuid, LinkOutcome)>,
-    /// The targets whose cached belief changed: before and after.
-    pub beliefs: BTreeMap<Uuid, (CacheColumns, CacheColumns)>,
+    /// The targets whose stored belief changed: before and after.
+    pub beliefs: BTreeMap<Uuid, (StoredBelief, StoredBelief)>,
     pub applied: bool,
 }
 
@@ -205,8 +207,8 @@ impl fmt::Display for Report {
             writeln!(
                 f,
                 "claim={claim} belief {} -> {}",
-                interval(before),
-                interval(after)
+                interval(&before.cache),
+                interval(&after.cache)
             )?;
         }
         write!(
@@ -352,7 +354,7 @@ pub async fn run_missing_factors(
             .await
             .with_context(|| format!("locking claim {target}"))?;
     }
-    let before = read_cache_columns(&mut *tx, &targets).await?;
+    let before = read_stored_beliefs(&mut tx, &targets).await?;
     let rows_before = match apply {
         Some(_) => Snapshot::read(&mut tx, &links).await?,
         None => Snapshot::default(),
@@ -376,7 +378,7 @@ pub async fn run_missing_factors(
             .with_context(|| format!("link {link}; nothing was written"))?;
         report.links.push((link, outcome));
     }
-    let mut after = read_cache_columns(&mut *tx, &targets).await?;
+    let mut after = read_stored_beliefs(&mut tx, &targets).await?;
     for (claim, old) in before {
         if let Some(new) = after.remove(&claim) {
             if new != old {

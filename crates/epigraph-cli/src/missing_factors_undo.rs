@@ -7,7 +7,8 @@
 //!
 //! * `factors` and `mass_functions`: the rows the run added;
 //! * `claim_frames`: a frame assignment it added, or whose index it changed;
-//! * `claims`: the seven belief-cache columns of each target that moved.
+//! * `claims`: the stored belief of each target that moved, which is the seven
+//!   belief-cache columns and `open_world_mass`.
 //!
 //! The file is written and synced BEFORE the commit. So a file may exist for a
 //! run that never committed; undoing that one finds nothing to undo.
@@ -21,17 +22,19 @@
 //!
 //! What it does not take back: an empty `binary_truth` frame the run may have
 //! been the first to need, the belief propagation messages of a factor it
-//! removes (they go with the factor, and are derived), `claims.belief_folded_at`
-//! (stamped with the time of the reversal), what another run derived from a
-//! target's new belief in the meantime (`--phase rewire-edges` refreshes it),
-//! and the write log's row (`mass_function_masses_writes`) of an entry it
-//! removes, which nothing reads once the entry is gone.
+//! removes (they go with the factor, and are derived), the times in
+//! `claims.belief_folded_at` (stamped by the reversal) and `claims.updated_at`,
+//! what another run derived from a target's new belief in the meantime
+//! (`--phase rewire-edges` refreshes it), the targets' rows in
+//! `belief_recompute_queue` (the reversal queues them again), and the write
+//! log's row (`mass_function_masses_writes`) of an entry it removes, which
+//! nothing reads once the entry is gone.
 //!
 //! A recorded row is compared whole. A migration that adds or removes a column
 //! of these tables after the run therefore reads as a later write, and the
 //! reversal refuses.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Write as _;
 use std::path::Path;
@@ -46,7 +49,8 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::belief_cache::{
-    read_cache_columns, restore_wave_with, CacheColumns, RestoreEntry, RestoreOptions, RestorePlan,
+    exact_f64, read_cache_columns, restore_wave_with, CacheColumns, RestoreEntry, RestoreOptions,
+    RestorePlan,
 };
 use crate::missing_factors::LOCK_TIMEOUT;
 
@@ -98,8 +102,48 @@ struct UndoRecord {
 #[derive(Debug, Serialize, Deserialize)]
 struct Belief {
     claim: Uuid,
-    before: CacheColumns,
-    after: CacheColumns,
+    before: StoredBelief,
+    after: StoredBelief,
+}
+
+/// Every `claims` column a refold writes, but its times.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredBelief {
+    pub cache: CacheColumns,
+    /// Not one of [`CacheColumns`], whose wave files predate it.
+    #[serde(with = "exact_f64")]
+    pub open_world_mass: Option<f64>,
+}
+
+/// Read the stored beliefs of `claims`. Absent claims are absent from the map.
+///
+/// # Errors
+/// Any database error.
+pub(crate) async fn read_stored_beliefs(
+    conn: &mut PgConnection,
+    claims: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, StoredBelief>> {
+    let mut caches = read_cache_columns(&mut *conn, claims).await?;
+    let open: Vec<(Uuid, Option<f64>)> = sqlx::query_as(
+        "-- VISIBILITY-EXEMPT: maintenance read of the targets of an operator's list.
+         SELECT id, open_world_mass FROM claims WHERE id = ANY($1)",
+    )
+    .bind(claims)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(open
+        .into_iter()
+        .filter_map(|(id, open_world_mass)| {
+            let cache = caches.remove(&id)?;
+            Some((
+                id,
+                StoredBelief {
+                    cache,
+                    open_world_mass,
+                },
+            ))
+        })
+        .collect())
 }
 
 /// Every row a repair of some links could write but the targets' stored
@@ -143,7 +187,7 @@ impl Snapshot {
 pub(crate) struct Wrote {
     pub factors: BTreeSet<Uuid>,
     pub entries: BTreeSet<Uuid>,
-    pub beliefs: Vec<(Uuid, CacheColumns, CacheColumns)>,
+    pub beliefs: Vec<(Uuid, StoredBelief, StoredBelief)>,
 }
 
 /// Write the undo record of a run to `path`, a new file only its owner reads,
@@ -350,7 +394,7 @@ pub async fn undo_missing_factors(
         }
     }
     let ids: Vec<Uuid> = record.beliefs.iter().map(|b| b.claim).collect();
-    let stored = read_cache_columns(&mut *tx, &ids).await?;
+    let stored = read_stored_beliefs(&mut tx, &ids).await?;
     for b in &record.beliefs {
         match stored.get(&b.claim) {
             Some(now) if *now == b.after => done += 1,
@@ -378,7 +422,7 @@ pub async fn undo_missing_factors(
                 .await
                 .with_context(|| format!("{:?} {}; nothing was undone", row.table, row.key))?;
         }
-        report.beliefs = put_beliefs_back(&mut tx, record.beliefs).await?;
+        report.beliefs = put_beliefs_back(&mut tx, &record.beliefs).await?;
     }
     if apply {
         tx.commit()
@@ -390,16 +434,18 @@ pub async fn undo_missing_factors(
     Ok(report)
 }
 
-/// Put the stored beliefs back with the restore of a belief-cache wave, which
-/// writes only where the claim still holds what the run left.
-async fn put_beliefs_back(conn: &mut PgConnection, beliefs: Vec<Belief>) -> anyhow::Result<u64> {
+/// Put the stored beliefs back: the cache columns with the restore of a
+/// belief-cache wave, then `open_world_mass`, which that restore does not know.
+/// Both write only where the claim still holds what the run left.
+async fn put_beliefs_back(conn: &mut PgConnection, beliefs: &[Belief]) -> anyhow::Result<u64> {
     let plan = RestorePlan {
         entries: beliefs
-            .into_iter()
+            .iter()
+            .filter(|b| b.before.cache != b.after.cache)
             .map(|b| RestoreEntry {
                 claim_id: b.claim,
-                before: b.before,
-                written: b.after,
+                before: b.before.cache.clone(),
+                written: b.after.cache.clone(),
                 partial: false,
             })
             .collect(),
@@ -419,7 +465,28 @@ async fn put_beliefs_back(conn: &mut PgConnection, beliefs: Vec<Belief>) -> anyh
             plan.entries.len()
         );
     }
-    Ok(restored as u64)
+    for b in beliefs
+        .iter()
+        .filter(|b| b.before.open_world_mass != b.after.open_world_mass)
+    {
+        let hit = sqlx::query(
+            "UPDATE claims SET open_world_mass = $2 \
+              WHERE id = $1 AND open_world_mass IS NOT DISTINCT FROM $3",
+        )
+        .bind(b.claim)
+        .bind(b.before.open_world_mass)
+        .bind(b.after.open_world_mass)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if hit != 1 {
+            bail!(
+                "the open-world mass of claim {} was written since; nothing was undone",
+                b.claim
+            );
+        }
+    }
+    Ok(beliefs.len() as u64)
 }
 
 /// Put one row back. Each statement matches the row's recorded state again, so

@@ -111,6 +111,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-cli/src/cross_source_recent.rs", Filtered, "sweep_seeds", "the ids come from due_seeds_sql"),
     ("crates/epigraph-cli/src/hypothesis_fold_census.rs", Maintenance, "hypothesis_page", "operator census of hypothesis beliefs"),
     ("crates/epigraph-cli/src/k10_retro.rs", Maintenance, "const:RESTORE_PROBE_SQL const:RESTORE_ROW_SQL reinsert_rows", "operator undo: puts back rows it removed"),
+    ("crates/epigraph-cli/src/missing_factors_undo.rs", Maintenance, "read_stored_beliefs", "undo record of a run: the stored belief of the claims it refolds"),
     ("crates/epigraph-cli/src/model_dependence_census.rs", Maintenance, "assessment_counts census", "operator census of what beliefs rest on"),
     ("crates/epigraph-cli/src/operator/arm.rs", Maintenance, "census_writes", "operator act: counts writes in progress before a switch"),
     ("crates/epigraph-cli/src/operator/backfill_markers.rs", Maintenance, "provable_from signers_statement", "operator act: repairs markers on existing claims"),
