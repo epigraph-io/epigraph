@@ -137,6 +137,17 @@
 //! stored scoped folds of the claims concerned are deleted, and written afresh
 //! where there is something to fold.
 //!
+//! # After a supersession
+//!
+//! The edge migration re-points the retired claim's incoming support onto its
+//! successor. Each such link that counted on the retired claim counts on the
+//! successor instead ([`rewire_moved_support`]): the BBA on the retired claim
+//! is deleted and one is worked out for the successor from what the supporter
+//! believes NOW. Nothing is copied, so the successor gets no number the retired
+//! claim earned, only what its live supporters give it, exactly as if each
+//! link had just been written. It runs before the successor's own outgoing
+//! edges are re-derived, because they read the successor's belief.
+//!
 //! # Structural discipline
 //!
 //! Mirrors the in-repo precedent
@@ -175,13 +186,6 @@
 //! list below is the complete set of retraction paths this module does **not**
 //! cover:
 //!
-//! * `ClaimRepository::supersede` re-points *incoming* edges onto the
-//!   replacement claim, leaving their BBAs stranded on the retired claim — the
-//!   same stranding class this module repairs for `mark_duplicate`. Not
-//!   repaired here: moving them would give the replacement claim an interval it
-//!   did not earn (`supersede` inserts it with NULL `belief`/`plausibility`),
-//!   silently resurrecting the retracted claim's numbers under a new id. That
-//!   deserves its own decision, not a side effect of this one.
 //! * `ClaimRepository::consolidate` (live MCP tool `consolidate_claims`, and
 //!   where `sweep_semantic_duplicates` routes its near-clusters) performs the
 //!   **identical** three edge operations `mark_duplicate_with_repair` was just
@@ -214,8 +218,8 @@ use epigraph_db::{
 };
 
 use crate::edge_factor::{
-    auto_wire_edge_if_epistemic_with, ensure_binary_frame, recompute_claim_belief_on_frame,
-    TargetRefold,
+    auto_wire_ds_for_edge_with, auto_wire_edge_if_epistemic_with, ensure_binary_frame,
+    recompute_claim_belief_on_frame, refold_target_after_edge_wires, TargetRefold,
 };
 
 /// What a cascade actually did, so the caller can report it instead of telling
@@ -297,7 +301,8 @@ impl CascadeReport {
 
 /// Repair belief downstream of `ClaimRepository::supersede`.
 ///
-/// Two walks, then one recompute pass over everything either touched:
+/// The support that moved to `new_claim_id` first ([`rewire_moved_support`]),
+/// then two walks, then one recompute pass over everything they touched:
 ///
 /// * the edges the migration re-sourced onto `new_claim_id` (the
 ///   **replacement**): their BBAs still encode the retired claim's interval,
@@ -328,6 +333,18 @@ pub async fn cascade_after_supersede(
         }
     };
 
+    // Before the walk below: it re-derives the successor's outgoing edges from
+    // the successor's belief, which this gives it.
+    let support = rewire_moved_support(
+        &mut *conn,
+        viewer,
+        frame_id,
+        old_claim_id,
+        new_claim_id,
+        &mut report,
+    )
+    .await;
+
     let edges =
         match EdgeRepository::list_current_claim_targets(&mut *conn, viewer, new_claim_id).await {
             Ok(rows) => rows,
@@ -345,7 +362,7 @@ pub async fn cascade_after_supersede(
         viewer,
         frame_id,
         new_claim_id,
-        None,
+        support.successor_interval,
         EdgeRows::Stale,
         &edges,
         &mut visited,
@@ -386,6 +403,7 @@ pub async fn cascade_after_supersede(
     let to_repair: Vec<Uuid> = targets
         .iter()
         .chain(inert.iter())
+        .chain(support.retired_to_repair.iter())
         .copied()
         .filter(|id| seen.insert(*id))
         .collect();
@@ -399,6 +417,181 @@ pub async fn cascade_after_supersede(
         "supersede belief cascade complete"
     );
     report
+}
+
+/// What [`rewire_moved_support`] leaves to the rest of the supersede cascade.
+#[derive(Debug, Default)]
+struct MovedSupport {
+    /// The interval the successor's edges are re-derived from, when that is
+    /// not the one its cache holds: a compound's cache is kept
+    /// ([`compound_source_interval`]).
+    successor_interval: Option<EdgeSourceInterval>,
+    /// The retired claim, when it lost a BBA and its cache must follow.
+    retired_to_repair: Option<Uuid>,
+}
+
+/// Count on `successor` the support a supersession moved to it.
+///
+/// For each BBA the retired claim still holds on an edge that now targets
+/// `successor` ([`crate::supersede_delta::moved_support_bbas`]), in one
+/// savepoint: delete it, wire the edge afresh from its source's current
+/// belief, and refold the successor. One edge never holds two live BBAs. When
+/// the supporter gives nothing today (it has no belief any more, or its link
+/// is of a kind that carries none) the BBA goes and none replaces it, so a
+/// later wake-up of the link finds it free. A wire that fails rolls its edge
+/// back, BBA included, and is reported.
+///
+/// A successor that is a compound keeps its cache, and the interval its edges
+/// are re-derived from is handed back, as after a dedup. So does the retired
+/// claim then: it was the compound until its `decomposes_to` edges moved.
+///
+/// Running it again finds no row to move and changes nothing.
+async fn rewire_moved_support(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    retired: Uuid,
+    successor: Uuid,
+    report: &mut CascadeReport,
+) -> MovedSupport {
+    let mut out = MovedSupport::default();
+    let moved =
+        match crate::supersede_delta::moved_support_bbas(&mut *conn, retired, successor).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                report.note_error("enumerate the support that moved to the successor", e);
+                return out;
+            }
+        };
+    if moved.is_empty() {
+        return out;
+    }
+    if let Err(e) = lock_all_holders(&mut *conn, viewer, &[retired, successor]).await {
+        report.note_error("lock the superseded pair", e);
+        return out;
+    }
+
+    let mut refolded = false;
+    let mut last = None;
+    for row in &moved {
+        // Two rows of one edge (two frames, or two signers) are one link.
+        if last.replace(row.edge_id) == Some(row.edge_id) {
+            continue;
+        }
+        let mut sp = match conn.begin().await {
+            Ok(sp) => sp,
+            Err(e) => {
+                report.note_error(&format!("savepoint for moved edge {}", row.edge_id), e);
+                break;
+            }
+        };
+        match rewire_one_moved(&mut sp, viewer, retired, successor, row).await {
+            Ok((deleted, kept, wrote)) => match sp.commit().await {
+                Ok(()) => {
+                    report.invalidated_bbas += deleted;
+                    report.retracted_key_kept += kept;
+                    refolded |= wrote;
+                    if deleted > 0 {
+                        out.retired_to_repair = Some(retired);
+                    }
+                }
+                Err(e) => {
+                    report.note_error(
+                        &format!("release savepoint for moved edge {}", row.edge_id),
+                        e,
+                    );
+                }
+            },
+            Err(e) => {
+                let _ = sp.rollback().await;
+                report.note_error(
+                    &format!("count moved edge {} on claim {successor}", row.edge_id),
+                    format!("{e}; its BBA was left on the retired claim (rolled back)"),
+                );
+            }
+        }
+    }
+    if refolded {
+        report.targets.push(successor);
+        report.recomputed.push(successor);
+    }
+    if out.retired_to_repair.is_none() {
+        return out;
+    }
+
+    let interval = async {
+        if !is_compound_target(&mut *conn, successor).await? {
+            return Ok(None);
+        }
+        let interval = compound_source_interval(&mut *conn, viewer, frame_id, successor).await?;
+        Ok::<_, String>(Some(interval))
+    }
+    .await;
+    match interval {
+        Ok(None) => {}
+        Ok(Some(interval)) => {
+            out.successor_interval = interval;
+            out.retired_to_repair = None;
+            report_kept(&mut *conn, viewer, successor, report).await;
+            report_kept(&mut *conn, viewer, retired, report).await;
+        }
+        Err(e) => report.note_error(
+            &format!("read what compound successor {successor} gives its edges"),
+            e,
+        ),
+    }
+    out
+}
+
+/// One edge of [`rewire_moved_support`], inside its savepoint. Returns how many
+/// BBAs it deleted, how many retracted ones it left on the edge, and whether
+/// the successor's cache was written.
+async fn rewire_one_moved(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    retired: Uuid,
+    successor: Uuid,
+    row: &crate::supersede_delta::EdgeKeyedBba,
+) -> Result<(u64, u64, bool), String> {
+    lock_holders(&mut *conn, viewer, &[retired, successor])
+        .await
+        .map_err(|e| format!("lock the superseded pair: {e}"))?;
+    if !EdgeRepository::lock_in_force(&mut *conn, row.edge_id)
+        .await
+        .map_err(|e| format!("lock the edge: {e}"))?
+    {
+        return Ok((0, 0, false));
+    }
+    let signer = ClaimRepository::get_agent_id(&mut *conn, viewer, row.source_id)
+        .await
+        .map_err(|e| format!("resolve the author of {}: {e}", row.source_id))?
+        .ok_or_else(|| format!("supporter {} not found", row.source_id))?;
+    let deleted = MassFunctionRepository::delete_for_edge(&mut *conn, row.edge_id)
+        .await
+        .map_err(|e| format!("delete the BBA on the retired claim: {e}"))?;
+    if deleted == 0 {
+        return Ok((0, 0, false));
+    }
+    let kept = MassFunctionRepository::count_retracted_for_edge(&mut *conn, viewer, row.edge_id)
+        .await
+        .map_err(|e| format!("count its retracted BBAs: {e}"))?;
+    // Deferred, so the wire itself says whether the successor's cache may use
+    // what it stored; if not, the cache is left alone.
+    let wire = auto_wire_ds_for_edge_with(
+        &mut *conn,
+        viewer,
+        row.edge_id,
+        signer,
+        row.source_id,
+        successor,
+        &row.relationship,
+        TargetRefold::Deferred,
+        None,
+    )
+    .await?;
+    let wrote =
+        wire.refold_due && refold_target_after_edge_wires(&mut *conn, viewer, successor).await?;
+    Ok((deleted, kept, wrote))
 }
 
 /// Repair belief downstream of a RETRACTION (migration 398, backlog
@@ -871,9 +1064,10 @@ async fn invalidate_and_rewire(
             continue;
         }
 
-        // Re-derive from the current source. After a supersede this normally
-        // yields `SourceFactorless` because the replacement claim is inserted
-        // with NULL belief/plausibility — a *decided* outcome (the retracted
+        // Re-derive from the current source. After a supersede the replacement
+        // believes what the support that moved to it gives
+        // ([`rewire_moved_support`]). With none it has NULL belief/plausibility
+        // and this yields `SourceFactorless`, a *decided* outcome (the retracted
         // supporter stops supporting until the replacement earns its own
         // interval), and the target is still recomputed/marked unbacked below.
         // After a dedup the canonical claim usually does have an interval, so

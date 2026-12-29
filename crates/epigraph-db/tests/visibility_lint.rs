@@ -3490,6 +3490,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "supersede_delta.rs",
+        "moved_support_bbas",
+        "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs a supersession left on the claim it retired, keyed on edges that now target the successor. Read by the supersede cascade alone, on the privileged maintenance connection: a scoped viewer would make it leave other groups' support uncounted on the successor. Ids and the relationship; nothing of the supporters' content or belief.",
+    ),
+    (
+        "supersede_delta.rs",
         "supersedes_edge_bbas",
         "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs keyed on a `supersedes` edge (K12(b)), measured, never removed, by the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. It runs on the privileged maintenance connection; a scoped viewer would under-count.",
     ),

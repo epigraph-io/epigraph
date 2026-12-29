@@ -426,6 +426,59 @@ async fn a_feeder_leaves_and_comes_back(w: &World, act: Move) {
     );
 }
 
+/// The successor of a superseded claim counts the support that moved to it, and
+/// loses it and gets it back with its supporter as any claim does. The supporter
+/// believes 0.6 and passes on 0.56 of it: 1 - (1 - 0.336) / 2 = 0.668. The old
+/// rule left the successor with no number at all.
+async fn support_that_moved_follows(w: &World, act: Move) {
+    let public = act == Move::Restrict;
+    let moved = claim(w, "supporter", public).await;
+    let old = if public {
+        fixture::seed_public_claim(&w.pool, w.operator, "superseded").await
+    } else {
+        fixture::seed_group_claim(&w.pool, w.operator, w.home, "superseded").await
+    };
+    derive(w, moved, old).await;
+    let supported = 1.0 - (1.0 - PASSED_ON * OWN) / 2.0;
+    expect(w, old, supported, "PREMISE").await;
+    let (new, _) = epigraph_db::ClaimRepository::supersede(
+        &w.pool,
+        epigraph_core::ClaimId::from_uuid(old),
+        "superseded, restated",
+        epigraph_core::TruthValue::clamped(0.5),
+        "restated",
+        epigraph_db::SupersedeActor::new(w.operator, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede");
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let mut conn = w.pool.acquire().await.expect("acquire");
+    let report =
+        epigraph_engine::retraction_cascade::cascade_after_supersede(&mut conn, &bypass, old, new)
+            .await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    drop(conn);
+    expect(w, new, supported, "superseded").await;
+
+    let manifest = apply(w, act, &[moved], 500).await;
+    expect(w, new, 0.5, "its supporter left").await;
+    replay(w).await;
+    expect(w, new, 0.5, "after the replay").await;
+    reverse(w, act, &manifest, &[moved]).await;
+    expect(w, new, supported, "its supporter is back").await;
+    replay(w).await;
+    expect(w, new, supported, "after the second replay").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restriction_and_its_reversal_reach_a_successors_moved_support(pool: PgPool) {
+    support_that_moved_follows(&world(pool).await, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_regroup_and_its_reversal_reach_a_successors_moved_support(pool: PgPool) {
+    support_that_moved_follows(&world(pool).await, Move::Regroup).await;
+}
 
 /// A claim that only derives from the one that moves keeps its number through the
 /// move, the reversal and the replay: 0.8 throughout.

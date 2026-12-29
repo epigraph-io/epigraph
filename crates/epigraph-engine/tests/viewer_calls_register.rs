@@ -467,6 +467,21 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "cascade_after_supersede",
         &["supersede_delta::retired_source_edge_bbas"],
     ),
+    // maintenance: the support a supersession moved, read, then deleted from
+    // the retired claim before it is wired onto the successor.
+    (
+        "retraction_cascade.rs",
+        "rewire_moved_support",
+        &["is_compound_target", "supersede_delta::moved_support_bbas"],
+    ),
+    (
+        "retraction_cascade.rs",
+        "rewire_one_moved",
+        &[
+            "EdgeRepository::lock_in_force",
+            "MassFunctionRepository::delete_for_edge",
+        ],
+    ),
     // write: the cascade's invalidations and repairs.
     (
         "retraction_cascade.rs",

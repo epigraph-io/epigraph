@@ -49,6 +49,34 @@ SELECT mf.id, mf.claim_id, e.id, e.source_id, lower(e.relationship),
    AND ($1::uuid[] IS NULL OR e.source_id = ANY($1::uuid[]))
  ORDER BY e.id, mf.claim_id, mf.id"#;
 
+/// Live BBAs a supersession left on the claim it retired: keyed on an edge
+/// that now targets the successor. `$1`: the retired claim; `$2`: the
+/// successor.
+///
+/// The edge migration re-points an incoming support edge onto the successor
+/// and leaves its BBA where it was stored, so the successor shows a live
+/// support link that counts nowhere. The row on the retired claim is what says
+/// the link counted before, so an edge that never carried a BBA, or whose BBA
+/// was retracted by hand, is not selected; neither is one that stayed on the
+/// retired claim. Only an edge in force from a current claim into a current
+/// successor is: a retired claim supports nothing, and nothing need be worked
+/// out for a successor that is retired itself. The relationship is returned as
+/// it is spelled.
+pub const MOVED_SUPPORT_BBAS_SQL: &str = r#"-- VISIBILITY-EXEMPT: maintenance read; the supersede cascade runs on the privileged connection.
+SELECT mf.id, mf.claim_id, e.id, e.source_id, e.relationship, true
+  FROM mass_functions mf
+  JOIN edges e ON mf.slot_kind = 'edge' AND e.id = mf.slot_id
+  JOIN claims s ON s.id = e.source_id
+  JOIN claims h ON h.id = e.target_id
+ WHERE mf.claim_id = $1
+   AND mf.retracted_at IS NULL
+   AND e.source_type = 'claim' AND e.target_type = 'claim'
+   AND e.target_id = $2
+   AND (e.valid_to IS NULL OR e.valid_to > now())
+   AND COALESCE(s.is_current, true)
+   AND COALESCE(h.is_current, true)
+ ORDER BY e.id, mf.id"#;
+
 /// Live BBAs keyed on a `supersedes` edge of either spelling, held by a
 /// current claim. Same keying rule as [`RETIRED_SOURCE_EDGE_BBAS_SQL`].
 pub const SUPERSEDES_EDGE_BBAS_SQL: &str = r#"-- VISIBILITY-EXEMPT: maintenance read; the dry-run delta runs on the privileged connection.
@@ -112,15 +140,17 @@ SELECT count(*)
    AND COALESCE(h.is_current, true)
    AND mf.retracted_at IS NOT NULL"#;
 
-/// One row of [`RETIRED_SOURCE_EDGE_BBAS_SQL`] or [`SUPERSEDES_EDGE_BBAS_SQL`].
+/// One row of [`RETIRED_SOURCE_EDGE_BBAS_SQL`], [`SUPERSEDES_EDGE_BBAS_SQL`] or
+/// [`MOVED_SUPPORT_BBAS_SQL`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EdgeKeyedBba {
     pub mass_function_id: Uuid,
-    /// The current claim holding the row.
+    /// The claim holding the row: a current one, except in
+    /// [`MOVED_SUPPORT_BBAS_SQL`], where it is the retired claim.
     pub holder_id: Uuid,
     pub edge_id: Uuid,
     pub source_id: Uuid,
-    /// Lower-cased.
+    /// Lower-cased, except in [`MOVED_SUPPORT_BBAS_SQL`].
     pub relationship: String,
     pub edge_in_force: bool,
 }
@@ -176,6 +206,23 @@ impl SupersedeDeltaRepository {
     ) -> Result<Vec<EdgeKeyedBba>, sqlx::Error> {
         let rows: Vec<EdgeKeyedRow> = sqlx::query_as(RETIRED_SOURCE_EDGE_BBAS_SQL)
             .bind(sources.map(<[Uuid]>::to_vec))
+            .fetch_all(&mut *conn)
+            .await?;
+        Ok(edge_keyed(rows))
+    }
+
+    /// [`MOVED_SUPPORT_BBAS_SQL`] for one supersession.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn moved_support_bbas(
+        conn: &mut sqlx::PgConnection,
+        retired: Uuid,
+        successor: Uuid,
+    ) -> Result<Vec<EdgeKeyedBba>, sqlx::Error> {
+        let rows: Vec<EdgeKeyedRow> = sqlx::query_as(MOVED_SUPPORT_BBAS_SQL)
+            .bind(retired)
+            .bind(successor)
             .fetch_all(&mut *conn)
             .await?;
         Ok(edge_keyed(rows))

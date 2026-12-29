@@ -62,8 +62,8 @@ pub mod r173;
 // and row types are re-exported here under their old names.
 use epigraph_db::repos::supersede_delta::SupersedeDeltaRepository;
 pub use epigraph_db::repos::supersede_delta::{
-    EdgeKeyedBba, FactorlessEdge, R131_FACTORLESS_EDGES_SQL, RETIRED_SOURCE_EDGE_BBAS_SQL,
-    SUPERSEDES_EDGE_BBAS_SQL,
+    EdgeKeyedBba, FactorlessEdge, MOVED_SUPPORT_BBAS_SQL, R131_FACTORLESS_EDGES_SQL,
+    RETIRED_SOURCE_EDGE_BBAS_SQL, SUPERSEDES_EDGE_BBAS_SQL,
 };
 use uuid::Uuid;
 
@@ -97,6 +97,18 @@ pub async fn r131_factorless_edges(
     conn: &mut sqlx::PgConnection,
 ) -> Result<Vec<FactorlessEdge>, sqlx::Error> {
     SupersedeDeltaRepository::r131_factorless_edges(conn).await
+}
+
+/// [`MOVED_SUPPORT_BBAS_SQL`] for one supersession.
+///
+/// # Errors
+/// The query's error.
+pub async fn moved_support_bbas(
+    conn: &mut sqlx::PgConnection,
+    retired: Uuid,
+    successor: Uuid,
+) -> Result<Vec<EdgeKeyedBba>, sqlx::Error> {
+    SupersedeDeltaRepository::moved_support_bbas(conn, retired, successor).await
 }
 
 /// The factor slots a mint over `edges` would fill: one per distinct slot no

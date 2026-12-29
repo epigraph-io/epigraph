@@ -2798,7 +2798,10 @@ read, through an edge you can read, read before the cascade: claim_id,
 edge_id, relationship, role (a compound's cached belief folds its own BBAs),
 truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
-repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
+repair. The support that moves to the new claim counts on it from then on,
+worked out from what each supporter believes when the cascade runs; no number
+of the old claim is copied. Use mark_duplicate to mark a duplicate WITHOUT
+creating a new claim.
 
 **`cause`** says why in one word: `correction` (the old claim was wrong),
 `update` (it was right, and what it describes changed) or `restatement` (the
