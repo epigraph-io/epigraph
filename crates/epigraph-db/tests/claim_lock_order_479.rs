@@ -801,8 +801,19 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
 
 type Said = Result<Vec<String>, sqlx::Error>;
 
+/// What an act answers when it did not get its claims within its limit (545).
+const IN_USE: &str = "VIS04: other writes are using these claims or links to them; \
+                      nothing was changed, retry";
+/// That limit, counted from the act's first look at a claim.
+const LIMIT: Duration = Duration::from_secs(5);
+
 /// `first` runs until it is about to update the row `at` of a table; `second`
 /// starts and is given until it waits for the first; `hold` later both go on.
+///
+/// How long the first then takes is up to the machine, so the second may reach its
+/// limit. Only that answer is let pass, and only after the whole limit; nothing has
+/// moved then, and the second is asked once more when the first is done. Whatever the
+/// machine, the second never keeps the first waiting.
 async fn overlap(
     pool: &PgPool,
     at: (&str, Uuid),
@@ -828,6 +839,10 @@ async fn overlap(
         backend(&mut a).await,
         backend(&mut b).await,
     );
+    let (Act::Narrow(moving, _) | Act::Share(moving, ..)) = second.1.clone() else {
+        panic!("the second act moves claims");
+    };
+    let before = tenancies(pool, &moving).await;
     gate.execute("BEGIN; SELECT pg_advisory_xact_lock(4790)")
         .await
         .expect("shut the gate");
@@ -836,24 +851,53 @@ async fn overlap(
         blocked(pool, &task_a, pid_a, pid_g).await,
         "PREMISE: the first act stops at the gate"
     );
-    let task_b = tokio::spawn(async move { run(&mut b, &second.1).await });
+    let task_b = tokio::spawn(async move {
+        let from = std::time::Instant::now();
+        let out = run(&mut b, &second.1).await;
+        (out, from.elapsed(), b, second.1)
+    });
     assert!(
         blocked(pool, &task_b, pid_b, pid_a).await,
         "PREMISE: the second act waits for the first"
     );
     tokio::time::sleep(hold).await;
     gate.execute("COMMIT").await.expect("open the gate");
-    let limit = Duration::from_secs(60);
-    let a = tokio::time::timeout(limit, task_a).await.expect("in time");
-    let b = tokio::time::timeout(limit, task_b).await.expect("in time");
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !task_a.is_finished() && tokio::time::Instant::now() < end {
+        let held_up: bool = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
+            .bind(pid_b)
+            .bind(pid_a)
+            .fetch_one(pool)
+            .await
+            .expect("blocking pids");
+        assert!(!held_up, "the second act keeps the first waiting");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a = tokio::time::timeout_at(end, task_a).await.expect("in time");
+    let b = tokio::time::timeout_at(end, task_b).await.expect("in time");
+    let (mut out, took, mut b, act) = b.expect("the second session");
+    if let Err(e) = &out {
+        let db = e.as_database_error().expect("a database error");
+        let answer = (db.code().unwrap_or_default(), db.message());
+        assert_eq!(answer, ("40001".into(), IN_USE), "after {took:?}");
+        assert!(took >= LIMIT, "it gave up after {took:?}");
+        assert_eq!(tenancies(pool, &moving).await, before, "nothing moved");
+        println!("479 overlap: the second reached its limit and is asked again");
+        out = run(&mut b, &act).await;
+    }
     sqlx::raw_sql(&format!("DROP TRIGGER aaa_t479_pause ON public.{}", at.0))
         .execute(pool)
         .await
         .expect("remove the pause");
-    (
-        a.expect("the first session"),
-        b.expect("the second session"),
-    )
+    (a.expect("the first session"), out)
+}
+
+async fn tenancies(pool: &PgPool, claims: &[Uuid]) -> Vec<(String, Uuid)> {
+    let mut all = Vec::new();
+    for c in claims {
+        all.push(tenancy(pool, *c).await);
+    }
+    all
 }
 
 fn said(r: Said) -> String {
@@ -891,31 +935,53 @@ async fn two_shares_to_one_team_around_an_authors_public_claim(pool: PgPool) {
 }
 
 /// A team's public claim goes back to the team while a draft by an author of
-/// it is shared to that team, whichever starts first and however long the
-/// first is held. Both complete.
+/// it is shared to that team, whichever starts first. Both complete, and all of it
+/// is the team's. Without a hold the first is done and has only to commit, and the
+/// second goes through at its first try; with one, much of the first is still to run.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_share_and_a_narrowing_to_the_same_team_both_complete(pool: PgPool) {
     let p = person(&pool, "479-same-team").await;
     let mut ends = Vec::new();
-    for (narrowing_first, hold) in [(true, 0), (true, 1500), (false, 0), (false, 1500)] {
+    for (narrowing_first, hold) in [
+        (true, None),
+        (false, None),
+        (true, Some(0)),
+        (true, Some(1500)),
+        (false, Some(0)),
+        (false, Some(1500)),
+    ] {
         let work = published(&pool, p.agent, p.team, "the team's work").await;
         let draft = draft_by_an_author_of(&pool, &p, work).await;
         let ev = fixture::seed_evidence(&pool, draft, "document").await;
         let narrow = (p.agent, Act::Narrow(vec![work], "group"));
         let share = (p.agent, Act::Share(vec![draft], p.team, true));
-        let hold = Duration::from_millis(hold);
         // The share is stopped once its claim has moved.
-        let (narrow, share) = if narrowing_first {
-            overlap(&pool, ("claims", work), narrow, share, hold).await
+        let (at, first, second) = if narrowing_first {
+            (("claims", work), narrow, share)
         } else {
-            let (s, n) = overlap(&pool, ("evidence", ev), share, narrow, hold).await;
-            (n, s)
+            (("evidence", ev), share, narrow)
+        };
+        let (first, second) = if let Some(hold) = hold {
+            overlap(&pool, at, first, second, Duration::from_millis(hold)).await
+        } else {
+            let r = race(&pool, first, second).await;
+            assert!(r.waited, "PREMISE: the second act waits for the first");
+            (Ok(r.first), r.second)
+        };
+        let (narrow, share) = if narrowing_first {
+            (first, second)
+        } else {
+            (second, first)
         };
         ends.push((said(narrow), said(share)));
-        println!("479 same team, narrowing first {narrowing_first}: {ends:?}");
+        println!("479 same team, narrowing first {narrowing_first}, {hold:?}: {ends:?}");
+        let team = ("group".to_string(), p.team);
+        let mut now = tenancies(&pool, &[work, draft]).await;
+        now.extend(rows_of(&pool, "evidence", draft).await);
+        assert_eq!(now, vec![team; 3]);
     }
     let both = ("narrowed".to_string(), "shared".to_string());
-    assert_eq!(ends, vec![both; 4]);
+    assert_eq!(ends, vec![both; 6]);
 }
 
 /// The author is recorded only on the team's row of the draft's document, the
