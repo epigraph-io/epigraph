@@ -2744,7 +2744,8 @@ async fn act_on(
         let mut authors = Vec::new();
         let mut would_act = !planned.capped
             && (!planned.claims.is_empty() || workflow.is_some() || !rows.is_empty())
-            && (matches!(target, ActTarget::Selection(_)) || planned.boundaries.is_empty());
+            && (matches!(target, ActTarget::Selection(_)) || planned.boundaries.is_empty())
+            && !refused_at_the_root(&planned);
         if would_act {
             // Report only on the claims the act would move: an
             // `already_public` claim (someone else's, as like as not) is
@@ -2809,9 +2810,8 @@ async fn act_on(
     } else {
         planned.named_ids()
     };
-    if planned.claims.is_empty() && workflow.is_none() && !planned.boundaries.is_empty() {
-        // Only the root can leave the plan empty: it is a boundary. A
-        // superseded root is refused as such; any other, as the act refuses
+    if refused_at_the_root(&planned) {
+        // A superseded root is refused as such; any other, as the act refuses
         // it.
         if planned
             .boundaries
@@ -2852,6 +2852,13 @@ async fn act_on(
         .map_or(Carried::Rows(rows), |w| Carried::Named(w.named()));
     let applied = apply(&mut *conn, viewer, act, &named, of, reason).await?;
     done(conn, viewer, act, Some(planned), applied).await
+}
+
+/// Whether the act refuses `planned` for its root: only a selection's root can
+/// leave the plan with boundaries and no claim. The workflows a publicize names
+/// do not go without it.
+fn refused_at_the_root(planned: &VisibilityPlan) -> bool {
+    planned.claims.is_empty() && planned.workflow.is_none() && !planned.boundaries.is_empty()
 }
 
 /// The refusal of a workflow target for an act that cannot carry one.

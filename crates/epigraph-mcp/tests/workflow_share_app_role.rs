@@ -3066,3 +3066,57 @@ async fn a_generation_the_publisher_cannot_read_stays_unnamed(pool: PgPool) {
         ("group".to_string(), other)
     );
 }
+
+/// A selection whose root may not be published refuses the call, the workflow
+/// named with it included, and the preview says so. With a root that is public
+/// already the workflow is published, and the preview says that.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_preview_with_a_refused_root_does_not_say_go_ahead(pool: PgPool) {
+    let c = cast(&pool, "wfr").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfr-root", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    publicize(&pool, &c.s, c.alice, &plan, &[], false)
+        .await
+        .expect("the claims");
+    let not_hers = seed_claim(&pool, "wfr a claim of the team", 0.5).await;
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(not_hers)
+        .bind(c.team)
+        .execute(&pool)
+        .await
+        .expect("the team's");
+    let ask = |root: Uuid, dry_run: bool| {
+        let (pool, c) = (&pool, &c);
+        async move {
+            let params = PublicizeClaimsParams {
+                selection: Some(
+                    serde_json::from_value(serde_json::json!({ "root": root })).expect("selection"),
+                ),
+                workflow_ids: vec![wf.to_string()],
+                dry_run: Some(dry_run),
+                reason: "ready for everyone".to_string(),
+                ..PublicizeClaimsParams::default()
+            };
+            let alice = viewer(pool, c.alice).await;
+            publicize_claims(&c.s.server, &alice, params, Some(&token(c.alice)))
+                .await
+                .map(|r| first_text(&r))
+        }
+    };
+    let before = image(&pool).await;
+    let refused = ask(not_hers, true).await.expect("a preview");
+    let next = refused["next_step"].as_str().expect("next step");
+    assert!(
+        next.contains("would be refused") && next.contains("plan.boundaries"),
+        "{next}"
+    );
+    assert_eq!(refused["plan"].get("effects"), None, "{refused}");
+    ask(not_hers, false).await.expect_err("the act refuses it");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+
+    let good = ask(plan[0], true).await.expect("a preview");
+    let next = good["next_step"].as_str().expect("next step");
+    assert!(next.contains("dry_run: false"), "{next}");
+    let done = ask(plan[0], false).await.expect("the act");
+    assert_eq!(outcome_of(&done, wf), "publicized", "{done}");
+}
