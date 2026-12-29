@@ -200,7 +200,7 @@ pub use authored_by::{
 };
 pub use candidate_state::{
     CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
-    LiveTwin, UncommittedRows,
+    LiveTwin, RestoredLink, UncommittedRows,
 };
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{
@@ -259,9 +259,9 @@ pub use claim_theme::{
 };
 pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{
-    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome,
-    NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome,
-    WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, DocumentOutcome,
+    NarrowOutcome, NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant,
+    VisibilityActOutcome, WriteTenancyReport,
 };
 pub use claim_withdrawal::{
     ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND,
@@ -303,6 +303,7 @@ pub use evidence::{
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
+    PublishedExperiment,
 };
 pub use external_identity::{
     ClaimImport, EdgeImport, ExternalEdgeImport, ExternalIdMatch, ExternalIdentityRepository,
@@ -425,7 +426,7 @@ pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
 pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
 pub use workflow_visibility::{
-    unreadable_parts_left_out, workflow_refusal, workflow_undo_needs_own_sign_in,
+    unreadable_parts_left_out, workflow_refusal, workflow_undo_needs_own_sign_in, ReportByAnother,
     WorkflowPlanToShare, WorkflowRowOutcome,
 };
 

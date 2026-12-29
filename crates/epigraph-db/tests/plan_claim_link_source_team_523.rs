@@ -233,6 +233,12 @@ async fn the_undos_run_newest_first(pool: PgPool) {
     run(&pool, &runbook("../../docs/runbooks/546-undo.sql"))
         .await
         .expect("546's undo");
+    run(&pool, &runbook("../../docs/runbooks/570-undo.sql"))
+        .await
+        .expect("570 edits a body of 569, so its undo runs first");
+    run(&pool, &runbook("../../docs/runbooks/569-undo.sql"))
+        .await
+        .expect("569 edits a body of 545, so its undo runs first");
     run(&pool, &runbook("../../docs/runbooks/545-undo.sql"))
         .await
         .expect("545's undo, before 482's: it edits a body of 482");

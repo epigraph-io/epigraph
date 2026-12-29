@@ -1725,6 +1725,8 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_503 = repo_file("docs/runbooks/503-undo.sql");
     // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's.
     for later in [
+        repo_file("docs/runbooks/570-undo.sql"),
+        repo_file("docs/runbooks/569-undo.sql"),
         repo_file("docs/runbooks/545-undo.sql"),
         repo_file("docs/runbooks/544-undo.sql"),
     ] {

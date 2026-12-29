@@ -3025,6 +3025,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "act_report",
+        "The shared body of `author_report` and `narrowed_document_outcomes_conn`, private to the \
+         repo: a READ of a transaction setting, no table.",
+    ),
+    (
+        "claim_visibility.rs",
+        "narrowed_document_outcomes_conn",
+        "READ of migration 570's transaction setting, the documents the narrowing that just ran on \
+         this transaction reported; no table is read. `epigraph_engine::visibility_act::\
+         narrow_claims` is the only caller.",
+    ),
+    (
+        "claim_visibility.rs",
         "set_agent_default_conn",
         "WRITE through 209's definer `epigraph_set_agent_default_group` on a STAMPED \
          transaction: one agent's `default_group_id` / `default_private`, authority decided in the \
@@ -3130,6 +3143,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow_visibility.rs",
+        "publicize_rows_conn",
+        "WRITE through 568's definer `epigraph_publicize_workflow_rows` on a STAMPED \
+         transaction: as `share_rows_conn`, for a live admin of the rows' group, and only once \
+         every plan claim the session reads is public. The viewer is spent on the stamp.",
+    ),
+    (
+        "workflow_visibility.rs",
         "return_rows_conn",
         "WRITE through 524's definer `epigraph_return_workflow_rows` on a STAMPED transaction: \
          as `share_rows_conn`, and only for the principal's own audited share. The viewer is \
@@ -3211,6 +3231,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `oauth_clients` reads only decide whether the row is written (registration and grant); \
          the caller learns that one bit. 439's restrictive policy refuses an application \
          session.",
+    ),
+    (
+        "security_event.rs",
+        "rejected_link_restated",
+        "WRITE of one `security_events` row, attributed to the session principal as 077's \
+         `security_events_append` requires: the links a plan wrote where a reviewer had rejected \
+         the same one, on the ingest's own transaction. There is no read to filter; the links \
+         are the ones that transaction just wrote.",
     ),
     (
         "person_team_group.rs",

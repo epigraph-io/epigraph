@@ -624,6 +624,13 @@ their `executes` edges take one tenancy.
   is refused and writes nothing. A step has the id derived from its text
   usually, not always: read step ids with `get_workflow_plan`, do not compute
   them.
+- A plan may state a link that a reviewer rejected. The new link is in force,
+  the rejected one stays rejected, and the response lists both in
+  `restores_rejected_links` (`{edge_id, rejected_edge_id, source_id,
+  target_id, relationship}`), as far as you can read the rejected one. The same
+  list is kept as the audit event `workflows.rejected_link_restated`. A link
+  that still waits for review is not listed. `improve_workflow_hierarchy`
+  answers the same way.
 
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.
@@ -985,14 +992,32 @@ one, `returned` or left and why.
 generation or a plan claim stayed because the caller may not read it.
 Without the person's own sign-in no row moves; `workflows` then lists the rows
 whose plan claims went to another group (`refused_needs_own_sign_in`).
+A public workflow stays public with either `to`, on a dry run and on the act:
+`workflows` lists each one whose plan claims were taken back
+(`refused_stays_public`). Everyone still reads its name, goal, run records and
+outcome reports; an operator takes it back.
+
+**Documents.** A document your publicize or share had opened together with its
+claims goes back with them, its title included, unless something outside your group
+relies on it. `documents` lists each, `{paper_id, outcome, why?}`: `returned`, or
+`kept` with `why`:
+
+- `still_referenced`: another public claim of the document, somebody else's
+  link, ingest or merged copy, or a link with an agent that is not a credit (it does
+  not say whose it is). The answer does not say which. Take back the other
+  claims of the document in the same call, and it can go.
+- `newer_copy`: your group has stored the same document again since.
+
+The claims go back either way. A document that was public from the start, one that
+an act merged into another group's row, and one opened before migration 570 was
+applied stay, and are not listed.
 
 **Author names.** The author records your publicize or share had made readable
 with these claims are hidden again, unless something else names them to the same
-readers: another public (or team) claim, or the document itself, which stays
-public (or the team's) when it was published or shared with its claims, another
-group's work even where only that group reads it, or a link to a person.
-`authors` lists each, those listed only on such a document included: `hidden`,
-or `kept` with `why`:
+readers: another public (or team) claim, a document that stays public (or the
+team's), another group's work even where only that group reads it, or a link to a
+person. `authors` lists each, those listed only on such a document included:
+`hidden`, or `kept` with `why`:
 
 - `still_named`: one of the things above names it. The answer does not say which,
   for it may be another group's private matter.
@@ -1010,17 +1035,28 @@ it refuses a dry run instead of acting.) Left out, the call acts, unlike
 `publicize_claims` and `share_claims_with_team`. An unknown field is refused.
 `AGM12` asks for a retry: other writes were using the author records, and nothing
 was changed. `VIS04` with `data.code` `lock_conflict` asks for one too: a claim, or a
-link being written to it, stayed in use for 5 seconds. `publicize_claims` and
+link being written to it, or its document stayed in use for 5 seconds. `publicize_claims` and
 `share_claims_with_team` answer the same.
 
 **Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |
 undo_no_reader_loses}], workflows, unreadable_parts_left_out,
-revisions_left_behind, authors}`: `revisions_left_behind`
+revisions_left_behind, documents, authors}`: `revisions_left_behind`
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 
 ## publicize_claims
+
+**Workflows.** Publishing the claims of a hierarchical workflow does not publish the workflow: its
+row (name and goal), its links, run records and outcome reports stay in their group, and `workflows`
+lists it with the outcome `refused_not_named`. To publish it too, name it in `workflow_ids`. Then
+every generation becomes public with it, or the call is refused and nothing changes; the whole plan
+must be public, by this call or already, private operation atoms aside. Other people's outcome
+reports on it become public too, and the preview names them (`reports_by_others`,
+`reports_by_others_named`). The id of who submitted it shows. Later generations, steps, run records
+and outcome reports are public too, unless they are written as private. Parts of it that you cannot
+read are left out, and the answer says so (`unreadable_parts_left_out`). `narrow_claims` does not
+take a published workflow back; it lists the ones that stay public.
 
 **Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
 them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,
@@ -1687,6 +1723,10 @@ param; cross-lineage variants are not supported. The new generation keeps the
 lineage's visibility: a public lineage stays public (in its group when you
 write it, else in your own group), a group lineage stays in its group, which
 you must write.
+
+The response names where the new generation landed, `visibility` (`group` or
+`public`) and `owner_group_id`, and lists in `restores_rejected_links` the
+links of the new plan that a reviewer had rejected, as `ingest_workflow` does.
 
 Each call produces a new generation, so the extraction must carry at least one
 step: an extraction with no steps (including steps under an unrecognised key,

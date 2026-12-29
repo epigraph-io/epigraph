@@ -14,7 +14,8 @@ use epigraph_crypto::did_key::author_name_identity;
 use epigraph_db::repos::workflow_portability::{PORTABILITY_DIGEST_KEY, PORTABILITY_KEY};
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::{
-    AgentRepository, ClaimRepository, EdgeRepository, IngestAuthorRepository, WorkflowRepository,
+    AgentRepository, CandidateStateRepository, ClaimRepository, EdgeRepository,
+    IngestAuthorRepository, RestoredLink, SecurityEventRepository, WorkflowRepository,
 };
 use epigraph_ingest::common::plan::{IngestPlan, PlannedClaim};
 use epigraph_ingest::workflow::builder::root_workflow_id;
@@ -328,6 +329,12 @@ pub struct WorkflowIngestExecutionResult {
     /// each so epistemic edges materialize their factor BBA on the target.
     /// Empty on idempotent re-ingest.
     pub inserted_edges: Vec<InsertedPlanEdge>,
+    /// Those of [`Self::inserted_edges`] that say what a reviewer rejected, as
+    /// far as the caller reads the rejected link. The plan's statement stands
+    /// (the rejected row stays rejected), and the answer names it; the same is
+    /// on record as `workflows.rejected_link_restated`. Always empty through
+    /// [`execute_workflow_ingest_plan`], which has no caller viewer.
+    pub restored_links: Vec<RestoredLink>,
     /// The agent every claim this call created is authored by: the CALLER's
     /// own agent for [`execute_workflow_ingest_plan_in_group`], the
     /// workflow-ingest system agent for the caller-less
@@ -1849,6 +1856,20 @@ async fn execute_plan(
         }
     }
 
+    // A plan may state a link a reviewer rejected, and then says so: in the
+    // answer and on record.
+    let restored_links = match caller {
+        Some(caller) => {
+            let written: Vec<Uuid> = inserted_edges.iter().map(|e| e.edge_id).collect();
+            CandidateStateRepository::rejected_beside(&mut *conn, caller, &written).await?
+        }
+        None => Vec::new(),
+    };
+    if !restored_links.is_empty() {
+        SecurityEventRepository::rejected_link_restated(&mut *conn, workflow_id, &restored_links)
+            .await?;
+    }
+
     let reused_items = match (declared_parts, caller) {
         (Some(parts), Some(caller)) => {
             reused_with_another_tenancy(&mut *conn, reused_ids, caller, parts).await?
@@ -1869,6 +1890,7 @@ async fn execute_plan(
         inserted,
         revived,
         inserted_edges,
+        restored_links,
         author_id: Some(author_id),
         reused_items,
         decl: Some(decl),
@@ -1940,6 +1962,7 @@ async fn already_ingested_result(
         inserted: Vec::new(),
         revived: Vec::new(),
         inserted_edges: Vec::new(),
+        restored_links: Vec::new(),
         author_id: None,
         reused_items,
         decl: None,

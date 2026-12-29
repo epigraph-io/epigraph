@@ -8740,6 +8740,47 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/matcher_words_on_sealed_links.rs`. **Deploy order:** none; after a seal by an
   older binary, run the file again. Undo: `docs/runbooks/565-undo.sql` changes nothing, since the
   words cannot be restored. **Validated on throwaway databases only.**
+- **568**: `publicize_workflow_rows`. NEW
+  `epigraph_publicize_workflow_rows(uuid[], text)`, a maintenance-owned definer, makes the rows of
+  whole workflow lineages public for a registered person who is a live admin of their group, once
+  every plan claim the caller reads is public (operation atoms aside, as 524 counts them). A lineage
+  that may not is an outcome with its reason. The rows' links whose tuple was their endpoint meet
+  and whose two ends are public now become public; a declared one stays. Execution records and
+  outcome reports follow by the triggers of 240 and 363. It writes one audit row
+  (`workflow.publicized`), reserved to the definer by the RESTRICTIVE policy
+  `security_events_workflow_publicize_privileged`. The act calls it only for the workflows the caller
+  names; publicizing claims alone moves no row, as before. No existing body is re-stated and no row
+  is changed. **Locks:** the rows, then their links, both `SKIP LOCKED` with VIS04 for one that is
+  held. It refuses (55000) a database that lacks a function or column its body uses. Pinned by
+  `epigraph-db/tests/workflow_publicize_migration_568.rs` and
+  `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** after 524, before the binaries.
+  Undo: `docs/runbooks/568-undo.sql`, before 524's, 363's and 240's. **Validated on throwaway
+  databases only.**
+- **569**: `take_back_read_committed`. The first statement of `epigraph_narrow_claims` and of
+  `epigraph_return_workflow_rows` refuses any isolation level but READ COMMITTED (`VIS03`, 22023,
+  nothing changed): since 545 a take-back waits for open writes to what it takes back and then asks
+  what they wrote, which an older snapshot would not show. The services run every act under READ
+  COMMITTED. Each body is read with `pg_get_functiondef` and edited, as 545 does; refuses (55000)
+  over any other body. No row changes. Pinned by `epigraph-db/tests/take_back_569_570.rs`. Undo:
+  `docs/runbooks/569-undo.sql`, before 545's. **Deploy order:** after 545; none against the binaries.
+  **Validated on throwaway databases only.**
+- **570**: `documents_go_back_with_claims`. A document that `publicize_claims` or
+  `share_claims_with_team` opened together with its claims goes back when `narrow_claims` takes them
+  back, unless something outside the group relies on it; its authors are asked after it. NEW
+  `epigraph_paper_take_back_candidates`, `epigraph_lock_documents_for_narrowing` and
+  `epigraph_narrow_act_papers`, INVOKER bodies of the maintenance-owned narrowing; no other role
+  executes them. `epigraph_narrow_claims`, `epigraph_lock_claims_for_narrowing` (545),
+  `epigraph_author_take_back_candidates` and `epigraph_narrow_act_authors` (516; both get one more
+  argument) are edited in place; refuses (55000) over any other body of the four. The audit rows
+  `paper.widened` and `paper.narrowed` are reserved to the definers (RESTRICTIVE policy
+  `security_events_paper_act_privileged`), and those that were there before are not believed
+  (two columns of `share_settings`), so a document opened before 570 stays where it is. No row of
+  `papers` changes. **Locks:** `security_events` and `share_settings`, briefly. Start from 570's
+  bodies, read with `pg_get_functiondef`, when you edit one of the four. Pinned by
+  `epigraph-db/tests/take_back_569_570.rs` and `epigraph-mcp/tests/author_widening_app_role.rs`.
+  Undo: `docs/runbooks/570-undo.sql`, first of all. **Deploy order:** after 569, in the same run;
+  none against the binaries (an older one does not list the documents). **Validated on throwaway
+  databases only.**
 
 - **556**: `correct_ingested_author_name` (backlog wave M1222, E-14). A definer,
   `epigraph_correct_author_name(agent, name, reason)`, with which a live instance admin corrects the

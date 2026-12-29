@@ -555,7 +555,8 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 `dry_run: false`. Besides `{results}` the answer carries
 
 * `changed`: whether anything was changed;
-* `next_step`, on a dry run: how to go ahead, or that the call would be refused;
+* `next_step`, on a dry run: how to go ahead, with what the preview does not list, or that the call
+  would be refused;
 * `results[].revision_of`: the claim a moved revision belongs to;
 * `undo`: `{to, claim_ids, workflow_ids?}`, the `narrow_claims` call that takes the act back: every moved
   claim, whoever wrote it (share-with-team ruling R12);
@@ -568,7 +569,8 @@ changes nothing, and is refused with a `reason`, so that a server too old to kno
 requires one, refuses it too. Its
 answer carries `authors`: the author names the caller's act had shown that are hidden again, and
 those that stay because something else names them (migration 516;
-`docs/tenancy/papers-tenancy-followup.md` section 8).
+`docs/tenancy/papers-tenancy-followup.md` section 8), and `documents`: the documents that act had
+opened with the claims, back in their group or kept with why (migration 570, the same section).
 
 `hull` (share, default true) turns the saved revisions of §4.3 off.
 
@@ -627,17 +629,29 @@ The walk (`epigraph_engine::visibility_act::plan`) adds no authority:
 
 When the act would run (claims to move, not capped, and for an id list no refused id), the dry run
 also runs the act once inside a savepoint it rolls back, and reports what it did to the planned
-claims' edges and evidence, as far as the caller can read them (`plan.effects`):
+claims' edges and evidence (`plan.effects`). An edge is listed only when the caller can read both of
+its ends. One with an end the caller cannot read is not listed, and the act may change it too;
+`next_step` says so on every preview that would act, whether or not there is such an edge. Evidence
+is listed as far as the caller can read it. The lists are
 `edges_widened` (public after and not before, or no longer requiring a group it required),
 `edges_kept` (still requiring every group it required: an edge to a claim that stays behind, a
 declared edge), each with its `before` and `after` tenancy (`after` is `null` for an edge the
 caller can no longer read after the act, reported kept); `evidence_moved` (a count) and
-`evidence_kept` (rows that stay behind, such as evidence pinned private by migration 110). The
-act's own cascade decides all of it, so the report cannot drift from the act. Lists stop at
+`evidence_kept` (rows that stay behind, such as evidence pinned private by migration 110). A
+publicize's preview also has `experiments_published` (`{experiment_id, hypothesis_id,
+has_protocol, results}`) when it publishes a hypothesis that has experiments: an experiment has its
+hypothesis's visibility, and its results have the experiment's (migration 426), so both become
+public. `results` counts them. A protocol is text that may restate claims that stay private: the
+list names those experiments first, without the text, and `next_step` asks to read them. The act's
+own cascade decides what is listed, so of that the report cannot drift from the act. Lists stop at
 5,000 rows each (`truncated`).
 
+When a publicize publishes a workflow (`workflow_ids`), the two edge lists also cover the links of
+each generation it publishes, to claims and to other workflows: a link the claims' own publishing
+left in the group is widened there, and a declared link or one to a private operation atom is kept.
+
 The effects name no group the caller is not in. They cover only the claims the act would **move**
-(`publicize` / `share`): an `already_public` claim the plan passes through (as like as not someone
+(`publicize` / `share`) and the workflows it would publish: an `already_public` claim the plan passes through (as like as not someone
 else's) is handed to the act, which leaves it, and is not reported on; with nothing to move there
 is no trial and `effects` is empty. Every stored `owner_group_id` / `co_owner_group_id` outside
 the caller's own groups (its memberships and writable groups; for an elevated session only its
@@ -707,7 +721,25 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
 * **Without the person's own sign-in** (a stdio session, an agent client's token) `narrow_claims`
   moves no row. The rows whose plan claims it took to another group are listed in `workflows` as
   `refused_needs_own_sign_in`.
-* `publicize_claims` moves no row.
+* **`publicize_claims` publishes a row only when it is named** (`workflow_ids`, migration 568),
+  never because its claims became public: a workflow that was not named is listed as
+  `refused_not_named` and stays. A named one goes whole (`publicized`) or the call is refused and
+  nothing changes: every plan claim the caller reads must be public, by this call or already
+  (`refused_plan_private` with `claims_behind`; operation atoms do not count), and the caller must be
+  a live admin of the group that owns the row (`refused_row_not_admin`). Its links between public
+  ends, run records and outcome reports become public with it, except the records their reporter
+  owns and the links declared for a group. `workflow_ids` may be given alone when the plan is public
+  already. The audit event is `workflow.publicized`. The owner group is unchanged, and
+  `narrow_claims` does not take the row back: `undo` does not name it. When it takes plan claims of
+  a public workflow back, its answer, preview or act, lists the row in `workflows` as
+  `refused_stays_public`. Everyone then also reads the
+  id of the agent that submitted it (`metadata.epigraph_submitted_by`). What is added to a public workflow
+  later is public too, unless it is written as private: a generation (`ingest_workflow` with a
+  private `tenancy` keeps it private; `improve_workflow_hierarchy` has no such choice), a step
+  (`add_step`, `evolve_step`), a run record and an outcome report (private when their reporter owns
+  them). A generation or plan claim the caller cannot read is left out: it stays as it is, is not
+  named, and the answer says `unreadable_parts_left_out: true`; the preview's `next_step` says so
+  too.
 
 **Locks.** A share takes its home group's share lock first (§4.3), then the rows of every workflow
 it concerns in id order, then the claims in id order, then the edges. A narrowing takes no group

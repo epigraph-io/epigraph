@@ -165,6 +165,18 @@ pub struct LiveTwin {
     pub live_id: Uuid,
 }
 
+/// A link just written where a reviewer had rejected the same one.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
+pub struct RestoredLink {
+    /// The link in force.
+    pub edge_id: Uuid,
+    /// The rejected one, which stays rejected.
+    pub rejected_edge_id: Uuid,
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    pub relationship: String,
+}
+
 impl CandidateQueueRow {
     /// The position after this row.
     #[must_use]
@@ -443,6 +455,47 @@ impl CandidateStateRepository {
             }
         }
         Ok(found)
+    }
+
+    /// Of the claim to claim links `written`, those that say what a reviewer
+    /// rejected: one row for each rejected link the viewer can read with the
+    /// same ends and relationship, `alternative_of` either way round. A link
+    /// that waits for review is not one.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the query fails.
+    pub async fn rejected_beside(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        written: &[Uuid],
+    ) -> Result<Vec<RestoredLink>, DbError> {
+        if written.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = viewer.splice(
+            "SELECT n.id AS edge_id, e.id AS rejected_edge_id, n.source_id, n.target_id, \
+                    n.relationship::text AS relationship \
+               FROM edges n \
+               JOIN edges e \
+                 ON ((e.source_id = n.source_id AND e.target_id = n.target_id) \
+                     OR (n.relationship = 'alternative_of' \
+                         AND e.source_id = n.target_id AND e.target_id = n.source_id)) \
+                AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                AND e.relationship = ANY(ARRAY[n.relationship::text, \
+                                               CASE WHEN lower(n.relationship) = ANY($2) \
+                                                    THEN upper(n.relationship) END]) \
+              WHERE n.id = ANY($1) AND n.source_type = 'claim' AND n.target_type = 'claim' \
+                AND e.candidate_state = 'rejected' /* {EDGE_VISIBILITY:e} */ \
+              ORDER BY n.id, e.created_at, e.id",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, RestoredLink>(&sql)
+            .bind(written)
+            .bind(epigraph_core::edge::relationships::CASE_FOLDED_RELATIONSHIPS);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
     }
 
     /// [`Self::uncommitted_among`] for one claim: its `candidate_state` when it

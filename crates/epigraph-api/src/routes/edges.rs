@@ -780,6 +780,7 @@ pub const MAX_NEIGHBORHOOD_EDGES: usize = 500;
 /// - a WORKFLOW source, in any case, is refused by name: every edge from a
 ///   workflow is written only through the workflow tools
 ///   (`epigraph_db::workflow_source_edge_refusal`, `WSE01`, 403)
+/// - a WORKFLOW target takes `claims:write` besides `edges:write` (403)
 /// - `OPERATED_BY`, in any spelling, is refused by name: only recording an
 ///   operator link writes it (`epigraph_db::OPERATED_BY_REFUSAL`, 400)
 /// - `AUTHORED`, in any spelling but the lower-case `authored`, is refused by
@@ -810,7 +811,14 @@ pub async fn create_edge(
             reason: "authentication required".into(),
         });
     };
-    crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    // A link INTO a workflow is read as part of it, so it takes the scope of
+    // changing one, as the MCP link tools ask (`require_workflow_edge_scope`).
+    let asked: &[&str] = if request.target_type.eq_ignore_ascii_case("workflow") {
+        &["edges:write", "claims:write"]
+    } else {
+        &["edges:write"]
+    };
+    crate::middleware::scopes::check_scopes(auth, asked)?;
     crate::middleware::provenance::record_write_call(&state, &viewer, auth, "create_edge").await;
     create_edge_core(state, &viewer, auth, request, false).await
 }

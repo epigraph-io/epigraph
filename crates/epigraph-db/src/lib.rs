@@ -141,7 +141,7 @@ pub use repos::{
 };
 pub use repos::{
     candidate_state, CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository,
-    DecidedEdge, LiveTwin, UncommittedRows,
+    DecidedEdge, LiveTwin, RestoredLink, UncommittedRows,
 };
 pub use repos::{
     carries_dedup_identity_key, claim_is_sealed_conn, claim_sealed_code, either_sealed_conn,
@@ -185,11 +185,11 @@ pub use repos::{
     OAuthClientRow, OperatorLink, OperatorLinkOutcome, OwnRecallFilter, PaperRepository, PaperRow,
     PatchClaimDiff, PatchClaimInput, PerspectiveRepository, ProfileVisibility,
     ProfileVisibilitySet, PromotionStanding, ProvenanceChain, ProvenanceChainRepository,
-    ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository,
+    ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository, PublishedExperiment,
     ReasoningTraceRepository, RecallEventRepository, RecallEventRow, RefreshCheck,
     RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository, RefreshTokenRow,
-    RegisteredSpace, ReporterStanding, ResolutionPlan, ResolutionRepository, ResolutionSubject,
-    ResolutionView, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
+    RegisteredSpace, ReportByAnother, ReporterStanding, ResolutionPlan, ResolutionRepository,
+    ResolutionSubject, ResolutionView, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
     RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome, ScopedBeliefRepository,
     ScoredHierarchicalWorkflowRow, SecurityEventRepository, SecurityEventRow, SemanticFlatPage,
     SemanticSelectedClaim, SheafRepository, SortDirection, SupersedeActor, SupersedeCause,
@@ -224,9 +224,9 @@ pub use repos::{
 };
 pub use repos::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use repos::{
-    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome,
-    NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome,
-    WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, DocumentOutcome,
+    NarrowOutcome, NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant,
+    VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,

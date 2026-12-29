@@ -626,8 +626,8 @@ async fn an_author_of_another_public_claim_stays_until_that_goes_too(pool: PgPoo
     assert_eq!(reads(&pool, &[], "agents", &[n]).await, 0);
 }
 
-/// What else may name an author of a taken-back claim: the document, when it was
-/// published with its claims, and another group's public claim.
+/// What else may name an author of a taken-back claim: the document, while somebody
+/// else's citation keeps it public (570), and another group's public claim.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_author_named_by_a_public_document_or_another_group_stays(pool: PgPool) {
     let (a, ga) = fixture::seed_human_operator(&pool, "tb-named").await;
@@ -641,6 +641,8 @@ async fn an_author_named_by_a_public_document_or_another_group_stays(pool: PgPoo
     let (b, _) = fixture::seed_agent_with_group(&pool, "tb-named-b").await;
     let theirs = fixture::seed_public_claim(&pool, b, "another group's").await;
     credited(&pool, n, theirs, None).await;
+    let (citing, cited) = ((theirs, "claim"), (d.paper, "paper"));
+    edge(&pool, citing, cited, "cites", json!({})).await;
 
     let r = done(&pool, a, &[d.claim, e.claim], Act::TakeBack("group")).await;
     assert_eq!(told(&r, whole), kept("still_named"), "{r}");
@@ -648,14 +650,15 @@ async fn an_author_named_by_a_public_document_or_another_group_stays(pool: PgPoo
     assert_eq!(reads(&pool, &[], "agents", &[whole, n]).await, 2);
 }
 
-/// Somebody listed only on the document that went public with the claims stays
-/// readable with it, and so does that person's organization: the answer says so.
-/// An author who was public from the start is not in it. Mutation: drop the arm
-/// that reads the documents.
+/// Somebody listed only on the document that went public with the claims goes back
+/// with it (570), and so does that person's organization; while a citation keeps the
+/// document there they stay readable with it. The answer says so either way. An
+/// author who was public from the start is not in it. Mutation: drop the arm that
+/// reads the documents.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_author_only_on_the_document_is_in_the_answer(pool: PgPool) {
-    for share in [false, true] {
-        let tag = format!("tb-listed-{share}");
+    for (share, cited) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tag = format!("tb-listed-{share}-{cited}");
         let (a, ga) = fixture::seed_human_operator(&pool, &tag).await;
         let to = if share {
             Some(team_of(&pool, a).await)
@@ -664,7 +667,7 @@ async fn an_author_only_on_the_document_is_in_the_answer(pool: PgPool) {
         };
         let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
         let listed = node(&pool, Some(ga), "Bo Invented", "bo").await;
-        let org = organization(&pool, Some(ga), &format!("wexcombe_{share}")).await;
+        let org = organization(&pool, Some(ga), &format!("wexcombe_{share}_{cited}")).await;
         let open = node(&pool, None, "Cy Invented", "").await;
         let d = doc_by(&pool, a, ga, &tag, n, None, "Ada Invented").await;
         authored(&pool, listed, d.paper, a, None, "Bo Invented").await;
@@ -678,16 +681,33 @@ async fn an_author_only_on_the_document_is_in_the_answer(pool: PgPool) {
             3,
             "CALIBRATION"
         );
+        if cited {
+            let (b, _) = fixture::seed_agent_with_group(&pool, &format!("{tag}-b")).await;
+            let theirs = fixture::seed_public_claim(&pool, b, &format!("{tag} cites it")).await;
+            let (from, onto) = ((theirs, "claim"), (d.paper, "paper"));
+            edge(&pool, from, onto, "cites", json!({})).await;
+        }
 
         let r = done(&pool, a, &[d.claim], back(to)).await;
+        let (want, still) = if cited {
+            (kept("still_named"), 3)
+        } else {
+            (hidden(), 0)
+        };
         for id in [n, listed, org] {
-            assert_eq!(told(&r, id), kept("still_named"), "{r}");
+            assert_eq!(told(&r, id), want, "{tag}: {r}");
         }
         assert_eq!(told(&r, open), None, "{r}");
         assert_eq!(r.as_array().expect("array").len(), 3, "{r}");
         assert_eq!(
             reads(&pool, &audience, "agents", &[n, listed, org]).await,
-            3
+            still,
+            "{tag}"
+        );
+        assert_eq!(
+            reads(&pool, &audience, "papers", &[d.paper]).await,
+            i64::from(cited),
+            "{tag}: the document"
         );
     }
 }

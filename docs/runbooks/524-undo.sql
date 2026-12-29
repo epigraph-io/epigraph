@@ -30,7 +30,10 @@
 -- ORDER: BEFORE 396's undo (which drops `share_settings` and the reader tests
 -- the return reads); it does not refuse, and while 524 stands every return
 -- then fails (42P01 or 42883, nothing changed). Also before 363's, 240's and
--- 183's, whose columns and table the two functions read. Idempotent.
+-- 183's, whose columns and table the two functions read. AFTER 568's undo:
+-- 568's `epigraph_publicize_workflow_rows` reads the plan function dropped
+-- here, and while it stands without it every publish of a workflow fails
+-- (42883, nothing changed). Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';

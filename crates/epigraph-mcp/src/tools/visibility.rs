@@ -58,6 +58,13 @@ fn workflow_target(params: &ShareClaimsWithTeamParams) -> Result<Option<ActTarge
     parse_workflow_id(raw).map(|id| Some(ActTarget::Workflow(id)))
 }
 
+fn parse_workflow_ids(raw: &[String]) -> Result<Vec<Uuid>, McpError> {
+    if raw.len() > 500 {
+        return Err(invalid_params("workflow_ids takes at most 500 UUIDs"));
+    }
+    raw.iter().map(|id| parse_workflow_id(id)).collect()
+}
+
 fn parse_workflow_id(raw: &str) -> Result<Uuid, McpError> {
     Uuid::parse_str(raw.trim())
         .map_err(|_| invalid_params(format!("workflow id {raw:?} is not a uuid")))
@@ -154,7 +161,8 @@ fn require_person(auth: Option<&epigraph_auth::AuthContext>, act: &str) -> Resul
 
 /// `publicize_claims`: group → public, team admins only (D-V2), all or nothing.
 /// By explicit ids, or by a selection walked from a root (backlog 02d9e9a1);
-/// `dry_run`, the default, returns the plan and changes nothing.
+/// `dry_run`, the default, returns the plan and changes nothing. The workflows
+/// in `workflow_ids` become public with their plan; no other does.
 ///
 /// # Errors
 /// `INVALID_PARAMS` for a bad request or a claim the caller cannot read (as if
@@ -167,16 +175,23 @@ pub async fn publicize_claims(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     require_person(auth, "publicize_claims")?;
-    let target = target_of(&params.claim_ids, params.selection.as_ref())?;
+    let workflows = parse_workflow_ids(&params.workflow_ids)?;
+    let rows_only =
+        !workflows.is_empty() && params.claim_ids.is_empty() && params.selection.is_none();
+    let target = if rows_only {
+        ActTarget::Ids(Vec::new())
+    } else {
+        target_of(&params.claim_ids, params.selection.as_ref())?
+    };
     let dry_run = params.dry_run.unwrap_or(true);
     let caller = server.write_identity(auth, viewer).await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "publicize_claims").await?;
-    let report = visibility_act::act(
+    let report = visibility_act::publicize_with_workflows(
         &mut tx,
         viewer,
-        WideningAct::Publicize,
         &target,
+        &workflows,
         &params.reason,
         dry_run,
     )
@@ -303,6 +318,7 @@ pub async fn narrow_claims(
         unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
         workflows: report.workflows,
         authors: report.authors,
+        documents: report.documents,
         results: report
             .results
             .into_iter()

@@ -446,6 +446,9 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
             // epigraph_principal_id().
             "epigraph_narrow_claims(uuid[],text,text)".to_string(),
             "epigraph_publicize_claims(uuid[],text)".to_string(),
+            // 568: the workflow rows' half of that act, the same own-group
+            // admin check, read for epigraph_principal_id().
+            "epigraph_publicize_workflow_rows(uuid[],text)".to_string(),
             // 482: the removal twin of the plan link definer above.
             "epigraph_remove_plan_step_link(uuid,uuid,uuid,uuid,uuid)".to_string(),
             // 435: the plan-membership retirement's owner-group admin arm,

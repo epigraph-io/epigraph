@@ -371,6 +371,34 @@ impl SecurityEventRepository {
         Ok(())
     }
 
+    /// The `event_type` of a plan whose link says what a reviewer rejected.
+    pub const REJECTED_LINK_RESTATED: &'static str = "workflows.rejected_link_restated";
+
+    /// Record, on the ingest's own transaction, which links of plan
+    /// `workflow_id` were written where a reviewer had rejected the same one.
+    /// Attributed to the session principal, as [`Self::workflow_caller_write`].
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the INSERT fails; the ingest then
+    /// rolls back with it.
+    pub async fn rejected_link_restated(
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+        links: &[crate::repos::candidate_state::RestoredLink],
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO security_events (event_type, agent_id, success, details) \
+             VALUES ($1, public.epigraph_principal_id(), true, \
+                     jsonb_build_object('workflow_id', $2::uuid, 'links', $3::jsonb))",
+        )
+        .bind(Self::REJECTED_LINK_RESTATED)
+        .bind(workflow_id)
+        .bind(sqlx::types::Json(links))
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// Query security events matching optional filter criteria.
     ///
     /// Results are ordered by `created_at DESC` (most recent first). `details`
