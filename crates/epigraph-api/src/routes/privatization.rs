@@ -445,8 +445,10 @@ pub const SEAL_STAYS_PLAINTEXT: &[&str] = &[
     "the properties that the edges to and from a sealed claim have, and the provenance-log rows \
      about those edges, stay as they are, readable to whoever can read them now, except the \
      cross-source matcher's words on the edges it wrote that end at the claim or name one of its \
-     match candidates. An edge added while the claim is sealed keeps of its properties only \
-     listed keys that hold a number, a boolean or an id",
+     match candidates. An edge that a caller adds after the seal keeps of its properties only \
+     listed keys that hold a number, a boolean or an id; the edge of a promoted match candidate \
+     also keeps its source, verdict and scores. An edge that arrives while the seal is being \
+     written keeps its words, readable only to the claim's group",
     "the truth value and the belief of a sealed claim, and the belief inputs behind them (their \
      numbers, evidence type and locality tag, who gave them, and the reason given when one \
      was retracted before the seal), stay as they are, readable to whoever can read the claim. Its \

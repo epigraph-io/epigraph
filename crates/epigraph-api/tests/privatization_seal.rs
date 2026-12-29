@@ -187,7 +187,10 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
         "properties that the edges to and from a sealed claim have",
         "except the cross-source matcher's words on the edges it wrote that end at the claim",
         "provenance-log rows about those edges",
-        "An edge added while the claim is sealed keeps of its properties only listed keys",
+        "An edge that a caller adds after the seal keeps of its properties only listed keys",
+        "the edge of a promoted match candidate also keeps its source, verdict and scores",
+        "An edge that arrives while the seal is being written keeps its words, readable only to \
+         the claim's group",
         "evidence type and locality tag",
         "the reason given when one was retracted before the seal",
         "evidence is added without text",
