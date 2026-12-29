@@ -1648,6 +1648,168 @@ async fn the_review_queue_leaves_out_a_retired_link(pool: PgPool) {
     }
 }
 
+/// A paper of which three claims were ingested; the assertion of one of them
+/// was retired.
+async fn asserted(pool: &PgPool, doi: &str) -> (Uuid, Vec<Uuid>) {
+    let (filer, _) = seed_agent_with_group(pool, "ingester").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let paper = PaperRepository::get_or_create(
+        &mut conn,
+        doi,
+        Some("The paper"),
+        None,
+        epigraph_core::TenancyDecl::instance_wide(),
+    )
+    .await
+    .expect("paper");
+    let mut claims = Vec::new();
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(pool, filer, name).await;
+        epigraph_db::create_ingest_written_edge_if_absent_conn(
+            &mut conn,
+            None,
+            "ingest_document",
+            filer,
+            paper,
+            "paper",
+            claim,
+            "claim",
+            "asserts",
+            None,
+        )
+        .await
+        .expect("asserts");
+        let link: Uuid = sqlx::query_scalar(
+            "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+              AND relationship = 'asserts'",
+        )
+        .bind(paper)
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("the assertion");
+        set_valid_to(pool, link, offset).await;
+        claims.push(claim);
+    }
+    (paper, claims)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_papers_claims_and_their_count_skip_a_retired_assertion(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let (paper, claims) = asserted(&pool, "10.5555/asserts").await;
+    let want = BTreeSet::from([claims[0], claims[2]]);
+    let count = PaperRepository::count_asserted_claims(&pool, &viewer, paper)
+        .await
+        .expect("count_asserted_claims");
+    let listed: BTreeSet<Uuid> =
+        PaperRepository::list_asserted_claims(&pool, &viewer, paper, 10, 0)
+            .await
+            .expect("list_asserted_claims")
+            .iter()
+            .map(|c| c.id)
+            .collect();
+    assert_eq!((count, listed), (2, want));
+}
+
+/// Recall restricted to one paper.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_search_within_a_paper_skips_a_retired_assertion(pool: PgPool) {
+    let probe = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let viewer = public_viewer(&pool).await;
+    let (_, claims) = asserted(&pool, "10.5555/within").await;
+    for claim in &claims {
+        viewer_fixture::set_claim_embedding(&pool, *claim, &probe).await;
+    }
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (doi, want) in [
+        (
+            Some("10.5555/within"),
+            BTreeSet::from([claims[0], claims[2]]),
+        ),
+        (None, claims.iter().copied().collect()),
+    ] {
+        let page = ClaimRepository::search_by_embedding_page_conn(
+            &mut conn,
+            &viewer,
+            None,
+            &probe,
+            1536,
+            10,
+            doi,
+            None,
+            EmbeddingSeedScope::AllClaims,
+        )
+        .await
+        .expect("search_by_embedding_page_conn");
+        let got: BTreeSet<Uuid> = page.hits.iter().map(|h| h.claim_id).collect();
+        assert_eq!(got, want, "{doi:?}");
+    }
+}
+
+/// The papers behind a method, and the paper of an analysis that used it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_methods_papers_skip_a_retired_link(pool: PgPool) {
+    let writer = agent(&pool).await;
+    let viewer = Viewer::resolve(&pool, writer).await.expect("resolve");
+    for offset in STATES {
+        let claim = seed_public_claim(&pool, writer, "source claim").await;
+        let paper: Uuid = sqlx::query_scalar(
+            "INSERT INTO papers (doi, title) \
+             VALUES ('10.5555/' || gen_random_uuid(), 'Methods') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+        typed_edge(&pool, (paper, "paper"), (claim, "claim"), "asserts", offset).await;
+        let method: Uuid = sqlx::query_scalar(
+            "INSERT INTO methods (name, canonical_name, technique_type, source_claim_ids) \
+             VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'other', $1) RETURNING id",
+        )
+        .bind(vec![claim])
+        .fetch_one(&pool)
+        .await
+        .expect("method");
+        let analysis: Uuid = sqlx::query_scalar(
+            "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id) \
+             VALUES ('automated', 'fixture', 'fixture', $1) RETURNING id",
+        )
+        .bind(writer)
+        .fetch_one(&pool)
+        .await
+        .expect("analysis");
+        sqlx::query("INSERT INTO analysis_methods (analysis_id, method_id) VALUES ($1, $2)")
+            .bind(analysis)
+            .bind(method)
+            .execute(&pool)
+            .await
+            .expect("use");
+        typed_edge(
+            &pool,
+            (paper, "paper"),
+            (analysis, "analysis"),
+            "reports",
+            offset,
+        )
+        .await;
+        let held = usize::from(offset != RETIRED);
+        let strength = MethodRepository::get_evidence_strength(&pool, &viewer, method)
+            .await
+            .expect("get_evidence_strength");
+        assert_eq!(strength.claim_count, 1, "{offset:?}");
+        assert_eq!(strength.source_count, held as i64, "{offset:?}");
+        let papers = MethodRepository::get_source_papers(&pool, &viewer, method)
+            .await
+            .expect("get_source_papers");
+        assert_eq!(papers.len(), held, "{offset:?}");
+        let uses = MethodRepository::get_usage_examples(&pool, &viewer, method, 10)
+            .await
+            .expect("get_usage_examples");
+        let named: Vec<bool> = uses.iter().map(|u| u.paper_doi.is_some()).collect();
+        assert_eq!(named, [held == 1], "{offset:?}: the use stays listed");
+    }
+}
+
 /// The option that includes retired links follows them and marks each: a link
 /// that a live edge gives as well stays unmarked, and without the option no
 /// mark is returned.

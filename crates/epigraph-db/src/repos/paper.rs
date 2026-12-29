@@ -1314,7 +1314,7 @@ impl PaperRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Count the claims this paper asserts: its ingest-written
+    /// Count the claims this paper asserts: its in-force, ingest-written
     /// (`crate::ingest_written_edge_sql`) `paper -asserts-> claim` edges,
     /// each claim once (every principal whose ingest of the paper asserts a
     /// claim keeps an edge of its own, `crate::ingest_written`, so one claim
@@ -1353,11 +1353,13 @@ impl PaperRepository {
                 AND e.target_type = 'claim' \
                 AND e.relationship = 'asserts' \
                 AND {marked} \
+                AND {in_force} \
                 AND ($2::bool OR e.visibility = 'public' \
                      OR (e.owner_group_id = ANY($3::uuid[]) \
                          AND (e.co_owner_group_id IS NULL \
                               OR e.co_owner_group_id = ANY($3::uuid[]))))",
             marked = crate::repos::ingest_written::ingest_written_edge_sql("e"),
+            in_force = crate::repos::edge::EDGE_IN_FORCE,
         );
         let count: i64 = sqlx::query_scalar(&sql)
             .bind(paper_id)
@@ -1705,6 +1707,7 @@ impl PaperRepository {
               AND e.target_type = 'claim'
               AND e.relationship = 'asserts'
               AND __INGEST_WRITTEN__
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND ($4::bool OR e.visibility = 'public'
                    OR (e.owner_group_id = ANY($5::uuid[])
                        AND (e.co_owner_group_id IS NULL

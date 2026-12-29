@@ -5208,7 +5208,7 @@ impl ClaimRepository {
     ///
     /// `query_embedding_pgvector` is a pgvector text literal, e.g. `"[0.1,0.2,...]"`.
     /// `paper_doi_filter`, when set, restricts results to claims that have an
-    /// incoming `'asserts'` edge from a `papers` row with the given DOI.
+    /// incoming `'asserts'` edge in force from a `papers` row with the given DOI.
     ///
     /// The `dim=1536` path is index-aligned with the partial HNSW
     /// `idx_claims_paragraph_embedding` introduced in migration 029. The
@@ -5452,6 +5452,7 @@ impl ClaimRepository {
             // `{doi_matches}` is the shared document-key predicate over the
             // spellings bound at $4 (backlogs 90756d26, f3a3ca54).
             let doi_matches = crate::repos::paper::document_key_match_sql("p.doi", 4);
+            let in_force = crate::repos::edge::EDGE_IN_FORCE;
             format!(
                 r#"
                 SELECT c.id AS claim_id,
@@ -5465,6 +5466,7 @@ impl ClaimRepository {
                       JOIN papers p ON p.id = e.source_id
                       WHERE e.target_id = c.id
                         AND e.relationship = 'asserts'
+                        AND {in_force}
                         AND {doi_matches}
                   )
                   /* {{VISIBILITY:c}} */
