@@ -666,7 +666,9 @@ async fn an_act_that_cannot_have_its_claim_asks_for_a_retry(pool: PgPool) {
 /// A take-back locks the claims its caller could move and no other: somebody else's
 /// claim refuses it at once, held or not, and stays free for everybody while the
 /// refused session is open. A claim that somebody else wrote and the caller published
-/// is locked. Mutation: lock every claim the caller reads.
+/// is locked. Nor does it wait for a claim published longer ago than the undo window, or
+/// when an agent asks. Mutation: lock every claim the caller reads, for an act of any
+/// age, or for anybody.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_take_back_locks_only_what_its_caller_could_move(pool: PgPool) {
     let p = person(&pool, "545-own").await;
@@ -711,6 +713,44 @@ async fn a_take_back_locks_only_what_its_caller_could_move(pool: PgPool) {
     assert_eq!(said, ["narrowed"]);
     assert!(!free(opened).await, "what it takes back is held");
     actor.execute("COMMIT").await.expect("commit");
+
+    // With a link being written to the claim: refused at once.
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "545-own-agent").await;
+    member(&pool, p.team, agent, "writer").await;
+    let by_agent = published_for(&pool, &p, agent).await;
+    let long_ago = published_for(&pool, &p, q.agent).await;
+    for (claim, who, want) in [
+        (by_agent, agent, "refused_not_person"),
+        (long_ago, p.agent, "refused_not_own"),
+    ] {
+        if want == "refused_not_own" {
+            exec(
+                &pool,
+                "UPDATE share_settings SET undo_window = interval '0'",
+                &[],
+            )
+            .await;
+        }
+        writer.execute("BEGIN").await.expect("begin");
+        run(&mut writer, &Act::Link((far, "claim"), (claim, "claim")))
+            .await
+            .expect("the link");
+        let mut actor = session(&pool, who).await;
+        let from = std::time::Instant::now();
+        let said = run(&mut actor, &Act::Narrow(vec![claim], "group")).await;
+        let took = from.elapsed();
+        writer.execute("COMMIT").await.expect("commit");
+        assert_eq!(said.expect(want), [want]);
+        assert!(took < Duration::from_secs(2), "{want}: it waited {took:?}");
+    }
+}
+
+/// A claim of `p`'s team that `author` wrote and `p` published.
+async fn published_for(pool: &PgPool, p: &Person, author: Uuid) -> Uuid {
+    let claim = fixture::seed_group_claim(pool, author, p.team, "545 a teammate's").await;
+    let said = alone(pool, p.agent, Act::Publicize(vec![claim])).await;
+    assert_eq!(said, ["publicized"], "PREMISE");
+    claim
 }
 
 /// A privatization batch takes the same locks: it waits for an open link and the
@@ -2173,31 +2213,44 @@ async fn a_signed_link_that_lands_during_the_wait_does_not_refuse_a_take_back(po
 /// What still refuses: a signed link that was there when the request came, for the act
 /// and its dry run, whichever end the claim is; and evidence, a challenge or a belief
 /// entry, there before or landed during the wait. Mutation: leave these out of the rule
-/// for what lands late, or the links from the claim out of what is read.
+/// for what lands late, or the links from the claim out of what is read; or lock only
+/// the caller's own claims.
 #[sqlx::test(migrations = "../../migrations")]
 async fn what_was_built_on_before_or_is_no_link_still_refuses_a_take_back(pool: PgPool) {
     let p = person(&pool, "545-built").await;
+    let author = outsider(&pool, "545-built-author", Some(p.team)).await;
     let frame = fixture::seed_frame(&pool, "545-built").await;
     let mut wrong = Vec::new();
     for (name, at) in take_backs() {
         let label = format!("545-built {at}");
         let q = outsider(&pool, &label, (at == "shared").then_some(p.team)).await;
-        for (kind, late) in [
-            ("signed link", false),
-            ("signed link from the claim", false),
-            ("evidence", true),
-            ("evidence", false),
-            ("challenge", true),
-            ("challenge", false),
-            ("belief entry", true),
-            ("belief entry", false),
+        for (kind, late, theirs) in [
+            ("signed link", false, false),
+            ("signed link from the claim", false, false),
+            ("evidence", true, false),
+            ("evidence", false, false),
+            ("challenge", true, false),
+            ("challenge", false, false),
+            ("belief entry", true, false),
+            ("belief entry", false, false),
+            // A claim the caller published and somebody else wrote.
+            ("evidence", true, true),
+            ("challenge", true, true),
         ] {
+            // One shares only one's own claims.
+            if theirs && at == "shared" {
+                continue;
+            }
             // Evidence from a writer of the team is the team's (114).
             if kind == "evidence" && at == "shared" {
                 continue;
             }
-            let what = format!("{name}, {kind}, late {late}");
-            let moved = an_end(&pool, &p, at).await;
+            let what = format!("{name}, {kind}, late {late}, a teammate's {theirs}");
+            let moved = if theirs {
+                published_for(&pool, &p, author.agent).await
+            } else {
+                an_end(&pool, &p, at).await
+            };
             let by = q.agent;
             let built = match kind {
                 "signed link" => {
