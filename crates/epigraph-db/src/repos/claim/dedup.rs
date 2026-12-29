@@ -606,7 +606,9 @@ impl ClaimRepository {
         // The act has committed and its locks are gone: take them again in the one
         // order, the duplicate's row with them, before it is read for the check.
         crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
-            &mut tx, dup_uuid, canon_uuid,
+            &mut tx,
+            &[dup_uuid],
+            canon_uuid,
         )
         .await?;
         let recorded: Option<(Option<Uuid>, bool)> = sqlx::query_as(
@@ -1492,7 +1494,9 @@ async fn mark_duplicate_act(
     // Before the first row lock: the duplicate's row and the ends of the links the
     // mark moves, in one order.
     crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
-        &mut *conn, dup_uuid, canon_uuid,
+        &mut *conn,
+        &[dup_uuid],
+        canon_uuid,
     )
     .await?;
     let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(

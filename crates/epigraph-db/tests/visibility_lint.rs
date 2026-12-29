@@ -3391,9 +3391,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "edge.rs",
         "lock_claims_of_retirement_conn",
-        "WRITE-PATH LOCK (backlog wave e9), crate-private to the mark: the duplicate's row \
-         `FOR UPDATE` at its place among the claims of `lock_claims_of_links_conn`, in one id \
-         order. It returns nothing.",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the acts that retire claims: \
+         the row of each retired claim `FOR UPDATE` at its place among the claims of \
+         `lock_claims_of_links_conn`, in one id order. It returns nothing.",
     ),
     (
         "edge.rs",

@@ -264,3 +264,26 @@ async fn a_move_waits_for_a_link_before_it_holds_a_later_one(pool: PgPool) {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// The move of a consolidation's links takes its sources in the same id order as the
+/// claims at the far ends: while it waits for a linked claim with a lower id it holds
+/// no source. A merge of that claim holds it and asks for the source next. Mutation:
+/// `migrate_consolidated_edges_conn` without `lock_claims_of_retirement_conn`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_consolidation_waits_for_a_linked_claim_before_it_holds_a_source(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let (low, source) = (w.claim(id(1)).await, w.claim(id(5)).await);
+    w.link(Uuid::new_v4(), low, source).await;
+    let retired = w.act("consolidation", source).await;
+    let mut merge = pool.begin().await.expect("begin");
+    hold(&mut merge, "claims", &[low], "FOR UPDATE")
+        .await
+        .expect("hold");
+    let moved = tokio::spawn(retired.move_links(pool.clone()));
+    until_waiting(&pool, 1).await;
+    let source_is_free = hold(&mut merge, "claims", &[source], "FOR KEY SHARE NOWAIT").await;
+    merge.rollback().await.expect("release");
+    moved.await.expect("join").expect("the move goes through");
+    assert_eq!(source_is_free, Ok(()));
+    assert_eq!(links_on(&pool, source).await, 0);
+}

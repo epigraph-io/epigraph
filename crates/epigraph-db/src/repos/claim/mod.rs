@@ -12396,7 +12396,12 @@ impl ClaimRepository {
         )
         .await?;
         let mut tx = conn.begin().await?;
-        // In id order, as `consolidate_act_conn` locks them.
+        // The sources and the claims their links name, in one id order: a merge of a
+        // linked claim holds that claim and asks for a source.
+        crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+            &mut tx, source_ids, merged_id,
+        )
+        .await?;
         let merged: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read verifies the act the mutation follows.
             SELECT id, supersedes, COALESCE(is_current, true)
