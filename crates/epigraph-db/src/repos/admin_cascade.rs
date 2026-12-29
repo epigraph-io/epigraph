@@ -795,9 +795,6 @@ pub async fn unfollowed_feeders(
 /// followed up. An act of a caller's own session asks [`unfollowed_feeders`],
 /// and fails there.
 ///
-/// `to_regprocedure` names the function to a login that may not execute it too:
-/// such a login fails here, and does not pass for a database without 555.
-///
 /// # Errors
 /// `DbError::QueryFailed` on a failed query.
 pub async fn unfollowed_feeders_if_defined(
@@ -805,15 +802,29 @@ pub async fn unfollowed_feeders_if_defined(
     holders: &[Uuid],
     except: &[Uuid],
 ) -> Result<Vec<(Uuid, Uuid)>, DbError> {
-    let defined: bool = sqlx::query_scalar(
-        "SELECT to_regprocedure('public.epigraph_unfollowed_feeders(uuid[], uuid[])') IS NOT NULL",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if !defined {
+    if !unfollowed_feeders_defined(&mut *conn).await? {
         return Ok(Vec::new());
     }
     unfollowed_feeders(conn, holders, except).await
+}
+
+/// Whether this database has migration 555's function.
+///
+/// `to_regprocedure` names the function to a login that may not execute it too:
+/// such a login fails when it asks, and does not pass for a database without 555.
+/// The types are qualified, so that a session's own type `uuid` hides nothing.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unfollowed_feeders_defined<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_regprocedure('public.epigraph_unfollowed_feeders(\
+           pg_catalog.uuid[], pg_catalog.uuid[])') IS NOT NULL",
+    )
+    .fetch_one(executor)
+    .await?)
 }
 
 /// `opn AS (...)`: the open client transactions that can have written a claim or

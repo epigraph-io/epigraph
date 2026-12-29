@@ -5699,6 +5699,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "unfollowed_feeders_defined",
+        "READ of `pg_proc` through `to_regprocedure`: whether migration 555's function is there. \
+         No tenant table is read and no claim is named.",
+    ),
+    (
+        "admin_cascade.rs",
         "open_writers",
         "READ of `pg_locks`: the ids of the open transactions that can have written a claim or a \
          BBA. No tenant table is read.",
