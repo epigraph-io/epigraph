@@ -1908,11 +1908,31 @@ pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from
 pub(crate) const STEP_EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] = &["experiment"];
 
 /// Whether claim `c` is a workflow step by its own row and edges: it has a
-/// `step_lineage_id`, or a workflow `executes` it.
+/// `step_lineage_id`, or a workflow its owner can read `executes` it.
+///
+/// Its owner can read a workflow that is public or belongs to the claim's
+/// owner group or to a group the claim's author is a member of; a claim with
+/// no owner group counts every one. The same sides migration 497 counts a
+/// decomposition for, asked of the workflow rather than of the edge, and of
+/// any member rather than a writer: the question is who can read it. A link
+/// from a workflow outside those sides is not the claim's own classification,
+/// and would leave its observations on the retired version unseen by anyone
+/// who can read the claim.
+///
+/// `c` must carry `id`, `step_lineage_id`, `owner_group_id` and `agent_id`.
+/// Run on the maintenance connection: the answer is about the claim's owner,
+/// not about the session.
 const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
-      OR EXISTS (SELECT 1 FROM edges x \
+      OR EXISTS (SELECT 1 FROM edges x JOIN workflows xw ON xw.id = x.source_id \
                   WHERE x.source_type = 'workflow' AND x.target_type = 'claim' \
-                    AND x.relationship = 'executes' AND x.target_id = c.id))";
+                    AND x.relationship = 'executes' AND x.target_id = c.id \
+                    AND (c.owner_group_id IS NULL \
+                         OR xw.visibility = 'public' \
+                         OR xw.owner_group_id = c.owner_group_id \
+                         OR EXISTS (SELECT 1 FROM group_memberships xm \
+                                     WHERE xm.group_id = xw.owner_group_id \
+                                       AND xm.agent_id = c.agent_id \
+                                       AND xm.revoked_at IS NULL))))";
 
 /// Which of the `retired` claims are workflow STEPS, for
 /// [`EXECUTION_RECORD_CLAIM_LABELS`],
@@ -1949,11 +1969,12 @@ pub(crate) async fn retired_steps(
     let text = |ids: &[Uuid]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
     Ok(sqlx::query_scalar(&format!(
         "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claims for the edge migration that follows.\n\
-         WITH RECURSIVE versions(retired, id, step_lineage_id, retired_into) AS ( \
-              SELECT k.id, k.id, k.step_lineage_id, k.retired_into \
+         WITH RECURSIVE versions(retired, id, step_lineage_id, retired_into, owner_group_id, agent_id) AS ( \
+              SELECT k.id, k.id, k.step_lineage_id, k.retired_into, k.owner_group_id, k.agent_id \
                 FROM claims k WHERE k.id = ANY($1) \
               UNION \
-              SELECT v.retired, p.id, p.step_lineage_id, p.retired_into FROM versions v \
+              SELECT v.retired, p.id, p.step_lineage_id, p.retired_into, p.owner_group_id, \
+                     p.agent_id FROM versions v \
                 JOIN claims p ON p.retired_into = v.id AND p.retired_kind = $5) \
          SELECT DISTINCT c.retired FROM versions c \
           WHERE {OWN_STEP_SQL} \
