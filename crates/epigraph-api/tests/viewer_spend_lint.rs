@@ -541,12 +541,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // gated (`ChallengeRepository::admission_of`) then write.
+    // The sealed claim's rule asks whether the CALLER holds a key share of the
+    // sealing group; it runs on the stamped transaction, on the claim the
+    // viewer has read.
     (
         "challenge.rs",
         "submit_challenge",
         &[
             "ChallengeRepository::create",
             "EventRepository::publish_or_log_conn",
+            "epigraph_db::refuse_challenge_of_unopened_conn",
         ],
     ),
     // no SQL: `ChallengeWithdrawal::decide` classifies the row the handler
@@ -695,12 +699,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `epigraph_service::resolutions::resolve`, which receives the viewer.
     // `learning_events` and `events` have no tenancy columns, and their row
     // policies (538) accept an insert from a session that is not elevated.
+    // The sealed claim's rule asks whether the CALLER holds a key share of the
+    // sealing group; it runs on the stamped transaction, on the claim the
+    // viewer has read.
     (
         "conflicts.rs",
         "resolve_conflict",
         &[
-            "LearningEventRepository::insert",
             "EventRepository::publish_or_log_conn",
+            "LearningEventRepository::insert",
+            "epigraph_db::refuse_challenge_of_unopened_conn",
         ],
     ),
     // stamped: the frame-density aggregate behind `silence_alarms` takes no

@@ -25,7 +25,8 @@ mod supersede_cause;
 pub use retire::{SupersedeActor, SupersedeTool};
 pub use sealed::{
     claim_is_sealed_conn, claim_sealed_code, either_sealed_conn, not_sealed_sql,
-    refuse_sealed_edit_conn, CLAIM_SEALED, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    refuse_challenge_of_unopened_conn, refuse_sealed_edit_conn, CLAIM_SEALED, REASON_WITHHELD_KEY,
+    REASON_WITHHELD_NOTICE,
 };
 pub use search::{ClaimBrief, CommitNamingClaim, EmbeddingPage, HybridCandidates};
 pub use supersede_cause::SupersedeCause;

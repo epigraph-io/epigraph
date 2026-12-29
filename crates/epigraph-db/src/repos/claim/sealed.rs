@@ -152,6 +152,67 @@ pub async fn claim_is_sealed_conn(
     either_sealed_conn(conn, [claim, claim]).await
 }
 
+/// Refuse `principal` a challenge on `claim` when the claim is sealed and the
+/// principal cannot open it. A challenge's explanation is about the claim's
+/// text, so only someone who can read that text files one.
+///
+/// Who can open it, as far as this server can tell (it holds no key): a live
+/// member, by a membership row of its own, of the group the ciphertext belongs
+/// to, whose row carries a key share, or who created the group (the creator
+/// made the key and is given no share, `GroupRepository::create_with_admin`).
+/// Write authority through an operator or a role binding brings no key. The
+/// epoch of the share is not compared. A claim whose body was blanked with no
+/// ciphertext beside it is opened by no one.
+///
+/// Call it before the challenge's INSERT, on its transaction, and drop the
+/// transaction on a refusal. A seal in flight is waited for, and the row lock
+/// [`claim_is_sealed_conn`] took keeps a new one out until the transaction
+/// ends: the policy on `claims` lets a session that may write lock every claim
+/// it reads.
+///
+/// # Errors
+/// `DbError::Refused` of kind `State`: its message opens with [`CLAIM_SEALED`]
+/// for a sealed claim, and says that the claim changed when this session can no
+/// longer read it; `DbError::QueryFailed` when a statement fails.
+pub async fn refuse_challenge_of_unopened_conn(
+    conn: &mut sqlx::PgConnection,
+    claim: Uuid,
+    principal: Uuid,
+) -> Result<(), DbError> {
+    let sealed = claim_is_sealed_conn(conn, claim).await?;
+    let (readable, opens): (bool, bool) = sqlx::query_as(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. Guards the caller's own challenge of this claim; no row is returned to a caller.
+        SELECT EXISTS (SELECT 1 FROM claims c WHERE c.id = $1),
+               EXISTS (SELECT 1
+                         FROM claim_encryption e
+                         JOIN group_memberships m ON m.group_id = e.group_id
+                         JOIN groups g ON g.id = e.group_id
+                        WHERE e.claim_id = $1
+                          AND m.agent_id = $2
+                          AND m.revoked_at IS NULL
+                          AND (octet_length(m.wrapped_key_share) > 0
+                               OR g.created_by_agent_id = m.agent_id))"#,
+    )
+    .bind(claim)
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
+    let message = if !readable {
+        format!("claim {claim} changed while it was being challenged; nothing was written")
+    } else if sealed && !opens {
+        format!(
+            "{CLAIM_SEALED}: claim {claim} is sealed, and only a member who holds its group's key \
+             may challenge it; nothing was written"
+        )
+    } else {
+        return Ok(());
+    };
+    Err(DbError::Refused {
+        kind: crate::RefusalKind::State,
+        message,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

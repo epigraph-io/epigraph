@@ -14,6 +14,9 @@
 //! `POST /api/v1/mass-functions/:id/retract` and `/unretract` take one fixed
 //! reason on a sealed claim; any other is the same 409.
 //!
+//! `POST /api/v1/claims/:id/challenge`, and a conflict decided against a sealed
+//! claim, are for a member who can open it; anyone else is the same 409.
+//!
 //! `POST /api/v1/claims/:id/dedup` and `/retract` stand on a sealed claim; the
 //! text of their reason is then kept in no table and no log line, and the
 //! answer says so.
@@ -25,7 +28,9 @@
 //! test of a refusal fails at its first refusal. With `either_sealed_conn`
 //! answering `Ok(false)` the reason test fails. With
 //! `refuse_unlisted_words_on_sealed_claim` answering `Ok(())`
-//! (`epigraph-engine/src/sealed_bba.rs`) the belief-input test fails.
+//! (`epigraph-engine/src/sealed_bba.rs`) the belief-input test fails. With
+//! `refuse_challenge_of_unopened_conn` answering `Ok(())` the challenge test
+//! fails.
 
 mod viewer_fixture;
 
@@ -34,7 +39,9 @@ use axum::http::Request;
 use axum::routing::{patch, post};
 use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::{assess, bba_retract, belief, claims, versioning, workflows};
+use epigraph_api::routes::{
+    assess, bba_retract, belief, challenge, claims, conflicts, versioning, workflows,
+};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::repos::mass_function::SEALED_RETRACT_REASON;
 use epigraph_db::repos::privatization::{
@@ -81,6 +88,14 @@ async fn app(pool: &PgPool) -> axum::Router {
         .route(
             "/api/v1/claims/:id/retract",
             post(versioning::retract_claim),
+        )
+        .route(
+            "/api/v1/claims/:id/challenge",
+            post(challenge::submit_challenge),
+        )
+        .route(
+            "/api/v1/conflicts/:a/:b/resolve",
+            post(conflicts::resolve_conflict),
         )
         .route(
             "/api/v1/mass-functions/:id/retract",
@@ -711,4 +726,94 @@ async fn a_reason_about_a_sealed_claim_is_not_kept(pool: PgPool) {
         vec!["edges".to_string(), "provenance_log".to_string()],
         "CONTROL: the search finds a kept reason"
     );
+}
+
+/// A team made by `founder`, whose admin row carries no share (the creator holds
+/// the key), a writer whose row carries one, and a writer whose row does not.
+async fn keyed_team(pool: &PgPool, founder: Uuid) -> (Uuid, Uuid, Uuid) {
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_by_agent_id) \
+         VALUES ($1, 'keyed team', 'did:epigraph:test-team:' || $1::text, $2, 'team', $3)",
+    )
+    .bind(team)
+    .bind(team.as_bytes().repeat(2))
+    .bind(founder)
+    .execute(pool)
+    .await
+    .expect("seed the team");
+    let (holder, _) = seed_agent_with_group(pool, "keyed-team-holder").await;
+    let (keyless, _) = seed_agent_with_group(pool, "keyed-team-keyless").await;
+    for (agent, share, role) in [
+        (founder, vec![], "admin"),
+        (holder, vec![7_u8; 60], "writer"),
+        (keyless, vec![], "writer"),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, $3, 0, $4)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(share)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("seed a member");
+    }
+    (team, holder, keyless)
+}
+
+/// A sealed claim is challenged over HTTP by a holder of its group's key only,
+/// and so is a conflict decided against it, which files a challenge on the
+/// losing claim. A writer without a key does both on open claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_challenged_by_a_key_holder_only(pool: PgPool) {
+    let app = app(&pool).await;
+    let (founder, _) = seed_agent_with_group(&pool, "keyed-team-founder").await;
+    let (team, holder, keyless) = keyed_team(&pool, founder).await;
+    let sealed = seed_group_claim(&pool, founder, team, "to be sealed").await;
+    let open = seed_group_claim(&pool, founder, team, "stays open").await;
+    let winner = seed_group_claim(&pool, founder, team, "the winner").await;
+    seal(&pool, sealed, team).await;
+    let before = row(&pool, sealed).await;
+    let challenges = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM challenges WHERE claim_id = $1")
+            .bind(sealed)
+            .fetch_one(&pool)
+    };
+    let act = |route: &str, loser: Uuid| match route {
+        "challenge" => (
+            format!("/api/v1/claims/{loser}/challenge"),
+            json!({ "challenge_type": "factual_error", "explanation": WORD }),
+        ),
+        _ => (
+            format!("/api/v1/conflicts/{winner}/{loser}/resolve"),
+            json!({ "winner_id": winner, "resolution": "measured directly" }),
+        ),
+    };
+    let scopes = ["claims:read", "claims:write", "claims:admin"];
+    for route in ["challenge", "resolve"] {
+        let auth = token(keyless, keyless, &scopes);
+        let (uri, body) = act(route, sealed);
+        let out = send(&app, &auth, "POST", &uri, &body).await;
+        assert_refused(&pool, sealed, &before, out, route).await;
+        assert_eq!(challenges().await.expect("count"), 0, "{route}");
+        let (uri, body) = act(route, open);
+        let (status, answer) = send(&app, &auth, "POST", &uri, &body).await;
+        assert!((200..300).contains(&status), "CONTROL {route}: {answer}");
+    }
+    for (n, (route, who)) in [
+        ("challenge", holder),
+        ("challenge", founder),
+        ("resolve", holder),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (uri, body) = act(route, sealed);
+        let (status, answer) = send(&app, &token(who, who, &scopes), "POST", &uri, &body).await;
+        assert!((200..300).contains(&status), "{route}: {status} {answer}");
+        assert_eq!(challenges().await.expect("count"), n as i64 + 1, "{route}");
+    }
 }

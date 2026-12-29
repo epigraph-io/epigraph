@@ -3038,6 +3038,13 @@ plaintext is one `pg_dump` away.
   encrypted successor, and those paths store plaintext. Unseal the claim first.
   `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
   retire nothing and are admitted: the sealed claim stays current.
+- **A sealed claim is challenged by someone who can open it.** `challenge_claim`,
+  `POST /api/v1/claims/:id/challenge` and a conflict resolved against a sealed
+  claim ask for a live membership row of the caller's own in the group that
+  holds the ciphertext, with a key share on it, or for the group's creator, who
+  made the key. Anyone else is refused with `claim_sealed`; write authority
+  through an operator or a role binding brings no key. The server cannot check
+  that a share opens the claim.
 - **A retraction on a sealed claim keeps no words of the caller's own.**
   `retract_bba`, `unretract_bba` and their HTTP routes take one reason there,
   `withheld`, and refuse any other with `claim_sealed`: the reason is kept on the

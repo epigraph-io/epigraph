@@ -10,12 +10,17 @@
 //! stand on a sealed claim; the text of their reason is then kept in no table,
 //! and the answer says so.
 //!
+//! `challenge_claim` files one on a sealed claim only for a member who can open
+//! it.
+//!
 //! # Verified to fail
 //!
 //! With `not_sealed_sql` answering `(true)` and `refuse_sealed_edit_conn`
 //! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), each
 //! test of a refusal fails at its first refusal. With `either_sealed_conn`
-//! answering `Ok(false)` the reason tests fail.
+//! answering `Ok(false)` the reason tests fail. With
+//! `refuse_challenge_of_unopened_conn` answering `Ok(())` the challenge test
+//! fails.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -30,9 +35,9 @@ use epigraph_db::repos::privatization::{
 use epigraph_db::Viewer;
 use epigraph_mcp::errors::McpError;
 use epigraph_mcp::types::{
-    ConsolidateClaimsParams, EvaluateWorkflowPromotionParams, MarkDuplicateParams,
-    PatchClaimParams, ResolveBacklogItemParams, RetractClaimParams, UpdateLabelsParams,
-    UpdateWithEvidenceParams,
+    ChallengeclaimParams, ConsolidateClaimsParams, EvaluateWorkflowPromotionParams,
+    MarkDuplicateParams, PatchClaimParams, ResolveBacklogItemParams, RetractClaimParams,
+    UpdateLabelsParams, UpdateWithEvidenceParams,
 };
 use epigraph_mcp::{tools, EpiGraphMcpFull};
 use rmcp::model::{CallToolResult, ErrorCode};
@@ -82,12 +87,18 @@ fn token(agent: Uuid, client: Uuid, scopes: &[&str]) -> AuthContext {
 
 /// Seal `claim` as a plan does.
 async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    let mut tx = pool.begin().await.expect("begin");
+    seal_on(&mut tx, claim, group).await;
+    tx.commit().await.expect("commit");
+}
+
+async fn seal_on(conn: &mut sqlx::PgConnection, claim: Uuid, group: Uuid) {
     sqlx::query(
         "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
          ON CONFLICT DO NOTHING",
     )
     .bind(group)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .expect("key epoch");
     let item = SealCommitItem {
@@ -99,12 +110,10 @@ async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
         versions: vec![],
         evidence: vec![],
     };
-    let mut tx = pool.begin().await.expect("begin");
-    let sealed = PrivatizationRepository::seal_claims_conn(&mut tx, group, 0, &[item], None)
+    let sealed = PrivatizationRepository::seal_claims_conn(conn, group, 0, &[item], None)
         .await
         .expect("seal");
     assert_eq!(sealed, vec![claim]);
-    tx.commit().await.expect("commit");
 }
 
 async fn row(pool: &PgPool, claim: Uuid) -> (String, Vec<String>, Value) {
@@ -569,4 +578,155 @@ async fn a_stdio_reason_about_a_sealed_claim_is_not_kept(pool: PgPool) {
     administer(&pool, agent, group).await;
     let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
     drive_reasons(&pool, &server, &viewer, None, (agent, group)).await;
+}
+
+/// A team made by `founder`, whose admin row carries no share (the creator holds
+/// the key), a writer whose row carries one, and a writer whose row does not.
+async fn keyed_team(pool: &PgPool, founder: Uuid) -> (Uuid, Uuid, Uuid) {
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_by_agent_id) \
+         VALUES ($1, 'keyed team', 'did:epigraph:test-team:' || $1::text, $2, 'team', $3)",
+    )
+    .bind(team)
+    .bind(team.as_bytes().repeat(2))
+    .bind(founder)
+    .execute(pool)
+    .await
+    .expect("seed the team");
+    let (holder, _) = fixture::seed_agent_with_group(pool, "keyed-team-holder").await;
+    let (keyless, _) = fixture::seed_agent_with_group(pool, "keyed-team-keyless").await;
+    for (agent, share, role) in [
+        (founder, vec![], "admin"),
+        (holder, vec![7_u8; 60], "writer"),
+        (keyless, vec![], "writer"),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, $3, 0, $4)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(share)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("seed a member");
+    }
+    (team, holder, keyless)
+}
+
+/// `challenge_claim` as `who`, over a token.
+async fn challenge(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    who: Uuid,
+    claim: Uuid,
+) -> Result<CallToolResult, McpError> {
+    let viewer = Viewer::resolve(pool, who).await.expect("viewer");
+    let auth = token(who, Uuid::new_v4(), &["claims:read", "claims:write"]);
+    let params = ChallengeclaimParams {
+        claim_id: claim.to_string(),
+        challenge_type: "factual_error".into(),
+        explanation: format!("wrong: {WORD}"),
+    };
+    tools::challenges::challenge_claim(server, &viewer, params, Some(&auth)).await
+}
+
+const CHALLENGES_WITH_WORD: &str =
+    "SELECT count(*) FROM challenges c WHERE to_jsonb(c)::text LIKE '%' || $1 || '%'";
+
+/// A sealed claim is challenged by a member who holds a key of its group, and by
+/// the member who made that key; a writer without one is refused, whose
+/// challenge of an open claim stands. Once the ciphertext is gone nobody can
+/// open the claim, and nobody challenges it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_challenged_by_a_key_holder_only(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (founder, _) = fixture::seed_agent_with_group(&pool, "keyed-team-founder").await;
+    let (team, holder, keyless) = keyed_team(&pool, founder).await;
+    let sealed = fixture::seed_group_claim(&pool, founder, team, "to be sealed").await;
+    let open = fixture::seed_group_claim(&pool, founder, team, "stays open").await;
+    seal(&pool, sealed, team).await;
+
+    let out = challenge(&pool, &server, keyless, sealed).await;
+    assert_refused(&pool, sealed, out, "a writer without a key").await;
+    assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 0);
+    challenge(&pool, &server, keyless, open)
+        .await
+        .expect("CONTROL: the same writer challenges an open claim");
+    for who in [holder, founder] {
+        challenge(&pool, &server, who, sealed)
+            .await
+            .expect("a holder of the key");
+    }
+    assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 3);
+
+    sqlx::query("DELETE FROM challenges")
+        .execute(&pool)
+        .await
+        .expect("clear");
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .expect("a blanked body without ciphertext");
+    for who in [holder, founder, keyless] {
+        let out = challenge(&pool, &server, who, sealed).await;
+        assert_refused(&pool, sealed, out, "nothing to open").await;
+    }
+    assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 0);
+}
+
+/// A challenge that waited for a seal is refused once the seal commits: a
+/// writer's on a claim of the team, and an outsider's on a public claim that the
+/// seal's transaction also took into the team, which the outsider cannot read
+/// any more.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_challenge_that_waited_for_a_seal_is_refused(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (founder, _) = fixture::seed_agent_with_group(&pool, "keyed-team-founder").await;
+    let (team, _, keyless) = keyed_team(&pool, founder).await;
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "challenge-outsider").await;
+    for (who, public) in [(keyless, false), (outsider, true)] {
+        let claim = if public {
+            fixture::seed_public_claim(&pool, founder, "raced in public").await
+        } else {
+            fixture::seed_group_claim(&pool, founder, team, "raced in the team").await
+        };
+        let mut sealing = pool.begin().await.expect("begin");
+        sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(team)
+            .execute(&mut *sealing)
+            .await
+            .expect("restrict");
+        seal_on(&mut sealing, claim, team).await;
+        let commit = async {
+            for _ in 0..200 {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("activity");
+                if waiting {
+                    sealing.commit().await.expect("commit the seal");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("PREMISE: the challenge never waited for the seal");
+        };
+        let (out, ()) = tokio::join!(challenge(&pool, &server, who, claim), commit);
+        let err = out.expect_err("the claim is sealed by then");
+        let said = if public {
+            "changed while it was being challenged"
+        } else {
+            "claim_sealed"
+        };
+        assert!(err.message.contains(said), "{err:?}");
+        assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 0, "{public}");
+    }
 }

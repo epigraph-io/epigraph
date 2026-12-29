@@ -978,6 +978,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `ChallengeRepository::create`; opener: `claim_helper::begin_author_stamped_tx`;
     // audit: `EventRepository::publish_or_log_conn`.
+    // The sealed claim's rule asks whether the CALLER holds a key share of the
+    // sealing group; it runs on the stamped transaction, on the claim the
+    // viewer has read.
     (
         "challenges.rs",
         "challenge_claim",
@@ -985,6 +988,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ChallengeRepository::create",
             "EventRepository::publish_or_log_conn",
             "claim_helper::begin_author_stamped_tx",
+            "epigraph_db::refuse_challenge_of_unopened_conn",
         ],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`. The act itself is

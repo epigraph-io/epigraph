@@ -3904,6 +3904,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "refuse_challenge_of_unopened_conn",
+        "WRITE path: two booleans about ONE claim and the caller's own membership, on the \
+         transaction of the caller's challenge of that claim: may it still be read, and does \
+         the caller hold a key of its group. Read under the caller's row security; it projects \
+         no row content.",
+    ),
+    (
+        "claim.rs",
         "refuse_uncommitted_claims",
         "WRITE path: under the claims' row locks, on the transaction of the act that is about to \
          supersede or consolidate them (supersede_act_conn, evolve_step_conn, \
