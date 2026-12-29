@@ -118,7 +118,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-cli/src/operator/custodian.rs", Maintenance, "custodial_supersede*2", "operator act: supersede by a custodian; the supersede act has its own check"),
     ("crates/epigraph-cli/src/operator/delete_frames.rs", Maintenance, "plan", "operator act: plans the removal of a frame"),
     ("crates/epigraph-cli/src/operator/document_factors.rs", Maintenance, "reach", "operator act: stores the belief a document's claims owe"),
-    ("crates/epigraph-cli/src/operator/document_factors_apply.rs", Maintenance, "changed_since", "operator act: re-reads what the plan read"),
+    ("crates/epigraph-cli/src/operator/document_factors_apply.rs", Maintenance, "changed_since reverse", "operator act: re-reads what the plan read, and counts the rows of sealed claims a reversal would meet"),
     ("crates/epigraph-cli/src/operator/evidence_edges.rs", Maintenance, "missing_page", "operator act: adds the edge an evidence row owes"),
     ("crates/epigraph-cli/src/operator/factor_audit.rs", Maintenance, "classify_sql fetch_selected lock_claims", "operator act: audit of stored factors"),
     ("crates/epigraph-cli/src/operator/factor_rekey.rs", Maintenance, "put_back target_edge_sql uncoupled_edges", "operator act: repairs the key of stored factors"),
