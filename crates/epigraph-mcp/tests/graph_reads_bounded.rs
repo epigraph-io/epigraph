@@ -147,10 +147,16 @@ async fn the_incident_page_returns_at_most_its_limit(pool: PgPool) {
         (Some("refines"), Some(now), 100, 0),
         (Some("REFINES"), None, 100, 0),
     ] {
-        let page =
-            EdgeRepository::incident_page(&pool, &viewer, &of(relationship), in_force_at, limit)
-                .await
-                .expect("page");
+        let mut conn = pool.acquire().await.expect("acquire");
+        let page = EdgeRepository::incident_page(
+            &mut conn,
+            &viewer,
+            &of(relationship),
+            in_force_at,
+            limit,
+        )
+        .await
+        .expect("page");
         assert_eq!(page.len(), want, "{relationship:?} {in_force_at:?} {limit}");
     }
     let retired = EdgeRepository::count_retired_incident(&pool, &viewer, &of(None), now)

@@ -11,8 +11,11 @@
 //! Atomic mode (`?mode=atomic`) returns the neighborhood's member claims
 //! themselves, the epistemic edges between them (`decomposes_to` excluded,
 //! positive `forward_strength` only), and the compound groups those atoms
-//! belong to. Neither mode applies `budget` yet, so both report
-//! `truncated: false`.
+//! belong to.
+//!
+//! Neither mode applies `budget` yet. The one array that is cut is compound
+//! mode's `structural_edges`, at [`MAX_STRUCTURAL_EDGES`]; `truncated` reports
+//! that.
 
 use axum::{
     extract::{Path, Query, State},
@@ -31,6 +34,12 @@ pub struct ExpandParams {
     #[serde(default = "default_mode")]
     pub mode: String,
 }
+
+/// Most `structural_edges` one compound-mode answer holds. Compounds that share
+/// a parent are linked pairwise, so their links grow with the square of their
+/// number.
+pub const MAX_STRUCTURAL_EDGES: usize = 5000;
+
 fn default_budget() -> i64 {
     200
 }
@@ -48,6 +57,7 @@ pub enum NeighborhoodExpandResponse {
 #[derive(Debug, Serialize)]
 pub struct CompoundResponse {
     pub neighborhood_id: Uuid,
+    /// `structural_edges` was cut at [`MAX_STRUCTURAL_EDGES`].
     pub truncated: bool,
     pub nodes: Vec<CompoundNode>,
     pub induced_edges: Vec<InducedEdge>,
@@ -267,11 +277,12 @@ async fn compound_response(
     // compound nodes that lack direct/induced epistemic edges. Two compounds
     // are connected if they parent the same atom (multi-parent atoms exist
     // in this data) OR if they share a common decomposes_to ancestor.
-    let structural_edges: Vec<StructuralEdge> =
+    let mut structural_edges: Vec<StructuralEdge> =
         epigraph_db::GraphViewRepository::neighborhood_structural_edges(
             &mut *conn,
             viewer,
             neighborhood_id,
+            MAX_STRUCTURAL_EDGES as i64 + 1,
         )
         .await
         .map_err(internal)?
@@ -283,6 +294,8 @@ async fn compound_response(
             atom_count: r.atom_count as i32,
         })
         .collect();
+    let truncated = structural_edges.len() > MAX_STRUCTURAL_EDGES;
+    structural_edges.truncate(MAX_STRUCTURAL_EDGES);
 
     // PR-07: every edge array is constrained to endpoints that survived the
     // node projection, restoring the invariant "every edges[].source/target
@@ -308,7 +321,7 @@ async fn compound_response(
 
     Ok(CompoundResponse {
         neighborhood_id,
-        truncated: false,
+        truncated,
         nodes,
         induced_edges,
         direct_edges,

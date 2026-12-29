@@ -34,7 +34,8 @@ use epigraph_db::{ClaimRepository, GraphViewRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    seed_agent_with_group, seed_group_claim, seed_public_claim, set_claim_embedding, world_group,
+    seed_agent_with_group, seed_frame, seed_group_claim, seed_public_claim, set_claim_embedding,
+    world_group,
 };
 
 // ── fixtures ──
@@ -289,6 +290,331 @@ async fn expand_cluster_degree_counts_only_edges_the_viewer_can_read(pool: PgPoo
         2,
         "both members are readable claims and must both be served"
     );
+}
+
+/// The degree counts an edge only when its other end is readable too, whatever
+/// the edge's own tenancy says, and a member left with no counted edge stays.
+///
+/// `busy` has six public edges onto a stranger's private claims, three each
+/// way; `out` has two onto claims of the viewer's own group and `into` one from
+/// such a claim, so each direction of a readable edge decides a place too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn expand_cluster_degree_counts_only_edges_onto_readable_claims(pool: PgPool) {
+    let c = cast(&pool, "ev-expand-ends").await;
+    let busy = claim(&pool, &c, "ev expand ends: busy member").await;
+    let out = claim(&pool, &c, "ev expand ends: outgoing member").await;
+    let into = claim(&pool, &c, "ev expand ends: incoming member").await;
+    for (member, belief) in [(busy, 0.9), (into, 0.2), (out, 0.1)] {
+        set_pignistic(&pool, member, belief).await;
+    }
+    let theirs = (c.stranger, c.stranger_group);
+    let mine = (c.viewer_agent, c.viewer_group);
+    for (member, (agent, group), outgoing, count) in [
+        (busy, theirs, true, 3),
+        (busy, theirs, false, 3),
+        (out, mine, true, 2),
+        (into, mine, false, 1),
+    ] {
+        for i in 0..count {
+            let name = format!("ev expand ends: {member} {outgoing} {i}");
+            let far = seed_group_claim(&pool, agent, group, &name).await;
+            let (source, target) = if outgoing {
+                (member, far)
+            } else {
+                (far, member)
+            };
+            public_edge(&pool, source, target, "supports").await;
+        }
+    }
+    let run = seed_run(&pool).await;
+    for member in [busy, out, into] {
+        join_cluster(&pool, &run, member).await;
+    }
+
+    let ids: Vec<Uuid> = GraphViewRepository::expand_cluster_nodes(
+        &pool,
+        &c.viewer,
+        run.cluster_id,
+        run.run_id,
+        &["supports".to_string()],
+        10,
+    )
+    .await
+    .expect("expand_cluster_nodes")
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+    assert_eq!(
+        ids,
+        vec![out, into, busy],
+        "out = {out}, into = {into}, busy = {busy}"
+    );
+}
+
+// ── frame ids ──
+
+/// A frame's id is served only to a viewer who can read the frame. A claim in
+/// a frame the viewer cannot read is still served, under the lowest frame the
+/// viewer can read, or under none. Every projection that returns a frame id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_frame_id_is_served_only_to_a_viewer_who_can_read_the_frame(pool: PgPool) {
+    let c = cast(&pool, "ev-frames").await;
+    let world = world_group(&pool).await;
+    // Three frames, ids ascending: the stranger's, the viewer's, a public one.
+    let mut frames = Vec::new();
+    for i in 0..3 {
+        frames.push(seed_frame(&pool, &format!("ev frames {i}")).await);
+    }
+    frames.sort();
+    for (frame, visibility, group) in [
+        (frames[0], "group", c.stranger_group),
+        (frames[1], "group", c.viewer_group),
+        (frames[2], "public", world),
+    ] {
+        sqlx::query("UPDATE frames SET visibility = $2, owner_group_id = $3 WHERE id = $1")
+            .bind(frame)
+            .bind(visibility)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("set the frame's tenancy");
+    }
+    // (claim, its frames, the frame id to serve)
+    let arms = [
+        (vec![frames[0]], None),
+        (frames.clone(), Some(frames[1])),
+        (vec![frames[0], frames[2]], Some(frames[2])),
+    ];
+    let relationships = ["supports".to_string()];
+    for (i, (of, want)) in arms.into_iter().enumerate() {
+        let run = seed_run(&pool).await;
+        // One member that is a compound and one that is standalone, both in
+        // the same frames.
+        let compound = claim(&pool, &c, &format!("ev frames {i}: compound")).await;
+        let alone = claim(&pool, &c, &format!("ev frames {i}: standalone")).await;
+        let atom = claim(&pool, &c, &format!("ev frames {i}: atom")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        for member in [compound, alone] {
+            join_neighborhood(&pool, &run, member).await;
+            join_cluster(&pool, &run, member).await;
+            for frame in &of {
+                sqlx::query("INSERT INTO claim_frames (claim_id, frame_id) VALUES ($1, $2)")
+                    .bind(member)
+                    .bind(frame)
+                    .execute(&pool)
+                    .await
+                    .expect("seed claim_frames");
+            }
+        }
+        let both = |rows: Vec<(Uuid, Option<Uuid>)>, name: &str| {
+            for member in [compound, alone] {
+                assert_eq!(
+                    rows.iter().find(|r| r.0 == member).map(|r| r.1),
+                    Some(want),
+                    "arm {i}, {name}: {member}"
+                );
+            }
+        };
+        let rows =
+            GraphViewRepository::neighborhood_compound_nodes(&pool, &c.viewer, run.neighborhood_id)
+                .await
+                .expect("compound nodes");
+        both(
+            rows.into_iter().map(|r| (r.id, r.frame_id)).collect(),
+            "neighborhood_compound_nodes",
+        );
+        let rows =
+            GraphViewRepository::neighborhood_atomic_nodes(&pool, &c.viewer, run.neighborhood_id)
+                .await
+                .expect("atomic nodes");
+        both(
+            rows.into_iter().map(|r| (r.id, r.frame_id)).collect(),
+            "neighborhood_atomic_nodes",
+        );
+        let rows = GraphViewRepository::expand_cluster_nodes(
+            &pool,
+            &c.viewer,
+            run.cluster_id,
+            run.run_id,
+            &relationships,
+            10,
+        )
+        .await
+        .expect("expand");
+        both(
+            rows.into_iter().map(|r| (r.id, r.frame_id)).collect(),
+            "expand_cluster_nodes",
+        );
+        for limit in [None, Some(1)] {
+            let page = GraphViewRepository::cluster_overview(
+                &pool, &c.viewer, run.run_id, false, None, limit,
+            )
+            .await
+            .expect("overview");
+            assert_eq!(page.clusters.len(), 1, "arm {i}, limit {limit:?}");
+            assert_eq!(page.clusters[0].size, 2, "arm {i}, limit {limit:?}");
+            assert_eq!(
+                page.clusters[0].dominant_frame_id, want,
+                "arm {i}, cluster_overview, limit {limit:?}"
+            );
+            let shown = page.clusters[0].label.contains(&frames[0].to_string());
+            assert!(!shown, "arm {i}: {}", page.clusters[0].label);
+        }
+        let theme: Uuid =
+            sqlx::query_scalar("SELECT theme_id FROM graph_neighborhoods WHERE id = $1")
+                .bind(run.neighborhood_id)
+                .fetch_one(&pool)
+                .await
+                .expect("theme");
+        let rows =
+            GraphViewRepository::theme_neighborhoods(&pool, &c.viewer, run.run_id, theme, 10)
+                .await
+                .expect("theme neighbourhoods");
+        assert_eq!(rows.len(), 1, "arm {i}: theme_neighborhoods");
+        assert_eq!(
+            rows[0].dominant_frame_id, want,
+            "arm {i}, theme_neighborhoods"
+        );
+    }
+}
+
+// ── structural links ──
+
+type Link = (Uuid, Uuid, String, i64);
+
+async fn links(pool: &PgPool, c: &Cast, run: &Run, limit: i64) -> Vec<Link> {
+    GraphViewRepository::neighborhood_structural_edges(pool, &c.viewer, run.neighborhood_id, limit)
+        .await
+        .expect("neighborhood_structural_edges")
+        .into_iter()
+        .map(|l| (l.source, l.target, l.kind, l.atom_count))
+        .collect()
+}
+
+fn link(a: Uuid, b: Uuid, kind: &str, count: i64) -> Link {
+    (a.min(b), a.max(b), kind.to_string(), count)
+}
+
+/// A compound is linked through a parent only by edges the viewer can read, also
+/// when it reads the parent and both compounds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_structural_link_needs_readable_edges_to_the_parent(pool: PgPool) {
+    let c = cast(&pool, "ev-parent-edge").await;
+    let run = seed_run(&pool).await;
+    let mut compounds = Vec::new();
+    for name in ["a", "b", "c"] {
+        let compound = claim(&pool, &c, &format!("ev parent edge {name}")).await;
+        let atom = claim(&pool, &c, &format!("ev parent edge atom {name}")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        join_neighborhood(&pool, &run, atom).await;
+        compounds.push(compound);
+    }
+    let parent = claim(&pool, &c, "ev parent edge parent").await;
+    public_edge(&pool, parent, compounds[0], "decomposes_to").await;
+    mine(&pool, &c, parent, compounds[1], "decomposes_to").await;
+    hidden(&pool, &c, parent, compounds[2], "decomposes_to").await;
+    assert_eq!(
+        links(&pool, &c, &run, 100).await,
+        [link(compounds[0], compounds[1], "shared_ancestor", 1)]
+    );
+}
+
+/// Links of one count and kind are cut by id, so the same ones are always kept.
+#[sqlx::test(migrations = "../../migrations")]
+async fn structural_links_of_one_count_are_cut_by_id(pool: PgPool) {
+    let c = cast(&pool, "ev-ties").await;
+    let run = seed_run(&pool).await;
+    let parent = claim(&pool, &c, "ev ties parent").await;
+    let mut compounds = Vec::new();
+    for i in 0..12 {
+        let compound = claim(&pool, &c, &format!("ev ties compound {i}")).await;
+        let atom = claim(&pool, &c, &format!("ev ties atom {i}")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        public_edge(&pool, parent, compound, "decomposes_to").await;
+        join_neighborhood(&pool, &run, atom).await;
+        compounds.push(compound);
+    }
+    compounds.sort();
+    let mut want = Vec::new();
+    for (i, a) in compounds.iter().enumerate() {
+        for b in &compounds[i + 1..] {
+            want.push(link(*a, *b, "shared_ancestor", 1));
+        }
+    }
+    for limit in [7, 30, 66] {
+        assert_eq!(
+            links(&pool, &c, &run, limit as i64).await,
+            want[..limit],
+            "limit {limit}"
+        );
+    }
+}
+
+/// Links are cut at `limit`, highest count first, atoms before ancestors at the
+/// same count; each distinct common ancestor counts once however many edges
+/// store it. A compound or an ancestor the viewer cannot read makes no link, so
+/// it neither takes a place under the limit nor raises a count.
+#[sqlx::test(migrations = "../../migrations")]
+async fn structural_links_are_cut_by_count_over_readable_claims(pool: PgPool) {
+    let c = cast(&pool, "ev-links").await;
+    let run = seed_run(&pool).await;
+    // Compounds p, q, r, each with an atom of its own. p and q have two common
+    // readable parents, one of them stored twice, and one the viewer cannot
+    // read; q and r have one common parent, and share an atom.
+    let mut compounds = Vec::new();
+    let mut atoms = Vec::new();
+    for name in ["p", "q", "r"] {
+        let compound = claim(&pool, &c, &format!("ev links compound {name}")).await;
+        let atom = claim(&pool, &c, &format!("ev links atom {name}")).await;
+        public_edge(&pool, compound, atom, "decomposes_to").await;
+        join_neighborhood(&pool, &run, atom).await;
+        compounds.push(compound);
+        atoms.push(atom);
+    }
+    let [p, q, r] = compounds[..] else {
+        unreachable!("three compounds")
+    };
+    public_edge(&pool, r, atoms[1], "decomposes_to").await;
+    let private = seed_group_claim(
+        &pool,
+        c.stranger,
+        c.stranger_group,
+        "ev links hidden parent",
+    )
+    .await;
+    for (parent, children) in [
+        (claim(&pool, &c, "ev links parent 1").await, vec![p, q, q]),
+        (claim(&pool, &c, "ev links parent 2").await, vec![p, q]),
+        (claim(&pool, &c, "ev links parent 3").await, vec![q, r]),
+        (private, vec![p, q, r]),
+    ] {
+        for child in children {
+            public_edge(&pool, parent, child, "decomposes_to").await;
+        }
+    }
+    // A compound the viewer cannot read, over all three atoms and beside p.
+    let unread = seed_group_claim(&pool, c.stranger, c.stranger_group, "ev links hidden").await;
+    for atom in &atoms {
+        public_edge(&pool, unread, *atom, "decomposes_to").await;
+        public_edge(&pool, compounds[0], *atom, "decomposes_to").await;
+    }
+
+    let all = [
+        link(p, q, "shared_ancestor", 2),
+        link(p, r, "shared_atom", 2),
+        link(q, r, "shared_atom", 1),
+        link(p, q, "shared_atom", 1),
+        link(q, r, "shared_ancestor", 1),
+    ];
+    let mut want = all.to_vec();
+    want.sort_by(|a, b| (-a.3, &b.2, a.0, a.1).cmp(&(-b.3, &a.2, b.0, b.1)));
+    for limit in [1usize, 3, 5, 100] {
+        assert_eq!(
+            links(&pool, &c, &run, limit as i64).await,
+            want[..limit.min(want.len())],
+            "limit {limit}"
+        );
+    }
 }
 
 // ── neighborhood_compound_nodes ──

@@ -10,8 +10,10 @@ use crate::repos::group_membership::{Control, ControlVerb, GroupMembershipReposi
 use epigraph_core::edge::relationships::{
     canonical_relationship, is_symmetric_claim_relationship, relationship_spellings,
 };
+use sqlx::postgres::PgArguments;
 use sqlx::types::Json;
-use sqlx::PgPool;
+use sqlx::{Arguments, PgPool};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -163,6 +165,240 @@ pub const SHIFTED_TO_PAIR_REFUSAL: &str =
 /// common case, so the predicate is written NULL-first to short-circuit.
 pub const EDGE_IN_FORCE: &str = "(e.valid_to IS NULL OR e.valid_to > now())";
 
+/// The entity types whose rows carry a visibility and an owner group, with the
+/// table that holds them: `epigraph_node_tenancy`'s, and `trace`. An `agent`
+/// carries a scope instead ([`end_readable`]).
+const TENANTED_ENDS: [(&str, &str); 12] = [
+    ("claim", "claims"),
+    ("paper", "papers"),
+    ("evidence", "evidence"),
+    ("trace", "reasoning_traces"),
+    ("workflow", "workflows"),
+    ("frame", "frames"),
+    ("context", "contexts"),
+    ("perspective", "perspectives"),
+    ("community", "communities"),
+    ("experiment", "experiments"),
+    ("experiment_result", "experiment_results"),
+    ("analysis", "analyses"),
+];
+
+/// The other entity types whose ends have a rule ([`readable_rows`]).
+const OTHER_CHECKED_ENDS: [&str; 2] = ["agent", "event"];
+
+/// SQL: the viewer can read the entity `id` of type `ty` (both SQL
+/// expressions) at one end of an edge. It carries `{VISIBILITY:er}` markers, so
+/// pass the statement through [`crate::visibility::Viewer::splice`].
+///
+/// An `event` has no tenancy columns; its row policy alone decides (migration
+/// 538). An end of any other type is readable. One whose row is gone is not: on
+/// a stamped connection a row the policies hide and a missing row are the same
+/// thing.
+///
+/// Each arm is a scalar subquery, not an `EXISTS`: the planner may answer an
+/// `EXISTS` by hashing the whole table, which a read that stops at its `LIMIT`
+/// must not pay for. This one is always a primary-key probe, and `CASE` runs
+/// only the arm of the end's type.
+fn end_readable(id: &str, ty: &str) -> String {
+    let mut sql = format!("(CASE {ty}");
+    let tenanted = TENANTED_ENDS.iter().map(|(name, _)| *name);
+    for name in tenanted.chain(OTHER_CHECKED_ENDS) {
+        let Some(rows) = readable_rows(name) else {
+            continue;
+        };
+        sql.push_str(&format!(
+            " WHEN '{name}' THEN (SELECT true FROM {rows} \
+               WHERE er.id = {id} /* {{VISIBILITY:er}} */)"
+        ));
+    }
+    sql.push_str(" ELSE true END) IS TRUE");
+    sql
+}
+
+/// SQL: the rows `er` of entity type `ty` with the tenancy that decides who
+/// reads them, for a `FROM` whose `WHERE` carries `{VISIBILITY:er}`. `None` for
+/// a type whose every end is readable. The one statement of the rule:
+/// [`end_readable`] asks it for one id, [`with_readable_ends`] for a page of
+/// them.
+fn readable_rows(ty: &str) -> Option<String> {
+    if let Some((_, table)) = TENANTED_ENDS.iter().find(|(name, _)| *name == ty) {
+        return Some(format!("{table} er"));
+    }
+    match ty {
+        "agent" => Some(
+            "(SELECT a.id, a.scope_group_id AS owner_group_id, \
+                     CASE WHEN a.scope_group_id IS NULL THEN 'public' ELSE 'group' END \
+                         AS visibility \
+                FROM agents a) er"
+                .to_string(),
+        ),
+        "event" => Some(
+            "(SELECT v.id, 'public' AS visibility, NULL::uuid AS owner_group_id \
+                FROM events v) er"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// The rows among `rows` whose two ends `viewer` can both read, in their order:
+/// [`ends_readable`] for edges already in hand. It asks one statement per entity
+/// type among the ends, over the distinct ids, so the end a page of a node's
+/// edges has in common is looked up once.
+async fn with_readable_ends(
+    conn: &mut sqlx::PgConnection,
+    viewer: &crate::visibility::Viewer,
+    rows: Vec<EdgeRow>,
+) -> Result<Vec<EdgeRow>, DbError> {
+    let Some(groups) = viewer.group_bind() else {
+        return Ok(rows);
+    };
+    let mut ends: BTreeMap<&str, HashSet<Uuid>> = BTreeMap::new();
+    for row in &rows {
+        for (ty, id) in [
+            (&row.source_type, row.source_id),
+            (&row.target_type, row.target_id),
+        ] {
+            ends.entry(ty).or_default().insert(id);
+        }
+    }
+    // A type that is not a key here has no rule: its ends are readable.
+    let mut readable: HashMap<String, HashSet<Uuid>> = HashMap::new();
+    for (ty, ids) in ends {
+        let Some(from) = readable_rows(ty) else {
+            continue;
+        };
+        let ids: Vec<Uuid> = ids.into_iter().collect();
+        let sql = viewer.splice(
+            &format!(
+                "SELECT er.id FROM {from} \
+                 WHERE er.id = ANY($1::uuid[]) /* {{VISIBILITY:er}} */"
+            ),
+            2,
+        );
+        let found = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(&ids)
+            .bind(groups)
+            .fetch_all(&mut *conn)
+            .await?;
+        readable.insert(ty.to_string(), found.into_iter().collect());
+    }
+    let reads = |ty: &str, id: &Uuid| readable.get(ty).is_none_or(|ids| ids.contains(id));
+    Ok(rows
+        .into_iter()
+        .filter(|r| reads(&r.source_type, &r.source_id) && reads(&r.target_type, &r.target_id))
+        .collect())
+}
+
+/// The columns of an [`EdgeRow`], of `edges e`.
+const EDGE_ROW: &str = "e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                        e.relationship, e.properties, e.valid_from, e.valid_to";
+
+/// The first `limit` edges in `order` that match `filter` and that `viewer` can
+/// read with both of their ends.
+///
+/// `filter` and `order` are SQL over `edges e`; `order` must be total. `filter`
+/// binds `$1..`, and `args` gives those values, afresh for each statement.
+///
+/// The ends are checked on the rows the page reaches, not on every match. The
+/// first read takes a little more than `limit` rows, so that the database keeps
+/// only those while it sorts, and leaves out the ones with an unreadable end.
+/// Only when that leaves the page short, and there were more matches, a second
+/// statement walks them all in order until the page is full. So a page is short
+/// only when nothing more can be shown.
+async fn readable_page(
+    conn: &mut sqlx::PgConnection,
+    viewer: &crate::visibility::Viewer,
+    filter: &str,
+    order: &str,
+    args: impl Fn() -> Result<PgArguments, sqlx::error::BoxDynError>,
+    limit: i64,
+) -> Result<Vec<EdgeRow>, DbError> {
+    let args = |limit: i64| {
+        let mut args = args().map_err(sqlx::Error::Encode)?;
+        args.add(limit).map_err(sqlx::Error::Encode)?;
+        let next = args.len() + 1;
+        if let Some(g) = viewer.group_bind() {
+            args.add(g).map_err(sqlx::Error::Encode)?;
+        }
+        Ok::<_, sqlx::Error>((args, next))
+    };
+    let ends = ends_readable(viewer);
+    let first = if ends.is_empty() {
+        limit
+    } else {
+        limit.saturating_add(limit / 4).saturating_add(50)
+    };
+    let (bound, groups_at) = args(first)?;
+    let limit_at = groups_at - 1;
+    let sql = viewer.splice(
+        &format!(
+            "SELECT {EDGE_ROW} FROM edges e \
+             WHERE {filter} /* {{EDGE_VISIBILITY:e}} */ \
+             ORDER BY {order} LIMIT ${limit_at}"
+        ),
+        groups_at,
+    );
+    let rows = sqlx::query_as_with::<_, EdgeRow, _>(&sql, bound)
+        .fetch_all(&mut *conn)
+        .await?;
+    let wanted = usize::try_from(limit).unwrap_or(0);
+    let more = i64::try_from(rows.len()).is_ok_and(|n| n == first);
+    let mut page = with_readable_ends(&mut *conn, viewer, rows).await?;
+    if page.len() >= wanted || !more {
+        page.truncate(wanted);
+        return Ok(page);
+    }
+    // `OFFSET 0` keeps the sort inside, so the end checks run on the rows in
+    // order. It sorts only what the checks and the order read; the rest of the
+    // row is read for the page.
+    let (bound, _) = args(limit)?;
+    let sql = viewer.splice(
+        &format!(
+            "SELECT {EDGE_ROW} FROM ( \
+                 SELECT e.id FROM ( \
+                     SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                            e.valid_from, e.created_at \
+                     FROM edges e WHERE {filter} /* {{EDGE_VISIBILITY:e}} */ \
+                     ORDER BY {order} OFFSET 0 \
+                 ) e WHERE true{ends} ORDER BY {order} LIMIT ${limit_at} \
+             ) page JOIN edges e ON e.id = page.id ORDER BY {order}"
+        ),
+        groups_at,
+    );
+    Ok(sqlx::query_as_with::<_, EdgeRow, _>(&sql, bound)
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
+/// SQL, for `edges e`: `viewer` can read both of the edge's ends, in the form
+/// ` AND ...` to append to a `WHERE`. Together with `{EDGE_VISIBILITY:e}` it is
+/// the rule for showing an edge: the edge's own tenancy alone does not decide.
+/// Empty for an unrestricted or elevated viewer, whose markers filter nothing.
+fn ends_readable(viewer: &crate::visibility::Viewer) -> String {
+    if viewer.group_bind().is_none() {
+        return String::new();
+    }
+    format!(
+        " AND {} AND {}",
+        end_readable("e.source_id", "e.source_type"),
+        end_readable("e.target_id", "e.target_type")
+    )
+}
+
+/// [`ends_readable`] for the edges of a node the statement already checks by
+/// itself: only the end that is not `node` (a SQL expression) is probed.
+pub(crate) fn other_end_readable(viewer: &crate::visibility::Viewer, node: &str) -> String {
+    if viewer.group_bind().is_none() {
+        return String::new();
+    }
+    format!(
+        " AND (e.source_id = {node} OR {}) AND (e.target_id = {node} OR {})",
+        end_readable("e.source_id", "e.source_type"),
+        end_readable("e.target_id", "e.target_type")
+    )
+}
+
 /// [`EDGE_IN_FORCE`] for queries that select from `edges` without an alias.
 ///
 /// Kept as a separate constant rather than a format arg so both spellings are
@@ -282,7 +518,7 @@ pub struct AuthoredWriteTelemetry {
 }
 
 /// A row from the edges table
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct EdgeRow {
     pub id: Uuid,
     pub source_id: Uuid,
@@ -344,6 +580,19 @@ impl IncidentEdges<'_> {
                  AND ($3::text[] IS NULL OR e.relationship = ANY($3::text[]))"
             }
         }
+    }
+
+    /// [`ends_readable`] for these edges. The node's own end is `$1` / `$2`, so
+    /// it is probed once for the whole read and not once per edge.
+    fn ends_readable(&self, viewer: &crate::visibility::Viewer) -> String {
+        if viewer.group_bind().is_none() {
+            return String::new();
+        }
+        let other = match self.end {
+            EdgeEnd::Source => end_readable("e.target_id", "e.target_type"),
+            EdgeEnd::Target => end_readable("e.source_id", "e.source_type"),
+        };
+        format!(" AND {} AND {other}", end_readable("$1", "$2"))
     }
 }
 
@@ -2992,8 +3241,8 @@ impl EdgeRepository {
             .collect())
     }
 
-    /// At most `limit` of the edges `of` names that this viewer can see, newest
-    /// first. The bounded form of [`Self::get_by_source`] /
+    /// At most `limit` of the edges `of` names that this viewer can see, with
+    /// both of their ends, newest first. The bounded form of [`Self::get_by_source`] /
     /// [`Self::get_by_target`], for a read whose node may be a hub: the filters
     /// and the cut run in SQL, so no more than `limit` rows leave the database
     /// whatever the node's degree. Ask for one more than is served to learn
@@ -3005,67 +3254,40 @@ impl EdgeRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer))]
-    pub async fn incident_page<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    #[instrument(skip(conn, viewer))]
+    pub async fn incident_page(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         of: &IncidentEdges<'_>,
         in_force_at: Option<chrono::DateTime<chrono::Utc>>,
         limit: i64,
     ) -> Result<Vec<EdgeRow>, DbError> {
-        type Row = (
-            Uuid,
-            Uuid,
-            String,
-            Uuid,
-            String,
-            String,
-            serde_json::Value,
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<chrono::DateTime<chrono::Utc>>,
+        let spellings = of.relationship.map(relationship_spellings);
+        let args = || {
+            let mut args = PgArguments::default();
+            args.add(of.node_id)?;
+            args.add(of.node_type)?;
+            args.add(&spellings)?;
+            args.add(in_force_at)?;
+            Ok(args)
+        };
+        let filter = format!(
+            "{} AND ($4::timestamptz IS NULL OR e.valid_to IS NULL OR e.valid_to > $4)",
+            of.filter_sql()
         );
-        let sql = viewer.splice(
-            &format!(
-                "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                        e.relationship, e.properties, e.valid_from, e.valid_to \
-                 FROM edges e \
-                 WHERE {} \
-                   AND ($4::timestamptz IS NULL OR e.valid_to IS NULL OR e.valid_to > $4) \
-                   /* {{EDGE_VISIBILITY:e}} */ \
-                 ORDER BY e.created_at DESC, e.id \
-                 LIMIT $5",
-                of.filter_sql()
-            ),
-            6,
-        );
-        let mut q = sqlx::query_as::<_, Row>(&sql)
-            .bind(of.node_id)
-            .bind(of.node_type)
-            .bind(of.relationship.map(relationship_spellings))
-            .bind(in_force_at)
-            .bind(limit);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_all(executor)
-            .await?
-            .into_iter()
-            .map(|row| EdgeRow {
-                id: row.0,
-                source_id: row.1,
-                source_type: row.2,
-                target_id: row.3,
-                target_type: row.4,
-                relationship: row.5,
-                properties: row.6,
-                valid_from: row.7,
-                valid_to: row.8,
-            })
-            .collect())
+        readable_page(
+            conn,
+            viewer,
+            &filter,
+            "e.created_at DESC, e.id",
+            args,
+            limit,
+        )
+        .await
     }
 
-    /// How many of the edges `of` names that this viewer can see are retired
-    /// at `now`: what [`Self::incident_page`] leaves out with
+    /// How many of the edges `of` names that this viewer can see, with both of
+    /// their ends, are retired at `now`: what [`Self::incident_page`] leaves out with
     /// `in_force_at: Some(now)`.
     ///
     /// # Errors
@@ -3080,8 +3302,9 @@ impl EdgeRepository {
         let sql = viewer.splice(
             &format!(
                 "SELECT count(*) FROM edges e \
-                 WHERE {} AND e.valid_to <= $4 /* {{EDGE_VISIBILITY:e}} */",
-                of.filter_sql()
+                 WHERE {} AND e.valid_to <= $4 /* {{EDGE_VISIBILITY:e}} */{}",
+                of.filter_sql(),
+                of.ends_readable(viewer)
             ),
             5,
         );
@@ -3109,8 +3332,8 @@ impl EdgeRepository {
     /// table. Normally one type; more than one only if two tables share a UUID,
     /// and then the caller reads each.
     ///
-    /// Filtered by the co-owner-aware edge predicate, so it reveals a type only
-    /// through an edge the viewer could already read.
+    /// Filtered by the co-owner-aware edge predicate and by both ends, so it
+    /// reveals a type only through an edge the viewer could already read.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -3120,14 +3343,33 @@ impl EdgeRepository {
         viewer: &crate::visibility::Viewer,
         node_id: Uuid,
     ) -> Result<Vec<String>, DbError> {
+        // A viewer that no read narrows is not asked about the ends.
+        let end = |id: &str, ty: &str| match viewer.group_bind() {
+            Some(_) => end_readable(id, ty),
+            None => "true".to_string(),
+        };
+        // The node's own end is asked once per type, and the other end until one
+        // edge of that type passes: a hub's edges are not all checked.
+        let side = |near: &str, far: &str| {
+            format!(
+                "SELECT types.t FROM ( \
+                     SELECT DISTINCT e.{near}_type AS t FROM edges e \
+                     WHERE e.{near}_id = $1 /* {{EDGE_VISIBILITY:e}} */ \
+                 ) types \
+                 WHERE (SELECT true FROM edges e \
+                         WHERE e.{near}_id = $1 AND e.{near}_type = types.t \
+                           /* {{EDGE_VISIBILITY:e}} */ AND {} \
+                         LIMIT 1)",
+                end(&format!("e.{far}_id"), &format!("e.{far}_type"))
+            )
+        };
         let sql = viewer.splice(
-            "SELECT t FROM ( \
-                 SELECT e.source_type AS t FROM edges e \
-                 WHERE e.source_id = $1 /* {EDGE_VISIBILITY:e} */ \
-                 UNION \
-                 SELECT e.target_type AS t FROM edges e \
-                 WHERE e.target_id = $1 /* {EDGE_VISIBILITY:e} */ \
-             ) types ORDER BY t",
+            &format!(
+                "SELECT t FROM ({} UNION {}) node WHERE {} ORDER BY t",
+                side("source", "target"),
+                side("target", "source"),
+                end("$1", "node.t")
+            ),
             2,
         );
         let mut q = sqlx::query_scalar::<_, String>(&sql).bind(node_id);
@@ -3560,79 +3802,78 @@ impl EdgeRepository {
     }
 
     /// Can `viewer` READ the edge `id`? The edge-visibility predicate (the
-    /// owner / co-owner intersection, `Viewer::edge_predicate_fragment`), spliced.
-    ///
-    /// The caller-read gate for MCP `patch_edge` / `delete_edge`. Their writes
-    /// run under the server agent's stamp, so without this a caller that cannot
-    /// read an edge (one touching another group's private claim) could still
-    /// retire or relabel it by naming its id, as long as the server agent could
-    /// write it (batch H-a review, atomicity-authz). Run it on the same
-    /// transaction as the write.
+    /// owner / co-owner intersection, `Viewer::edge_predicate_fragment`),
+    /// spliced, and both of the edge's ends: an edge onto a node the viewer
+    /// cannot read is not readable, whatever tenancy the edge row carries.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer))]
-    pub async fn visible_to<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn visible_to(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        Ok(Self::get_visible(conn, viewer, id).await?.is_some())
+    }
+
+    /// May `viewer` name the edge `id` in a change? Yes when it can read the
+    /// edge ([`Self::visible_to`]). Yes also when the edge itself is readable
+    /// and `viewer` writes for its owner or co-owner: an owner ends or relabels
+    /// its own edge also after an end is gone or no longer readable to it, and
+    /// both cases answer alike.
+    ///
+    /// The caller gate for MCP `patch_edge` / `delete_edge`. Their writes run
+    /// under the write identity's stamp, so this asks the CALLER's viewer, for
+    /// ownership too: an edge only the server's agent could write stays "not
+    /// found" to a caller who cannot read it (batch H-a review,
+    /// atomicity-authz). Run it on the same transaction as the write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn may_be_changed_by(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         id: Uuid,
     ) -> Result<bool, DbError> {
         let sql = viewer.splice(
-            "SELECT EXISTS (SELECT 1 FROM edges e WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */)",
-            2,
+            "SELECT EXISTS (SELECT 1 FROM edges e \
+                            WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */ \
+                              AND (e.owner_group_id = ANY ($2::uuid[]) \
+                                   OR e.co_owner_group_id = ANY ($2::uuid[])))",
+            3,
         );
-        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
+        let mut q = sqlx::query_scalar::<_, bool>(&sql)
+            .bind(id)
+            .bind(viewer.writable_groups());
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_one(executor).await?)
+        Ok(q.fetch_one(&mut *conn).await? || Self::visible_to(conn, viewer, id).await?)
     }
 
     /// The edge `id` as `viewer` reads it, retired or in force; `None` when no
-    /// edge has this id and when the viewer cannot read the one that does. The
-    /// predicate is [`Self::visible_to`]'s.
+    /// edge has this id and when the viewer cannot read the one that does, or
+    /// one of its ends.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer))]
-    pub async fn get_visible<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    #[instrument(skip(conn, viewer))]
+    pub async fn get_visible(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         id: Uuid,
     ) -> Result<Option<EdgeRow>, DbError> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            id: Uuid,
-            source_id: Uuid,
-            source_type: String,
-            target_id: Uuid,
-            target_type: String,
-            relationship: String,
-            properties: serde_json::Value,
-            valid_from: Option<chrono::DateTime<chrono::Utc>>,
-            valid_to: Option<chrono::DateTime<chrono::Utc>>,
-        }
         let sql = viewer.splice(
-            "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                    e.relationship, e.properties, e.valid_from, e.valid_to \
-             FROM edges e WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */",
+            &format!("SELECT {EDGE_ROW} FROM edges e WHERE e.id = $1 /* {{EDGE_VISIBILITY:e}} */"),
             2,
         );
-        let mut q = sqlx::query_as::<_, Row>(&sql).bind(id);
+        let mut q = sqlx::query_as::<_, EdgeRow>(&sql).bind(id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_optional(executor).await?.map(|row| EdgeRow {
-            id: row.id,
-            source_id: row.source_id,
-            source_type: row.source_type,
-            target_id: row.target_id,
-            target_type: row.target_type,
-            relationship: row.relationship,
-            properties: row.properties,
-            valid_from: row.valid_from,
-            valid_to: row.valid_to,
-        }))
+        let row = q.fetch_all(&mut *conn).await?;
+        Ok(with_readable_ends(conn, viewer, row).await?.pop())
     }
 
     /// The in-force claim-to-claim edges `viewer` can read, as
@@ -3936,8 +4177,11 @@ impl EdgeRepository {
         id: Uuid,
     ) -> Result<Option<EdgeRefusal>, DbError> {
         let sql = viewer.splice(
-            "SELECT e.owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid \
-               FROM edges e WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */",
+            &format!(
+                "SELECT e.owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid \
+                   FROM edges e WHERE e.id = $1 /* {{EDGE_VISIBILITY:e}} */{}",
+                ends_readable(viewer)
+            ),
             2,
         );
         let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
@@ -4445,7 +4689,8 @@ impl EdgeRepository {
     /// Each parameter is optional; null parameters are skipped via the
     /// `($N::T IS NULL OR column = $N)` pattern, so callers can pass any
     /// combination of source/target/relationship/type filters and the result
-    /// is the intersection. Ordered by `valid_from DESC NULLS LAST, id`
+    /// is the intersection. An edge is returned only when `viewer` can read the
+    /// edge and both of its ends. Ordered by `valid_from DESC NULLS LAST, id`
     /// for stable pagination.
     ///
     /// This replaces the legacy first-non-null filter cascade in
@@ -4454,10 +4699,10 @@ impl EdgeRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer))]
+    #[instrument(skip(conn, viewer))]
     #[allow(clippy::too_many_arguments)]
-    pub async fn list_filtered<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn list_filtered(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         source_id: Option<Uuid>,
         target_id: Option<Uuid>,
@@ -4466,116 +4711,57 @@ impl EdgeRepository {
         target_type: Option<&str>,
         limit: i64,
     ) -> Result<Vec<EdgeRow>, DbError> {
-        // MACRO SITE — the static transcription of
-        // `Viewer::edge_predicate_fragment` (PR-13). This site carried no
-        // PR-13 comment before, which is exactly why it is called out now: an
-        // implementer converting the marked sites by grep would have converted
-        // six of the eleven `edges` reads in this file and left five reading on
-        // `owner_group_id` alone.
-        //
         // A relationship filter matches every stored spelling of a case-folded
         // relationship (`relationship_spellings`), so `?relationship=SUPPORTS`
         // and `?relationship=supports` return the same rows, legacy upper-case
         // ones included.
         let spellings = relationship.map(relationship_spellings);
-        let rows = sqlx::query!(
-            r#"
-            SELECT id, source_id, source_type, target_id, target_type, relationship, properties, valid_from, valid_to
-            FROM edges
-            WHERE ($1::uuid IS NULL OR source_id = $1)
-              AND ($2::uuid IS NULL OR target_id = $2)
-              AND ($3::text[] IS NULL OR relationship = ANY($3::text[]))
-              AND ($4::text IS NULL OR source_type = $4)
-              AND ($5::text IS NULL OR target_type = $5)
-              AND ($7::bool OR visibility = 'public'
-                   OR (owner_group_id = ANY($8::uuid[])
-                       AND (co_owner_group_id IS NULL
-                            OR co_owner_group_id = ANY($8::uuid[]))))
-            ORDER BY valid_from DESC NULLS LAST, id
-            LIMIT $6
-            "#,
-            source_id,
-            target_id,
-            spellings.as_deref(),
-            source_type,
-            target_type,
+        let args = || {
+            let mut args = PgArguments::default();
+            args.add(source_id)?;
+            args.add(target_id)?;
+            args.add(&spellings)?;
+            args.add(source_type)?;
+            args.add(target_type)?;
+            Ok(args)
+        };
+        readable_page(
+            conn,
+            viewer,
+            "($1::uuid IS NULL OR e.source_id = $1) \
+             AND ($2::uuid IS NULL OR e.target_id = $2) \
+             AND ($3::text[] IS NULL OR e.relationship = ANY($3::text[])) \
+             AND ($4::text IS NULL OR e.source_type = $4) \
+             AND ($5::text IS NULL OR e.target_type = $5)",
+            "e.valid_from DESC NULLS LAST, e.id",
+            args,
             limit,
-            viewer.bypass_bind(),
-            viewer.group_bind().unwrap_or(&[]),
         )
-        .fetch_all(executor)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| EdgeRow {
-                id: row.id,
-                source_id: row.source_id,
-                source_type: row.source_type,
-                target_id: row.target_id,
-                target_type: row.target_type,
-                relationship: row.relationship,
-                properties: row.properties,
-                valid_from: row.valid_from,
-                valid_to: row.valid_to,
-            })
-            .collect())
+        .await
     }
 
     /// The newest `limit` edges in force ([`EDGE_IN_FORCE`]) that `viewer` can
-    /// read. The graph views built on it (`GET /api/v1/graph/edges` and
+    /// read, with both of their ends. The graph views built on it (`GET /api/v1/graph/edges` and
     /// `/graph/full`) report no `valid_to`, so a retired edge must not reach
     /// them.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer))]
-    pub async fn list_all<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    #[instrument(skip(conn, viewer))]
+    pub async fn list_all(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         limit: i64,
     ) -> Result<Vec<EdgeRow>, DbError> {
-        // MACRO SITE — static bypass-bool spelling; `sqlx::query!` cannot be
-        // spliced. This is the STATIC TRANSCRIPTION of
-        // `Viewer::edge_predicate_fragment` (PR-13): the co-ownership
-        // INTERSECTION, not the plain predicate. Same arity and the SAME two
-        // binds as before — `co_owner_group_id` (migration 072) reads the group
-        // array a second time. A cross-group edge is visible only to a
-        // principal in BOTH groups; `co_owner_group_id IS NULL` is the
-        // single-owner case and short-circuits.
-        let rows = sqlx::query!(
-            r#"
-            SELECT id, source_id, source_type, target_id, target_type, relationship, properties, valid_from, valid_to
-            FROM edges
-            WHERE ($2::bool OR visibility = 'public'
-                   OR (owner_group_id = ANY($3::uuid[])
-                       AND (co_owner_group_id IS NULL
-                            OR co_owner_group_id = ANY($3::uuid[]))))
-              AND (valid_to IS NULL OR valid_to > now())
-            ORDER BY created_at DESC
-            LIMIT $1
-            "#,
+        readable_page(
+            conn,
+            viewer,
+            EDGE_IN_FORCE,
+            "e.created_at DESC, e.id",
+            || Ok(PgArguments::default()),
             limit,
-            viewer.bypass_bind(),
-            viewer.group_bind().unwrap_or(&[]),
         )
-        .fetch_all(executor)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| EdgeRow {
-                id: row.id,
-                source_id: row.source_id,
-                source_type: row.source_type,
-                target_id: row.target_id,
-                target_type: row.target_type,
-                relationship: row.relationship,
-                properties: row.properties,
-                valid_from: row.valid_from,
-                valid_to: row.valid_to,
-            })
-            .collect())
+        .await
     }
 
     /// Patch an edge's lifecycle fields.

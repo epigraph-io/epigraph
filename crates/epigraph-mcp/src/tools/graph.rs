@@ -84,7 +84,7 @@ pub async fn get_neighborhood(
             let wanted = limit + 1 - rows.len() as i64;
             if wanted > 0 {
                 rows.extend(
-                    EdgeRepository::incident_page(&mut *read, viewer, &of, in_force_at, wanted)
+                    EdgeRepository::incident_page(&mut read, viewer, &of, in_force_at, wanted)
                         .await
                         .map_err(internal_error)?,
                 );
@@ -300,7 +300,7 @@ pub async fn traverse(
                     relationship: params.relationship.as_deref(),
                 };
                 let mut outgoing = EdgeRepository::incident_page(
-                    &mut *read,
+                    &mut read,
                     viewer,
                     &of,
                     None,

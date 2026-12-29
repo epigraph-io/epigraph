@@ -40,9 +40,11 @@
 //! caller over HTTP, the server's own agent on stdio; batch H-b D1, via
 //! `claim_helper::begin_author_stamped_tx`), with their events on the same
 //! transaction. READ authority is the CALLER's: before either write, the edge is
-//! read through the caller's viewer on that transaction
-//! (`EdgeRepository::visible_to`), and an edge the caller cannot see is
-//! reported as "not found" with nothing written. Before that gate (batch H-a
+//! looked up through the caller's viewer on that transaction
+//! (`EdgeRepository::may_be_changed_by`), and an edge the caller cannot see is
+//! reported as "not found" with nothing written. A caller who writes for the
+//! edge's owner may end or relabel it also when an end is gone or no longer
+//! readable to it, as over HTTP; the two answer alike. Before that gate (batch H-a
 //! review) neither tool took a viewer, so any `claims:write` caller could
 //! retire or relabel an edge touching a server-group-private claim it could not
 //! read.
@@ -193,13 +195,13 @@ async fn refuse_or_map(
     }
 }
 
-/// The caller-read gate both tools apply, on the write transaction.
-async fn require_visible_edge(
+/// The gate both tools apply for the caller, on the write transaction.
+async fn require_edge_for_change(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     edge_id: uuid::Uuid,
 ) -> Result<(), McpError> {
-    if EdgeRepository::visible_to(&mut *conn, viewer, edge_id)
+    if EdgeRepository::may_be_changed_by(&mut *conn, viewer, edge_id)
         .await
         .map_err(internal_error)?
     {
@@ -264,7 +266,7 @@ pub async fn do_patch_edge(
     let actor = server.write_identity(auth, viewer).await?;
     let actor_id = actor.agent_id();
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, "patch_edge").await?;
-    require_visible_edge(&mut tx, viewer, edge_id).await?;
+    require_edge_for_change(&mut tx, viewer, edge_id).await?;
     // The transaction's `now()`: `"now"` resolves to it, and `retired` below
     // is judged on it, so a `"now"` retirement is retired by the same clock
     // that reads it (an application-clock instant ahead of the database's
@@ -373,7 +375,7 @@ pub async fn do_delete_edge(
     let actor = server.write_identity(auth, viewer).await?;
     let actor_id = actor.agent_id();
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, "delete_edge").await?;
-    require_visible_edge(&mut tx, viewer, edge_id).await?;
+    require_edge_for_change(&mut tx, viewer, edge_id).await?;
 
     // `EdgeRepository::delete` reports absence as `Ok(false)`, not
     // `DbError::NotFound`, so the 404-equivalent is raised here. Returning

@@ -526,3 +526,104 @@ async fn neighborhoods_expand_compound_populates_structural_edges(pool: PgPool) 
         "C and D share exactly one common decomposes_to ancestor"
     );
 }
+
+/// Compounds under one parent are all linked to each other. The answer holds at
+/// most `MAX_STRUCTURAL_EDGES` such links and says when it was cut.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhoods_expand_compound_bounds_its_structural_edges(pool: PgPool) {
+    let url = fixture::database_url_for(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "structural-bound").await;
+    let run: Uuid = sqlx::query_scalar(
+        "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded) \
+         VALUES (gen_random_uuid(), 0, FALSE) RETURNING run_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let theme: Uuid = sqlx::query_scalar(
+        "INSERT INTO claim_themes (id, label) VALUES (gen_random_uuid(), 'bound') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (addr, _shutdown) = common::spawn_app(&url).await;
+
+    // Siblings under one parent make a pair each: 100 make 4950, which fit; with
+    // 45 + 3 + 1 + 1 more there are exactly as many as fit; 101 make 5050,
+    // which do not.
+    for (families, links, cut) in [
+        (vec![100], 4950, false),
+        (vec![100, 10, 3, 2, 2], 5000, false),
+        (vec![101], 5000, true),
+    ] {
+        let siblings: usize = families.iter().sum();
+        let near: Uuid = sqlx::query_scalar(
+            "INSERT INTO graph_neighborhoods (id, run_id, theme_id, label, size) \
+             VALUES (gen_random_uuid(), $1, $2, 'bound', 1) RETURNING id",
+        )
+        .bind(run)
+        .bind(theme)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut parents = Vec::new();
+        for (p, size) in families.iter().enumerate() {
+            let name = format!("bound parent {siblings}/{p}");
+            let parent = fixture::seed_public_claim(&pool, agent, &name).await;
+            parents.extend(vec![parent; *size]);
+        }
+        let (mut from, mut to) = (Vec::new(), Vec::new());
+        let mut atoms = Vec::new();
+        for (i, parent) in parents.into_iter().enumerate() {
+            let name = format!("bound {siblings}/{i}");
+            let compound = fixture::seed_public_claim(&pool, agent, &name).await;
+            let atom = fixture::seed_public_claim(&pool, agent, &format!("{name} atom")).await;
+            from.extend([parent, compound]);
+            to.extend([compound, atom]);
+            atoms.push(atom);
+        }
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             SELECT s, 'claim', t, 'claim', 'decomposes_to' \
+               FROM unnest($1::uuid[], $2::uuid[]) AS x(s, t)",
+        )
+        .bind(&from)
+        .bind(&to)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id) \
+             SELECT $1, a, $2 FROM unnest($3::uuid[]) a",
+        )
+        .bind(run)
+        .bind(near)
+        .bind(&atoms)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let resp = reqwest::Client::new()
+            .get(format!(
+                "http://{addr}/api/v1/graph/neighborhoods/{near}/expand?mode=compound"
+            ))
+            .header(
+                "Authorization",
+                format!("Bearer {}", common::test_bearer_token()),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["nodes"].as_array().unwrap().len(), siblings);
+        assert_eq!(
+            (
+                body["structural_edges"].as_array().unwrap().len(),
+                body["truncated"].as_bool().unwrap()
+            ),
+            (links, cut),
+            "{families:?} siblings"
+        );
+    }
+}
