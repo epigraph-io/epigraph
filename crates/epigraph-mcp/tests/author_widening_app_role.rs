@@ -1166,6 +1166,100 @@ async fn a_document_linked_with_any_kind_of_row_outside_stays(pool: PgPool) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Somebody else's document that asserts the same claim is neither moved nor listed when
+/// the claim is taken back: not one that their own act published, nor one that their
+/// own act shared with the same team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_groups_document_on_the_same_claim_is_left_alone(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let (other, _) = fixture::seed_human_operator(&pool, "awr-other").await;
+    fixture::verb_team_group_add(&pool, p.team, other, "writer").await;
+    let theirs = fixture::verb_team_group(&pool, "another team", other).await;
+    let author = ("Sunniva Harcastle", None);
+    for shared in [false, true] {
+        let (ours_tag, theirs_tag) = (format!("ours-{shared}"), format!("theirs-{shared}"));
+        if shared {
+            for (who, tag) in [(p.admin, &ours_tag), (other, &theirs_tag)] {
+                ingest(&pool, &server, who, tag, author, VisibilityChoice::Private).await;
+                share(&pool, &server, who, tag, p.team).await;
+            }
+        } else {
+            for (who, tag, group) in [(p.admin, &ours_tag, p.team), (other, &theirs_tag, theirs)] {
+                let team = VisibilityChoice::Team(Some(group));
+                ingest(&pool, &server, who, tag, author, team).await;
+                publicize(&pool, &server, who, tag, false).await;
+            }
+        }
+        let ids = all_of(&pool, &ours_tag).await;
+        let paper = document(&pool, &ours_tag).await.0;
+        let before = document(&pool, &theirs_tag).await;
+        let opened: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE event_type = 'paper.widened' \
+                AND details -> 'papers_widened' @> jsonb_build_array($1::text)",
+        )
+        .bind(before.0.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("acts");
+        assert_eq!(opened, 1, "PRECONDITION: an act opened theirs too");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             SELECT $1, 'paper', c, 'claim', 'asserts' FROM unnest($2::uuid[]) c",
+        )
+        .bind(before.0)
+        .bind(&ids)
+        .execute(&pool)
+        .await
+        .expect("their document asserts them too");
+        let to = if shared { "private" } else { "group" };
+        let done = narrow_to(&pool, &server, p.admin, ids, to, None)
+            .await
+            .expect("take back");
+        assert_eq!(
+            done["documents"],
+            serde_json::json!([{"paper_id": paper, "outcome": "returned"}]),
+            "{shared}: {done}"
+        );
+        assert_eq!(document(&pool, &theirs_tag).await, before, "{shared}");
+    }
+}
+
+/// An author listed on the document only, credited on none of its claims, is hidden when the
+/// document goes back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_listed_only_on_a_returned_document_is_hidden(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let name = "Leocadia Thistlemoor";
+    let team = VisibilityChoice::Team(Some(p.team));
+    let node = ingest(&pool, &server, p.admin, "listed", (name, None), team).await;
+    let credits = "DELETE FROM edges WHERE (source_id = $1 AND target_type = 'claim') \
+                                        OR (target_id = $1 AND source_type = 'claim')";
+    sqlx::query(credits)
+        .bind(node)
+        .execute(&pool)
+        .await
+        .expect("credited on no claim");
+    publicize(&pool, &server, p.admin, "listed", false).await;
+    let (paper, ..) = document(&pool, "listed").await;
+    assert_eq!(edges_at(&pool, node).await.len(), 1, "PRECONDITION");
+    assert_eq!(find(&pool, &server, p.stranger, name).await, vec![node]);
+    let ids = all_of(&pool, "listed").await;
+    let done = narrow(&pool, &server, p.admin, ids, None).await;
+    assert_eq!(
+        done["documents"],
+        serde_json::json!([{"paper_id": paper, "outcome": "returned"}]),
+        "{done}"
+    );
+    assert_eq!(
+        done["authors"],
+        serde_json::json!([{"agent_id": node, "outcome": "hidden", "display_name": name}]),
+        "{done}"
+    );
+    assert!(find(&pool, &server, p.stranger, name).await.is_empty());
+}
+
 /// Which act published a document is read from the audit log, and an
 /// application session cannot write such a row.
 #[sqlx::test(migrations = "../../migrations")]
