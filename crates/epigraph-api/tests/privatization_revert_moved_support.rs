@@ -161,3 +161,65 @@ async fn a_plan_over_a_supporter_and_its_revert(pool: PgPool) {
         replay(&pool).await;
     }
 }
+
+/// A plan over the successor itself, which stands between its supporter and a
+/// claim it supports. Private, it still counts its public supporter (0.668). The
+/// claim it supports shows 1 - (1 - 0.56 * 0.336) / 2 = 0.59408 before the plan
+/// and after the revert.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_over_a_successor_and_its_revert(pool: PgPool) {
+    const PASSED_ON: f64 = 0.594_08;
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let supporter = believed(&pool, agent, "the supporter").await;
+    let old = viewer_fixture::seed_public_claim(&pool, agent, "superseded").await;
+    let next = viewer_fixture::seed_public_claim(&pool, agent, "supported by it").await;
+    for (from, to) in [(supporter, old), (old, next)] {
+        assert_eq!(
+            link(&pool, agent, from, to, "supports").await,
+            EdgeFactorOutcome::Wired
+        );
+    }
+    let (new, _) = ClaimRepository::supersede(
+        &pool,
+        epigraph_core::ClaimId::from_uuid(old),
+        "superseded, restated",
+        epigraph_core::TruthValue::clamped(0.5),
+        "restated",
+        SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede");
+    let (_held, bypass) = viewer_fixture::bypass(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let report =
+        epigraph_engine::retraction_cascade::cascade_after_supersede(&mut conn, &bypass, old, new)
+            .await;
+    drop(conn);
+    assert!(report.errors.is_empty(), "{report:?}");
+    expect(&pool, new, SUPPORTED, "superseded").await;
+    expect(&pool, next, PASSED_ON, "superseded").await;
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[new]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    assert_eq!(fx::tenancy(&pool, new).await.0, "group", "PREMISE");
+    for when in ["private", "private, after the replay"] {
+        expect(&pool, new, SUPPORTED, when).await;
+        replay(&pool).await;
+    }
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    fx::run_revert(
+        &scoped,
+        &fx::revert_job(plan, world.actor, &correlation),
+        100,
+    )
+    .await
+    .expect("revert");
+    for when in ["after the revert", "after the replay"] {
+        expect(&pool, new, SUPPORTED, when).await;
+        expect(&pool, next, PASSED_ON, when).await;
+        replay(&pool).await;
+    }
+}

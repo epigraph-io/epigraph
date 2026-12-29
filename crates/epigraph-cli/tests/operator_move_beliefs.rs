@@ -470,6 +470,79 @@ async fn support_that_moved_follows(w: &World, act: Move) {
     expect(w, new, supported, "after the second replay").await;
 }
 
+/// The successor itself moves, between the supporter it counts and a claim it
+/// supports. Restricted, its readers may still read the public supporter, so it
+/// keeps 0.668; regrouped, they may not, and it has nothing. The claim it
+/// supports loses it either way. The reversal gives the successor its number
+/// back.
+async fn a_successor_that_moves(w: &World, act: Move) {
+    let public = act == Move::Restrict;
+    let seed = |name: &'static str| async move {
+        if public {
+            fixture::seed_public_claim(&w.pool, w.operator, name).await
+        } else {
+            fixture::seed_group_claim(&w.pool, w.operator, w.home, name).await
+        }
+    };
+    let supporter = claim(w, "supporter of what is superseded", public).await;
+    let (old, next) = (seed("superseded").await, seed("supported by it").await);
+    derive(w, supporter, old).await;
+    derive(w, old, next).await;
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let (new, _) = epigraph_db::ClaimRepository::supersede(
+        &w.pool,
+        epigraph_core::ClaimId::from_uuid(old),
+        "superseded, restated",
+        epigraph_core::TruthValue::clamped(0.5),
+        "restated",
+        epigraph_db::SupersedeActor::new(w.operator, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede");
+    let cascade = || async {
+        let mut conn = w.pool.acquire().await.expect("acquire");
+        let report = epigraph_engine::retraction_cascade::cascade_after_supersede(
+            &mut conn, &bypass, old, new,
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
+    let supported = 1.0 - (1.0 - PASSED_ON * OWN) / 2.0;
+    let passed_on = 1.0 - (1.0 - PASSED_ON * PASSED_ON * OWN) / 2.0;
+    let away = if public { supported } else { 0.5 };
+    cascade().await;
+    expect(w, new, supported, "superseded").await;
+    expect(w, next, passed_on, "superseded").await;
+
+    let manifest = apply(w, act, &[new], 500).await;
+    for when in ["moved", "after a replay"] {
+        expect(w, new, away, when).await;
+        expect(w, next, 0.5, when).await;
+        replay(w).await;
+    }
+    reverse(w, act, &manifest, &[new]).await;
+    for when in ["back", "back, after a replay"] {
+        expect(w, new, supported, when).await;
+        // Public again, it passes its support on: 0.59408.
+        if public {
+            expect(w, next, passed_on, when).await;
+        }
+        // The supersession's own cascade, run once more, changes nothing.
+        cascade().await;
+        replay(w).await;
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_successor_is_restricted_and_comes_back(pool: PgPool) {
+    a_successor_that_moves(&world(pool).await, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_successor_is_regrouped_and_comes_back(pool: PgPool) {
+    a_successor_that_moves(&world(pool).await, Move::Regroup).await;
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_restriction_and_its_reversal_reach_a_successors_moved_support(pool: PgPool) {
     support_that_moved_follows(&world(pool).await, Move::Restrict).await;
