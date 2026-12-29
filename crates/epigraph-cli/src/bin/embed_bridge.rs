@@ -99,7 +99,8 @@ const VALID_RELATIONSHIPS: &[&str] = &[
 /// Uses iterative label propagation to detect connected components, then
 /// finds high-similarity pairs across different components that don't
 /// already have edges. Both ends of a pair are public, current claims; the
-/// components are computed over the whole graph.
+/// components are computed over the whole graph, by the edges in force. A
+/// retired edge between two claims still keeps that pair out.
 async fn find_bridge_candidates(
     pool: &sqlx::PgPool,
 ) -> Result<Vec<CandidatePair>, Box<dyn std::error::Error>> {
@@ -115,9 +116,11 @@ async fn find_bridge_candidates(
         "CREATE TEMP TABLE _eb_edges AS
          SELECT DISTINCT source_id AS a, target_id AS b FROM edges
          WHERE source_type = 'claim' AND target_type = 'claim'
+           AND (valid_to IS NULL OR valid_to > now())
          UNION
          SELECT DISTINCT target_id AS a, source_id AS b FROM edges
-         WHERE source_type = 'claim' AND target_type = 'claim'",
+         WHERE source_type = 'claim' AND target_type = 'claim'
+           AND (valid_to IS NULL OR valid_to > now())",
     )
     .execute(&mut *conn)
     .await?;
@@ -765,6 +768,20 @@ mod tests {
         .unwrap()
     }
 
+    /// A claim with the one embedding every such claim has.
+    async fn similar(pool: &PgPool, content: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO claims (content, content_hash, truth_value, agent_id, embedding) \
+             SELECT content, content_hash, truth_value, agent_id, $2::vector \
+               FROM claims WHERE id = $1 RETURNING id",
+        )
+        .bind(claim(pool, content).await)
+        .bind(format!("[{}]", vec!["0.2"; 1536].join(",")))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     /// `n` pairs of seeded claims.
     async fn pairs(pool: &PgPool, n: usize) -> Vec<CandidatePair> {
         let mut out = Vec::new();
@@ -888,6 +905,46 @@ mod tests {
         }
         assert_eq!(outcome, Outcome::default());
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Two similar claims joined only through a third: a path in force makes
+    /// them one component, and a pair of one component is not proposed. With a
+    /// link of the path retired they are two. A retired link between the two
+    /// themselves still keeps the pair out: someone took that link back.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_retired_link_does_not_join_two_components(pool: PgPool) {
+        for (through, direct, proposed) in [
+            (None, None, false),
+            (Some("1 hour"), None, false),
+            (Some("-1 second"), None, true),
+            (Some("-1 second"), Some("-1 second"), false),
+        ] {
+            sqlx::query("UPDATE claims SET embedding = NULL")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (left, right) = (similar(&pool, "left").await, similar(&pool, "right").await);
+            let middle = claim(&pool, "the middle").await;
+            let mut links = vec![(left, middle, None), (middle, right, through)];
+            if direct.is_some() {
+                links.push((left, right, direct));
+            }
+            for (source, target, offset) in links {
+                sqlx::query(
+                    "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                        relationship, valid_to) \
+                     VALUES ($1, 'claim', $2, 'claim', 'supports', now() + $3::interval)",
+                )
+                .bind(source)
+                .bind(target)
+                .bind(offset)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let found = find_bridge_candidates(&pool).await.unwrap();
+            assert_eq!(found.len(), usize::from(proposed), "{through:?} {direct:?}");
+        }
     }
 
     /// Put `claim` in the review state `state`, as a stage or a decision leaves it.
