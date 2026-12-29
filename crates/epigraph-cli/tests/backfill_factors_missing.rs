@@ -140,6 +140,41 @@ async fn repair_to(pool: &PgPool, links: &[Uuid], extra: &[&str], record: &Recor
     backfill(pool, &args).await
 }
 
+/// Start an applying run and leave it running.
+async fn start_apply(pool: &PgPool, list: &List, record: &Record) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_backfill_factors"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DATABASE_URL", fixture::database_url_for(pool).await)
+        .env("EPIGRAPH_API_URL", health())
+        .current_dir(std::env::temp_dir())
+        .args(["--phase", "missing-factors", "--apply", "--edges-from"])
+        .arg(&list.0)
+        .args(["--undo-record", record.path()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start backfill_factors")
+}
+
+/// Return once a session of this database waits for an advisory lock.
+async fn wait_for_advisory_waiter(pool: &PgPool) {
+    for _ in 0..600 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the waits");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the repair never waited for the lock");
+}
+
 /// Take the run in `record` back.
 async fn undo(pool: &PgPool, record: &Record, extra: &[&str]) -> Run {
     let mut args = vec![
@@ -916,37 +951,10 @@ async fn a_repair_waits_for_a_symmetric_pair_before_it_holds_a_target(pool: PgPo
     epigraph_db::EdgeRepository::lock_symmetric_pairs_conn(&mut held, &[(b, a, "contradicts")])
         .await
         .expect("hold the pair");
-    let url = fixture::database_url_for(&pool).await;
     let file = List::of(&list);
     let record = Record::new();
-    let run = Command::new(env!("CARGO_BIN_EXE_backfill_factors"))
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("DATABASE_URL", &url)
-        .env("EPIGRAPH_API_URL", health())
-        .current_dir(std::env::temp_dir())
-        .args(["--phase", "missing-factors", "--apply", "--edges-from"])
-        .arg(&file.0)
-        .args(["--undo-record", record.path()])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("start backfill_factors");
-    let mut waiting = false;
-    for _ in 0..600 {
-        waiting = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE datname = current_database() AND wait_event = 'advisory')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read the waits");
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(waiting, "the repair waits for the pair");
+    let run = start_apply(&pool, &file, &record).await;
+    wait_for_advisory_waiter(&pool).await;
     sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
         .bind([a, b, target])
         .execute(&mut *held)
@@ -1125,7 +1133,7 @@ async fn an_undo_refuses_when_a_recorded_row_was_written_since(pool: PgPool) {
     let part = state(&pool).await;
     let refused = undo(&pool, &record, &["--apply"]).await;
     assert!(
-        refused.code == Some(1) && refused.all.contains("nothing was undone"),
+        refused.code == Some(1) && refused.all.contains("1 are already as before it"),
         "{}",
         refused.all
     );
@@ -1186,4 +1194,102 @@ async fn an_apply_without_its_record_writes_nothing(pool: PgPool) {
         run.all
     );
     assert_eq!(state(&pool).await, before);
+}
+
+/// What another writer adds during the run, on a pair and a target of the
+/// list, is not in the record, and the reversal leaves it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undo_leaves_what_another_writer_added_during_the_run(pool: PgPool) {
+    let (links, held) = two_targets(&pool).await;
+    // The run stops at its first factor until the other writer commits.
+    for sql in [
+        "CREATE FUNCTION wait_at_factor() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock(4711); RETURN NEW; END $$",
+        "CREATE TRIGGER wait_at_factor BEFORE INSERT ON factors \
+         FOR EACH ROW EXECUTE FUNCTION wait_at_factor()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    let before = state(&pool).await;
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(4711)")
+        .execute(&mut *other)
+        .await
+        .expect("hold the factors");
+    let file = List::of(&links);
+    let record = Record::new();
+    let run = start_apply(&pool, &file, &record).await;
+    wait_for_advisory_waiter(&pool).await;
+    // A second link on the pair of `links[0]`: the trigger mints its factor.
+    let theirs: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT source_id, source_type, target_id, target_type, 'contradicts' \
+           FROM edges WHERE id = $1 RETURNING id",
+    )
+    .bind(links[0])
+    .fetch_one(&mut *other)
+    .await
+    .expect("their link");
+    let stored = sqlx::query(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, slot_kind, \
+                                     slot_id, locality_tag) \
+         SELECT claim_id, frame_id, source_agent_id, '{\"1\": 0.4, \"0,1\": 0.6}', 'edge', \
+                $2, locality_tag \
+           FROM mass_functions WHERE claim_id = $1",
+    )
+    .bind(held)
+    .bind(theirs)
+    .execute(&mut *other)
+    .await
+    .expect("their entry")
+    .rows_affected();
+    assert_eq!(stored, 1, "PREMISE");
+    other.commit().await.expect("commit");
+    let out = run.wait_with_output().expect("backfill_factors ends");
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && said.contains("factors=2 belief_entries=3"),
+        "{said}"
+    );
+    assert_eq!(halves(&pool, theirs).await, (1, 1), "PREMISE");
+
+    let undone = undo(&pool, &record, &["--apply"]).await;
+    let counts = "factors_removed=2 belief_entries_removed=3";
+    assert!(
+        undone.code == Some(0) && undone.stdout.contains(counts),
+        "{}",
+        undone.all
+    );
+    assert_eq!(halves(&pool, theirs).await, (1, 1), "theirs stays");
+    let mut rest = state(&pool).await;
+    rest.retain(|row| !row.contains(&theirs.to_string()));
+    assert_eq!(rest, before);
+}
+
+/// A run whose own factor the record cannot find again does not commit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_its_record_would_not_cover_writes_nothing(pool: PgPool) {
+    let (links, _) = two_targets(&pool).await;
+    for sql in [
+        "CREATE FUNCTION lose_the_link() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN NEW.properties := NEW.properties - 'source_edge_id'; RETURN NEW; END $$",
+        "CREATE TRIGGER lose_the_link BEFORE INSERT ON factors \
+         FOR EACH ROW EXECUTE FUNCTION lose_the_link()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    let before = state(&pool).await;
+    let record = Record::new();
+    let run = repair_to(&pool, &links, &["--apply"], &record).await;
+    assert!(
+        run.code == Some(1) && run.all.contains("but the undo record found 0"),
+        "{}",
+        run.all
+    );
+    assert_eq!(state(&pool).await, before);
+    assert!(!record.0.exists(), "no record of a run that wrote nothing");
 }
