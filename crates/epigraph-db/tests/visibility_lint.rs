@@ -7255,6 +7255,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          over the executor so `insert_within_limit` can run it in the transaction that counted \
          the principal's subscriptions. SCOPE: executor only; the SQL is unchanged.",
     ),
+    (
+        "cluster_run.rs",
+        "temp_file_limit",
+        "READ of the server setting `temp_file_limit` of the caller's own session; reads no \
+         table, so there is no row to filter.",
+    ),
 ];
 
 /// A generic-executor repo fn must spend a viewer, or say in writing why it has

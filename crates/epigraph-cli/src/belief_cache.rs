@@ -38,7 +38,7 @@ use std::io::{BufRead, Write};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Bit-exact JSON for the cache floats.
@@ -591,7 +591,8 @@ pub async fn restore_wave(
         not_in_wave: plan.not_in_wave.clone(),
         ..RestoreReport::default()
     };
-    restore_wave_with(pool, plan, opts, |batch| {
+    let mut conn = pool.acquire().await?;
+    restore_wave_with(&mut conn, plan, opts, |batch| {
         report.append(batch.clone());
         Ok(())
     })
@@ -604,12 +605,15 @@ pub async fn restore_wave(
 /// failure cannot lose the record of what earlier batches did. The batch
 /// reports cover `plan.entries` only; `plan.not_in_wave` is the caller's.
 ///
+/// On a connection inside a transaction a batch is a savepoint of it, and what
+/// the restore wrote stands or falls with that transaction.
+///
 /// # Errors
 /// Any database error, or `on_batch`'s; batches already committed stay
 /// committed and have been handed to `on_batch`, except the one whose
 /// `on_batch` failed.
 pub async fn restore_wave_with<F>(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     plan: &RestorePlan,
     opts: &RestoreOptions,
     mut on_batch: F,
@@ -649,7 +653,7 @@ where
 
     for chunk in plan.entries.chunks(opts.batch_size.max(1)) {
         let mut report = RestoreReport::default();
-        let mut tx = pool.begin().await?;
+        let mut tx = conn.begin().await?;
         let restored: HashSet<Uuid> = bind_wave_rows(sqlx::query(&restore_sql), chunk)
             .fetch_all(&mut *tx)
             .await?

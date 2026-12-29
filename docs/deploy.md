@@ -570,7 +570,8 @@ install them:
    `cross_source_sweep`, the last built with `--features genai`) and the
    scripts `epigraph-backup-status.example`, `epigraph-backup-check.example`,
    `epigraph-hallucination-orphans.example` and `epigraph-sweep-lock.example`,
-   each without the suffix.
+   each without the suffix. For a nightly sweep, also install
+   `epigraph-rate-limit-nights.example` (see exit 4 below).
 4. Create the lock file every scheduled sweep shares. Only root and members of
    the group can open it, so any other scheduled sweep must run as one of them:
 
@@ -734,6 +735,22 @@ table above to report. The next run asks only about the pairs left. A refused lo
 
 Exit 4 needs nobody unless it repeats. systemd takes it for a failure, unless the
 unit has `SuccessExitStatus=4`; a limit that never ends then goes unseen.
+
+For a sweep that runs once a night, `epigraph-rate-limit-nights.example` (a script in
+`deploy/systemd/`) makes the unit fail only when exit 4 repeats: it turns exit 4 into 0
+on the first two nights and passes it on from the third in a row, every night until a
+run ends in another way. Other exit statuses pass unchanged. The unit needs an
+`OnFailure=` alert, a folder for the count and no `SuccessExitStatus=4`, and the lock
+script comes first, because a run it skips must not start the count again:
+
+```ini
+StateDirectory=epigraph-rate-limit-nights
+ExecStart=/usr/local/bin/epigraph-sweep-lock /usr/local/bin/epigraph-rate-limit-nights --state-file /var/lib/epigraph-rate-limit-nights/count /usr/local/bin/cross_source_sweep ... --apply
+```
+
+Leave `--rate-limit-wait-mins` out there, and in runs by hand: the default wait of 20
+minutes is meant for both. The template that runs every few minutes keeps its shorter
+wait and does not use this script.
 
 A noted pair is `pending`, never rejected. It shows in the review queue with
 `verifier_declined: true`, and cannot be promoted until it has a new verdict (422,
@@ -1348,11 +1365,13 @@ delete from (`jobs`, `graph_cluster_runs`, `graph_clusters`, `cluster_edges`,
 `claim_cluster_membership`, `claim_themes`). Migrations 115, 117 and 118
 grant the cascade's. Later migrations add DELETE where a maintenance verb
 needs it: `frames` (158, for `epigraph-operator delete-frames`; moved off the
-role by 410 to the custodial delete definer's owner), and
-`recall_events` and `events` (186, for `prune_recall_events`). The
-sealed-content tables are deliberately not granted. 119 also removes the
-application role's ability to enqueue any job: `jobs_app`'s WITH CHECK admits
-only a privileged session.
+role by 410 to the custodial delete definer's owner),
+`recall_events` and `events` (186, for `prune_recall_events`), and
+`cluster_centroids` (560, for `delete_empty_centroids`, which deletes the
+centroids no cluster member is left of; a dry run without `--apply`; do not
+apply while a clustering script runs). The sealed-content tables are
+deliberately not granted. 119 also removes the application role's ability to
+enqueue any job: `jobs_app`'s WITH CHECK admits only a privileged session.
 
 The login you create for `MAINTENANCE_DATABASE_URL` gets all of this through
 its membership (section 2, step 5). A login that satisfies

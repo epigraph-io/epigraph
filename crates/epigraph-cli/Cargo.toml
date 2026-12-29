@@ -631,6 +631,17 @@ name = "recompute_theme_centroids"
 path = "tests/recompute_theme_centroids.rs"
 required-features = ["db"]
 
+# The stored cluster centroids that have no member (dry run by default).
+[[bin]]
+name = "delete_empty_centroids"
+path = "src/bin/delete_empty_centroids.rs"
+required-features = ["db"]
+
+[[test]]
+name = "delete_empty_centroids"
+path = "tests/delete_empty_centroids.rs"
+required-features = ["db"]
+
 # PR-12's tenancy backfill. A [[bin]] here rather than a new
 # `crates/epigraph-tenancy-backfill` workspace member, deliberately: the plan
 # names the binary with no path, the PR's own title is `feat(cli)`, every

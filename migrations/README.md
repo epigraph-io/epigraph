@@ -8643,6 +8643,15 @@ the commit that closes it. No block is open.
   BEFORE `246-undo.sql`. **Deploy order:** the binaries first or together; an older one's public
   ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
   databases only.**
+- **560**: `maintenance_delete_cluster_centroids` (backlog wave M1222-F5). `GRANT DELETE ON
+  public.cluster_centroids TO epigraph_maintenance`, role-guarded like 247, and nothing else, for
+  `delete_empty_centroids --apply`. The role could already overwrite every centroid (070); it gains
+  no DELETE on `claim_clusters`, so `purge-sealed-centroids --apply` still needs the table owner.
+  Pinned by `epigraph-cli/tests/delete_empty_centroids.rs` (a dry run and an apply on a real
+  maintenance login, and the undo). Undo: `docs/runbooks/560-undo.sql`. **Deploy order:** none.
+  Where `epigraph_maintenance` is created after migrating, check `has_table_privilege(
+  'epigraph_maintenance', 'public.cluster_centroids', 'DELETE')`. **Validated on throwaway databases
+  only.**
 
 - **546**: `links_follow_both_ends` (follow-up audit rows 71 and 221). `epigraph_propagate_tenancy`
   (491's body) also meets the pair of an `analysis`, `experiment` and `experiment_result` end, and

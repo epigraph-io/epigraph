@@ -186,6 +186,7 @@ async fn a_reserved_event_type_is_refused_on_every_transport(pool: PgPool) {
         "belief.updated",
         "agent.registered",
         "claim.created",
+        "claim.updated",
         "claim.superseded",
         "claim.challenged",
         "edge.added",

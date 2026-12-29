@@ -73,6 +73,9 @@ const ALERT: &str = "epigraph-maintenance-alert@.service";
 const SWEEP_LOCK: &str = "epigraph-sweep-lock";
 const SWEEP_LOCK_FILE: &str = "/var/lib/epigraph-sweep/lock";
 
+/// The script a nightly sweep runs through, behind the lock.
+const RATE_LIMIT_NIGHTS: &str = "epigraph-rate-limit-nights";
+
 /// The jobs whose failure must reach a person.
 const ALERTED: &[&str] = &[
     "epigraph-recompute-belief",
@@ -701,6 +704,167 @@ fn sweep_lock_reports_failures() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Run the shipped count script on `state` with a sweep that exits `code`.
+fn nights(state: &Path, code: i32) -> Output {
+    Command::new("sh")
+        .arg(script(RATE_LIMIT_NIGHTS))
+        .arg("--state-file")
+        .arg(state)
+        .args(["sh", "-c", &format!("exit {code}")])
+        .output()
+        .unwrap()
+}
+
+/// Move the last counted run a day into the past, as if a night had gone by.
+fn a_day_passes(state: &Path) {
+    let line = std::fs::read_to_string(state).unwrap();
+    let (count, last) = line.trim().split_once(' ').unwrap();
+    let last: u64 = last.parse().unwrap();
+    std::fs::write(state, format!("{count} {}\n", last - 86_400)).unwrap();
+}
+
+#[test]
+fn a_rate_limited_night_alerts_from_the_third_in_a_row() {
+    let dir = scratch("nights");
+    let state = dir.join("nights");
+    for want in [0, 0, 4, 4] {
+        let out = nights(&state, 4);
+        assert_eq!(out.status.code(), Some(want), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(said.contains("rate limited"), "{said}");
+        a_day_passes(&state);
+    }
+    // Any other end starts the count again and is passed on as it is.
+    for code in [0, 1, 3, 75] {
+        let out = nights(&state, code);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(!state.exists(), "exit {code} kept the count");
+        for want in [0, 0] {
+            assert_eq!(nights(&state, 4).status.code(), Some(want));
+            a_day_passes(&state);
+        }
+    }
+    assert_eq!(nights(&state, 4).status.code(), Some(4));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn repeats_within_one_night_count_once() {
+    let dir = scratch("nights-repeat");
+    let state = dir.join("nights");
+    for _ in 0..5 {
+        assert_eq!(nights(&state, 4).status.code(), Some(0));
+    }
+    assert!(std::fs::read_to_string(&state).unwrap().starts_with("1 "));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A count that cannot be read or kept must not hide the limit.
+#[test]
+fn a_lost_count_passes_exit_4_on() {
+    let dir = scratch("nights-lost");
+    // No such folder, so nothing can be kept.
+    let out = nights(&dir.join("absent/nights"), 4);
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    // A folder where the file should be cannot be read (root reads any file,
+    // so a mode would not show it).
+    let folder = dir.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    assert_eq!(nights(&folder, 4).status.code(), Some(4));
+
+    let state = dir.join("nights");
+    for bad in [
+        "",
+        "2",
+        "two 5",
+        "2 5 7",
+        "-1 5",
+        "08 5",
+        "2 99999999999999999999",
+        "2 5\n3 6",
+    ] {
+        std::fs::write(&state, bad).unwrap();
+        let out = nights(&state, 4);
+        assert_eq!(out.status.code(), Some(4), "{bad:?}: {out:?}");
+        assert!(
+            std::fs::read_to_string(&state).unwrap().starts_with("1 "),
+            "{bad:?} was not replaced"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_night_count_refuses_to_run_without_its_file() {
+    let dir = scratch("nights-args");
+    let ran = dir.join("ran");
+    let touch = format!("touch '{}'", ran.display());
+    for args in [
+        vec!["sh", "-c", touch.as_str()],
+        vec!["--state-file", "", "sh", "-c", touch.as_str()],
+        vec!["--state-file"],
+        vec!["--state-file", "x"],
+    ] {
+        let out = Command::new("sh")
+            .arg(script(RATE_LIMIT_NIGHTS))
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+    }
+    assert!(!ran.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A run the lock script skips is not a night without a limit: in the
+/// documented order the count is not touched.
+#[test]
+fn a_skipped_run_keeps_the_count() {
+    use std::io::{BufRead, BufReader};
+    let dir = scratch("nights-lock");
+    let (lock, state) = (dir.join("lock"), dir.join("nights"));
+    std::fs::write(&lock, "").unwrap();
+    std::fs::write(&state, "2 1000\n").unwrap();
+    let behind_the_lock = |code: i32| {
+        Command::new("sh")
+            .arg(script(SWEEP_LOCK))
+            .arg("--lock-file")
+            .arg(&lock)
+            .arg("sh")
+            .arg(script(RATE_LIMIT_NIGHTS))
+            .arg("--state-file")
+            .arg(&state)
+            .args(["sh", "-c", &format!("exit {code}")])
+            .output()
+            .unwrap()
+    };
+    let mut holder = sweep_lock(&lock, "echo started; read -r _")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let skipped = behind_the_lock(0);
+    drop(holder.stdin.take());
+    holder.wait().unwrap();
+    assert_eq!(skipped.status.code(), Some(0), "{skipped:?}");
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "2 1000\n");
+    assert_eq!(behind_the_lock(4).status.code(), Some(4));
+
+    let doc = std::fs::read_to_string(repo_root().join("docs/deploy.md")).unwrap();
+    assert!(
+        doc.contains(
+            "/usr/local/bin/epigraph-sweep-lock /usr/local/bin/epigraph-rate-limit-nights --state-file"
+        ),
+        "docs/deploy.md does not put the lock first"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The real screen labels its report with today's date unless told otherwise,
 /// so two weekly runs match only if the script passes one fixed label. The
 /// stub prints the arguments, which shows the label.
@@ -1021,6 +1185,7 @@ fn deploy_md_points_at_the_units() {
         "epigraph-backup-status",
         "epigraph-backup-check",
         SWEEP_LOCK,
+        RATE_LIMIT_NIGHTS,
     ] {
         assert!(
             flat.contains(&format!("`{name}.example`")),

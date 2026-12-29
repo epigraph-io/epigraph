@@ -28,6 +28,7 @@ url = { workspace = true }  # WHATWG URL parsing for the webhook egress guard (a
 reqwest = { workspace = true, features = ["rustls-tls"] }  # rustls only: no "default" feature, which is native-tls
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 proptest = { workspace = true }
 
