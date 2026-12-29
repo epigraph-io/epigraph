@@ -561,7 +561,7 @@ function | trigger_validate_edge_refs() | owner=<migrator> | security=invoker | 
 function | update_updated_at_column() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=06bcf30ac3d0a7f279a54cbf228a7bec | config=search_path=pg_catalog, public, pg_temp | public_execute=true
 function | validate_edge_reference(entity_id uuid, entity_type character varying) | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=680a924a942d5db6fdacd0111beafe65 | config=- | public_execute=true
 view | alt_set_decisions | view | owner=<migrator> | options=security_invoker=true | md5=9b777e7cf60eaeacca579ad48b1112d7
-view | alternative_set | view | owner=<migrator> | options=security_invoker=true | md5=c6a5242fea7f7155ceb1b2e03e05e9e1
+view | alternative_set | view | owner=<migrator> | options=security_invoker=true | md5=b34a04caf0ea7c1968f3e8b820a2d4f4
 table | _sqlx_migrations | owner=<migrator> | rls=false | force_rls=false
 table | activities | owner=<migrator> | rls=false | force_rls=false
 table | admin_borrow_acts | owner=<migrator> | rls=true | force_rls=true

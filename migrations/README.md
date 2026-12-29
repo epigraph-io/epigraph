@@ -8642,6 +8642,14 @@ the commit that closes it. No block is open.
   `docs/runbooks/572-undo.sql`, before `518-undo.sql`. **Deploy order:** none against the binaries.
   **Validated on throwaway databases only.**
 
+- **573**: `alternative_views_in_force`. The view `alternative_set` (042, `security_invoker` since
+  077) groups two claims only by an `alternative_of` link in force; `alt_set_decisions` (043) reads
+  it and follows. `FactorRepository::bp_alternative_sets` already left a retired link out, so the
+  view and belief propagation now agree on it. The columns, the owner and the pair's unique index
+  stay: a retired link still occupies its pair. No table, policy, grant or row changes. Pinned by
+  `epigraph-db/tests/alternative_views_573.rs`. Undo: `docs/runbooks/573-undo.sql`, in any order.
+  **Deploy order:** none against the binaries. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
