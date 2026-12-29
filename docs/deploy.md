@@ -6740,6 +6740,8 @@ undo, not damage.
 | `543-undo.sql` | 543 (restores 246's `papers_update`) | `246-undo.sql` | No binary needs rolling back. Refuses over any other policy. |
 | `544-undo.sql` | 544 (restores 482's `epigraph_edges_tenancy` and the row lock of 237's two outcome functions; drops the triggers and three functions 544 added) | `482-undo.sql`, `237-undo.sql` | No binary needs rolling back for it, but run it with the servers stopped, as 544 itself. Run `545-undo.sql` first: refuses while 545's lock functions stand, and over any other body. |
 | `545-undo.sql` | 545 (restores what it replaced in 479's, 482's, 516's and 524's functions, drops its own five) | `544-undo.sql`, `524-undo.sql`, `516-undo.sql`, `482-undo.sql`, `479-undo.sql` | Roll back every binary built with 545 first: its shares, take-backs and privatization batches fail without the functions. Refuses over any other body. |
+| `546-undo.sql` | 546 (restores 491's `epigraph_propagate_tenancy`; drops the trigger on `edges` with its function and the table `plan_kept_links`) | `491-undo.sql`, `482-undo.sql`, `472-undo.sql`, `426-undo.sql`, `356-undo.sql` | Roll back every binary built with 546 first: its privatization jobs read the table and fail without it. Revert the plans with a row in `plan_kept_links` before it. Refuses over any other body. Links keep the audience they have. |
+| `547-undo.sql` | 547 (restores 238's `epigraph_claims_block_widening`; drops the trigger on `security_events` with its function) | `238-undo.sql` | No binary needs rolling back. Revert no plan while acts on its claims may be running. Refuses over any other body. |
 | `554-undo.sql` | 554 (restores 484's `epigraph_attach_writer_owner`) | `484-undo.sql` | No binary of this repository needs rolling back; a client that calls `create_for_owner` is refused until 554 is back, and writes nothing. Refuses over any other body. Rows stored for a named group keep it. |
 | `555-undo.sql` | 555 (drops `epigraph_unfollowed_feeders`, restores 514's policy) | `514-undo.sql` | Roll back every binary built with 555 first: its publicize, share and plan revert fail without the function; its operator commands and replay go on without the answer. Refuses over any other body or policy. |
 | `edge-relationship-casefold-undo.sql` | the case-fold data runbook | — | Does not undo 175, and does not need to. |
@@ -6750,6 +6752,8 @@ Chains to keep in order:
 - **541 → 273**, and **541 → 271.**
 - **543 → 246.**
 - **545 → 544 → 482**, **544 → 237**, and 545 also before 524, 516 and 479.
+- **546 → 491**, and 546 also before 482, 472, 426 and 356; **547 → 238**. The files of
+  544 to 547 were applied in one run: undo 546 first, then 545, then 544; 547 at any point.
 - **554 → 484 → 479.**
 - **555 → 514.** 554 and 555 share no body, so those two go in either order.
 - **523 → 505 → 482 → 455 → 413** (and 456 before 455); **523 → 364**.
