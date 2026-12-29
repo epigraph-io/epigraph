@@ -2800,7 +2800,8 @@ truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. The support that moves to the new claim counts on it from then on,
 worked out from what each supporter believes when the cascade runs; no number
-of the old claim is copied. Use mark_duplicate to mark a duplicate WITHOUT
+of the old claim is copied, and a link that contradicts or refutes the old
+claim stays with it. Use mark_duplicate to mark a duplicate WITHOUT
 creating a new claim.
 
 **`cause`** says why in one word: `correction` (the old claim was wrong),

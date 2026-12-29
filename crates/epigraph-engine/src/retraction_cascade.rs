@@ -148,6 +148,11 @@
 //! link had just been written. It runs before the successor's own outgoing
 //! edges are re-derived, because they read the successor's belief.
 //!
+//! Only links that the migration moved count. One that contradicts or refutes the
+//! retired claim stays with it, since it was made against the old wording, so
+//! the successor can show more than the retired claim did. An observation of a
+//! workflow step stays with the version that ran, link and BBA.
+//!
 //! # Structural discipline
 //!
 //! Mirrors the in-repo precedent

@@ -117,9 +117,13 @@ async fn link(w: &World, from: Uuid, to: Uuid, rel: &str) -> Uuid {
 
 /// A wired `supports` link.
 async fn supports(w: &World, from: Uuid, to: Uuid) -> Uuid {
-    let edge = link(w, from, to, "supports").await;
+    wired(w, from, to, "supports").await
+}
+
+async fn wired(w: &World, from: Uuid, to: Uuid, rel: &str) -> Uuid {
+    let edge = link(w, from, to, rel).await;
     let mut conn = w.pool.acquire().await.expect("acquire");
-    let wired = auto_wire_ds_for_edge(&mut conn, &w.viewer, edge, w.agent, from, to, "supports")
+    let wired = auto_wire_ds_for_edge(&mut conn, &w.viewer, edge, w.agent, from, to, rel)
         .await
         .expect("wire");
     assert_eq!(wired, EdgeFactorOutcome::Wired, "PREMISE");
@@ -323,6 +327,85 @@ async fn a_retracted_or_neutral_link_gives_the_successor_nothing(pool: PgPool) {
         Some((x, true)),
         "kept for audit where it was"
     );
+}
+
+/// A link that contradicts the retired claim stays with it: the edge migration
+/// leaves it there, since it was made against the old wording. So the successor
+/// of a claim with one supporter and one contradiction (0.4759) counts the
+/// support alone, 0.668, until the contradiction is made against it as well.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_contradiction_stays_with_the_retired_claim(pool: PgPool) {
+    let w = world(pool).await;
+    let (s, c, x) = (
+        believed(&w, "S").await,
+        believed(&w, "C").await,
+        bare(&w, "X").await,
+    );
+    let into = supports(&w, s, x).await;
+    let against = wired(&w, c, x, "contradicts").await;
+    expect(&w, x, 0.475_944_796_744_987, "PREMISE").await;
+
+    let new = act(&w, x).await;
+    for when in ["the first run", "a second one"] {
+        cascade(&w, x, new).await;
+        expect(&w, new, X_SHOWS, when).await;
+        assert_eq!(holders(&w, into).await, vec![new], "{when}");
+        assert_eq!(holders(&w, against).await, vec![x], "{when}");
+    }
+}
+
+/// An observation that supports a claim stays on the retired version of a
+/// workflow step, and follows any other claim. A private workflow the claim's
+/// owner cannot read makes no step of it: the observation counts on the
+/// successor, 0.668, where the old rule left it behind and the successor
+/// without a number.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_observation_counts_on_the_successor_of_a_claim_that_is_no_step(pool: PgPool) {
+    let w = world(pool).await;
+    let (_, other) = fixture::seed_agent_with_group(&w.pool, "moved-support-other").await;
+    for (workflow_group, is_step) in [(w.group, true), (other, false)] {
+        let x = fixture::seed_owned_public_claim(&w.pool, w.agent, w.group, "X").await;
+        let workflow: Uuid = sqlx::query_scalar(
+            "INSERT INTO workflows (id, canonical_name, generation, goal, visibility, \
+                                    owner_group_id) \
+             VALUES (gen_random_uuid(), $1, 0, 'measure the yield', 'group', $2) RETURNING id",
+        )
+        .bind(format!("private-{x}"))
+        .bind(workflow_group)
+        .fetch_one(&w.pool)
+        .await
+        .expect("seed a private workflow");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'workflow', $2, 'claim', 'executes')",
+        )
+        .bind(workflow)
+        .bind(x)
+        .execute(&w.pool)
+        .await
+        .expect("the workflow executes X");
+        let seen = believed(&w, "an observation").await;
+        sqlx::query("UPDATE claims SET labels = ARRAY['observation'] WHERE id = $1")
+            .bind(seen)
+            .execute(&w.pool)
+            .await
+            .expect("label the observation");
+        let edge = supports(&w, seen, x).await;
+        expect(&w, x, X_SHOWS, "PREMISE").await;
+
+        let new = act(&w, x).await;
+        for when in ["the first run", "a second one"] {
+            cascade(&w, x, new).await;
+            if is_step {
+                assert_eq!(betp(&w, new).await, None, "{when}");
+                expect(&w, x, X_SHOWS, when).await;
+                assert_eq!(holders(&w, edge).await, vec![x], "{when}");
+            } else {
+                expect(&w, new, X_SHOWS, when).await;
+                assert_eq!(holders(&w, edge).await, vec![new], "{when}");
+            }
+        }
+    }
 }
 
 /// A supporter the successor's readers may not all read is stored and does not
