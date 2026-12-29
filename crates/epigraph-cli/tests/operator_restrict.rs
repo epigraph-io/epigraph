@@ -763,6 +763,196 @@ async fn a_restricted_conclusion_takes_its_analysis_with_it_and_reverse_restores
     assert_eq!(visibility().await, "public", "reversed");
 }
 
+/// A link from each row that follows `claim` (an experiment, its result, an
+/// analysis) to `far` and to `evidence`, and one back from `far`, stamped by the
+/// triggers; with `pair`, then set to that private tuple with no declaration.
+async fn follower_links(
+    pool: &PgPool,
+    author: Uuid,
+    claim: Uuid,
+    (far, evidence): (Uuid, Option<Uuid>),
+    pair: Option<Uuid>,
+) -> Vec<Uuid> {
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'p') RETURNING id",
+    )
+    .bind(claim)
+    .bind(author)
+    .fetch_one(pool)
+    .await
+    .expect("seed the experiment");
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(pool)
+    .await
+    .expect("seed the result");
+    let a: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, \
+                               concluded_claim_ids) \
+         VALUES ('statistical', 'm', 'a -> b', $1, ARRAY[$2]) RETURNING id",
+    )
+    .bind(author)
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("seed the analysis");
+    let mut out = Vec::new();
+    for near in [(x, "experiment"), (r, "experiment_result"), (a, "analysis")] {
+        let mut pairs = vec![(near, (far, "claim")), ((far, "claim"), near)];
+        pairs.extend(evidence.map(|e| (near, (e, "evidence"))));
+        for (s, t) in pairs {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+                 VALUES ($1, $2, $3, $4, 'supports') RETURNING id",
+            )
+            .bind(s.0)
+            .bind(s.1)
+            .bind(t.0)
+            .bind(t.1)
+            .fetch_one(pool)
+            .await
+            .expect("seed the link");
+            if let Some(group) = pair {
+                sqlx::query(
+                    "UPDATE edges SET visibility = 'group', owner_group_id = $2, \
+                                      co_owner_group_id = NULL WHERE id = $1",
+                )
+                .bind(id)
+                .bind(group)
+                .execute(pool)
+                .await
+                .expect("the older tuple");
+            }
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// The links of what follows a restricted claim go into the target group with
+/// it, and the reversal puts every row back byte for byte. The batch's census
+/// accounts for them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_links_of_what_follows_a_restricted_claim_go_with_it_and_come_back(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let links = follower_links(&pool, fx.operator, fx.a, (fx.h, Some(fx.ev_a)), None).await;
+    for e in &links {
+        assert_eq!(edge(&pool, *e).await.1, "public", "calibration");
+    }
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    for e in &links {
+        let now = edge(&pool, *e).await;
+        assert_eq!(now, (fx.target, "group".to_string(), None), "{}", r.show());
+    }
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(&before, &snapshot(&pool, true).await, "follower links");
+}
+
+/// A third group's private link of what follows a claim holds that claim, as one
+/// of the claim's own does, and only that claim: the other one of the same batch
+/// moves with its links. The line names the link and says what to do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_third_groups_link_of_what_follows_a_claim_holds_that_claim_only(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let free = fixture::seed_public_claim(&pool, fx.operator, "world-owned, moves").await;
+    let ends = (fx.b, None);
+    let kept = follower_links(&pool, fx.operator, fx.a, ends, Some(fx.other_group)).await;
+    let moving = follower_links(&pool, fx.operator, free, ends, None).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a, free]);
+    let mf = dir.join("m.jsonl");
+    // Every row of the claim that is held, or of a link to it, as it is stored.
+    let rows_of_a = || async {
+        let mut ids = kept.clone();
+        ids.extend([
+            fx.a,
+            fx.ev_a,
+            fx.ev_w,
+            fx.trace,
+            fx.mf_w,
+            fx.cv,
+            fx.challenge,
+        ]);
+        ids.extend([fx.e_ab_writer, fx.e_ad, fx.e_ab_declared]);
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let mut rows: Vec<String> = snapshot(&pool, false)
+            .await
+            .into_values()
+            .flatten()
+            .filter(|row| {
+                ids.iter()
+                    .any(|id| row.contains(&format!("\"id\": \"{id}\"")))
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(rows.len(), ids.len(), "every row is read");
+        rows
+    };
+    let before = rows_of_a().await;
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(2),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert!(r.stdout.contains("claims moved: 1"), "{}", r.show());
+    assert!(
+        r.stdout.contains("the other listed claims still move"),
+        "{}",
+        r.show()
+    );
+    let held: Vec<&str> = r
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("HELD-UNDER-LOCK"))
+        .collect();
+    assert_eq!(held.len(), 1, "{}", r.show());
+    assert!(
+        kept.iter().any(|e| held[0]
+            == format!(
+                "HELD-UNDER-LOCK\t{}\tedges {e} is ({}, group): the link is private to a group \
+                 other than the target, so nothing was moved for this claim. Have the link's \
+                 owner move or remove it, then run the command again for this claim",
+                fx.a, fx.other_group
+            )),
+        "{}",
+        r.show()
+    );
+    assert_eq!(rows_of_a().await, before, "the held claim");
+    for e in &moving {
+        let now = edge(&pool, *e).await;
+        assert_eq!(now, (fx.target, "group".to_string(), None), "{}", r.show());
+    }
+}
+
 /// Backlog e7a58564: a run that crashed mid-append leaves its manifest ending
 /// in a torn line with no newline. `reown-reverse` refuses the file as it
 /// stands; with `--allow-truncated-tail` it drops that one line, says so on a

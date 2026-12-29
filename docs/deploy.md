@@ -3885,7 +3885,11 @@ epigraph-operator reown-reverse --manifest restrict-1.jsonl [--apply]
   already owns is narrowed in place, owner unchanged). The target must be an existing `active` group, not world or
   seed, administered by `--operator`. A claim whose move would make another
   group's row readable to the target's members (for example an edge declared
-  `('group', H)`) is HELD, not widened. Pinned evidence is left as it is.
+  `('group', H)`) is HELD, not widened, and nothing is moved for it;
+  the other listed claims still move, and the run exits 3. For an edge the
+  `HELD-UNDER-LOCK` line names it and its group: have the link's owner move or
+  remove it, then run the command again for that claim. Pinned evidence is left
+  as it is.
 - **Enforcement**: the run detects legacy permissive read policies (and row
   security disabled) on every table it touches. `--apply` refuses while any
   exist unless `--accept-unenforced`. The report and the audit row then say
@@ -3925,6 +3929,11 @@ epigraph-operator reown-reverse --manifest restrict-1.jsonl [--apply]
   meet of its endpoints (the same tuple a claim-endpoint edge gets) unless it
   is already at least as narrow. Each is recorded and restored like every
   other edge. The plan counts them (`EVIDENCE-ENDPOINT-EDGES`).
+- **Edges of what follows the claim** (its experiments, their results, the
+  analyses that conclude on it) are re-met by the tenancy trigger since
+  migration 546. The tool predicts, records, counts and restores them like the
+  claim's own edges, and holds the claim (`HELD-UNDER-LOCK`) when one of them
+  is private to a group other than the target.
 - **Locks**: each batch, dry runs and reversal included, holds `SHARE ROW
   EXCLUSIVE` on `edges` and the derived tables with no key to claims
   (`LOCKED-PER-BATCH`), as `regroup-claims` does. An edge inserted on a

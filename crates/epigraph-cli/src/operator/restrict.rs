@@ -62,6 +62,10 @@
 //! Pinned evidence does not narrow, so its edges are not touched. Nothing else
 //! is written; the plan reports how many evidence-endpoint edges there are.
 //!
+//! The trigger does re-meet the edges of the claim's experiments, their results
+//! and the analyses that conclude on it (migration 546), so a batch predicts,
+//! records, counts and reverses those like the claim's own.
+//!
 //! # Locks held by every batch
 //!
 //! Apply, dry run and reverse alike: the batch's claims `FOR UPDATE`, then
@@ -139,6 +143,7 @@
 
 use super::declared;
 use super::manifest::{self, Record, Sink, Writer};
+use super::regroup;
 use super::reown::{counter_delta, counter_violations, BatchError};
 use super::tables::{
     self, app_readable, fetch_attached, fetch_claims, xact_counters, Attached, ClaimRow, Kind,
@@ -320,6 +325,11 @@ pub enum Hold {
         from: String,
         to: String,
     },
+    /// An edge private to a group that the claim's new audience is not all in.
+    OthersEdge {
+        id: String,
+        from: String,
+    },
     ChangedSinceRecorded {
         table: String,
         id: String,
@@ -354,6 +364,12 @@ impl fmt::Display for Hold {
                 f,
                 "{table} {id} is {from} and the cascade would make it {to}: readable by someone \
                  who cannot read it now (another group's row moved into the target)"
+            ),
+            Self::OthersEdge { id, from } => write!(
+                f,
+                "edges {id} is {from}: the link is private to a group other than the target, so \
+                 nothing was moved for this claim. Have the link's owner move or remove it, then \
+                 run the command again for this claim"
             ),
             Self::ChangedSinceRecorded { table, id } => write!(
                 f,
@@ -775,6 +791,26 @@ pub async fn fetch_evidence_edges(
     Ok(out)
 }
 
+/// The experiments, results and analyses that follow `claims`, and every edge at
+/// one of them that is not in `attached`. The tenancy trigger re-meets these with
+/// the claims' own edges (migration 546), so a batch predicts, records, counts
+/// and reverses them the same way.
+async fn follower_edges(
+    conn: &mut PgConnection,
+    attached: &Snapshot,
+    claims: &[Uuid],
+) -> anyhow::Result<(regroup::Followers, Snapshot)> {
+    let nodes = regroup::node_types(conn).await?;
+    let followers = regroup::claim_followers(conn, &nodes, claims, &[]).await?;
+    let in_set: BTreeSet<Uuid> = claims.iter().copied().collect();
+    let seen: BTreeSet<RowKey> = attached.keys().cloned().collect();
+    // No attached node row: the trigger reads a reasoning trace as public.
+    let edges =
+        regroup::fetch_node_edges(conn, &nodes, &Snapshot::new(), &followers, &in_set, &seen)
+            .await?;
+    Ok((followers, edges))
+}
+
 /// The current state of exactly `keys`: what `fetch_attached` returns for
 /// `claims`, plus any edge key it does not return (an evidence-endpoint edge),
 /// read by id. A key that no longer resolves is absent.
@@ -1151,6 +1187,8 @@ async fn run_batch(
     let ev_edges = fetch_evidence_edges(conn, &ev_claim, &cand_set, &claim_edge_keys).await?;
     let ev_edge_keys: BTreeSet<RowKey> = ev_edges.keys().cloned().collect();
     attached.extend(ev_edges);
+    let (followers, follower_edges) = follower_edges(conn, &attached, &cand_ids).await?;
+    attached.extend(follower_edges);
 
     // ---- rows the cascade would WIDEN, or that went stale ----
     // Each row's state after the move is predicted as the trigger computes it:
@@ -1158,7 +1196,8 @@ async fn run_batch(
     // evidence (unchanged); an edge takes the meet of its endpoints with every
     // candidate claim (and its unpinned evidence) on ('group', target). A row
     // whose predicted reader set is not a SUBSET of its current one (another
-    // group's row moved into the target) holds every candidate it hangs off.
+    // group's row) holds every candidate it hangs off, and only those: the
+    // batch's other claims move.
     let attached_keys: BTreeSet<RowKey> = attached.keys().cloned().collect();
     let pre_ends = edge_ends(conn, &edge_ids(&attached_keys)).await?;
     let moves_to_target = |(id, ty): &(Uuid, String)| -> bool {
@@ -1169,7 +1208,7 @@ async fn run_batch(
                 attached.contains_key(&("evidence".to_string(), pk.clone()))
                     && !pinned.contains(&pk)
             }
-            _ => false,
+            _ => followers.contains_key(&(ty.clone(), *id)),
         }
     };
     let in_target = (ctx.target, "group".to_string());
@@ -1209,6 +1248,10 @@ async fn run_batch(
                 id: k.1.clone(),
                 from: RowState::of(a).to_string(),
                 to: "(edge endpoints unreadable)".into(),
+            }),
+            Some(p) if !narrows(&a.tenancy, &p) && k.0 == "edges" => Some(Hold::OthersEdge {
+                id: k.1.clone(),
+                from: RowState::of(a).to_string(),
             }),
             Some(p) if !narrows(&a.tenancy, &p) => Some(Hold::WouldWiden {
                 table: k.0.clone(),
@@ -1717,7 +1760,7 @@ pub async fn run(
                 Hold::NotPublic { .. } => "not-public",
                 Hold::OwnerNotWorld { .. } => "owner-not-world",
                 Hold::Sealed => "sealed",
-                Hold::WouldWiden { .. } => "would-widen",
+                Hold::WouldWiden { .. } | Hold::OthersEdge { .. } => "would-widen",
                 Hold::ChangedSinceRecorded { .. } => "changed",
                 Hold::Resolution { .. } => "resolution",
             })
@@ -1748,7 +1791,8 @@ pub async fn run(
         "RULE: every derived row and edge of a moved claim follows it into the target \
          (other writers' rows included; a writer-owned row loses its flag, and the manifest \
          records it); pinned evidence and an outsider's writer-owned challenge are unchanged; a \
-         claim carrying a non-public row that is not the target's is HELD"
+         claim carrying a non-public row that is not the target's is HELD, and the other \
+         listed claims still move"
     )?;
     if report.unenforced.is_empty() {
         writeln!(
@@ -2099,6 +2143,12 @@ async fn reverse_batch(
             .into_iter()
             .filter(|(k, _)| res.rows.contains_key(k)),
     );
+    let (_, follower_edges) = follower_edges(conn, &attached, &cand_vec).await?;
+    attached.extend(
+        follower_edges
+            .into_iter()
+            .filter(|(k, _)| res.rows.contains_key(k)),
+    );
 
     // ---- rows: the CAS; an unrecorded non-public row would be widened ----
     // A declared edge goes back by its declaration (see `declared`).
@@ -2308,28 +2358,40 @@ async fn reverse_batch(
         .map(|(i, o, v)| (i, (o, v)))
         .collect()
     };
+    // An experiment, a result or an analysis is back when its claim is.
+    let nodes = regroup::node_types(conn).await?;
+    let follows_claim =
+        regroup::claim_followers(conn, &nodes, &[], &regroup::follower_endpoints(&ends)).await?;
     let moved_cl: Vec<Uuid> = ends
         .values()
         .flat_map(|e| [&e.source, &e.target])
-        .filter(|(id, ty)| ty == "claim" && res.claim_posts.contains_key(id))
-        .map(|(id, _)| *id)
+        .filter(|(_, ty)| ty == "claim")
+        .map(|(id, _)| id)
+        .chain(follows_claim.values())
+        .filter(|id| res.claim_posts.contains_key(id))
+        .copied()
         .collect();
     let cl_now: BTreeMap<Uuid, (Uuid, String)> = fetch_claims(conn, &moved_cl, false)
         .await?
         .into_iter()
         .map(|c| (c.id, (c.owner, c.visibility)))
         .collect();
+    let claim_pending = |id: &Uuid| -> bool {
+        prior_claims.get(id).is_some_and(|r| {
+            res.claim_posts.contains_key(id)
+                && cl_now.get(id) != Some(&(r.owner_group_id, r.visibility.clone()))
+        })
+    };
     let pending = |(id, ty): &(Uuid, String)| -> bool {
         match ty.as_str() {
-            "claim" => prior_claims.get(id).is_some_and(|r| {
-                res.claim_posts.contains_key(id)
-                    && cl_now.get(id) != Some(&(r.owner_group_id, r.visibility.clone()))
-            }),
+            "claim" => claim_pending(id),
             "evidence" => res
                 .rows
                 .get(&("evidence".to_string(), id.to_string()))
                 .is_some_and(|r| ev_now.get(id) != Some(&(r.owner_group_id, r.visibility.clone()))),
-            _ => false,
+            _ => follows_claim
+                .get(&(ty.clone(), *id))
+                .is_some_and(claim_pending),
         }
     };
     let mut deferred: BTreeSet<String> = BTreeSet::new();

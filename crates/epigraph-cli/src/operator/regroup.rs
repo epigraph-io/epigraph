@@ -559,7 +559,7 @@ pub async fn node_types(conn: &mut PgConnection) -> anyhow::Result<NodeTypes> {
 }
 
 /// A follower node `(entity type, id)` -> the claim whose tenancy it carries.
-type Followers = BTreeMap<(String, Uuid), Uuid>;
+pub(super) type Followers = BTreeMap<(String, Uuid), Uuid>;
 
 /// Migration 426: an experiment carries its hypothesis claim's tenancy, and
 /// a result its experiment's, through 426's follow triggers rather than
@@ -579,7 +579,7 @@ type Followers = BTreeMap<(String, Uuid), Uuid>;
 ///
 /// # Errors
 /// The read fails.
-async fn claim_followers(
+pub(super) async fn claim_followers(
     conn: &mut PgConnection,
     nodes: &NodeTypes,
     claims: &[Uuid],
@@ -628,7 +628,7 @@ async fn claim_followers(
 }
 
 /// The experiment, result and analysis endpoints of `ends` ([`claim_followers`]).
-fn follower_endpoints(ends: &BTreeMap<String, EdgeEnds>) -> Vec<Uuid> {
+pub(super) fn follower_endpoints(ends: &BTreeMap<String, EdgeEnds>) -> Vec<Uuid> {
     ends.values()
         .flat_map(|e| [&e.source, &e.target])
         .filter(|(_, ty)| matches!(ty.as_str(), "experiment" | "experiment_result" | "analysis"))
@@ -715,7 +715,7 @@ type NodeEdgeRow = (
 ///
 /// # Errors
 /// The read fails.
-async fn fetch_node_edges(
+pub(super) async fn fetch_node_edges(
     conn: &mut PgConnection,
     nodes: &NodeTypes,
     attached: &Snapshot,
