@@ -2371,6 +2371,11 @@ async fn below_471_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
         .execute(&mut *tx)
         .await
         .expect("471 re-applies after its undo");
+    // 564 re-states one of 471's bodies.
+    sqlx::raw_sql(&repo_file("migrations/564_blanked_resolution_labels.sql"))
+        .execute(&mut *tx)
+        .await
+        .expect("564 re-applies after 471");
     tx.commit().await.expect("commit");
     assert_eq!(catalog(&w.pool).await, with);
     w.settle(w.bob, ch, "accepted").await;
@@ -3027,6 +3032,136 @@ async fn a_seal_takes_the_vector_the_challenge_text_and_the_lesson(pool: PgPool)
         (0, gone.clone(), gone.clone(), gone)
     );
     assert_eq!(said(settled[1]).await, whole, "another claim's stay");
+}
+
+/// A resolution of a new claim of `w`'s team, one of that resolution, and the
+/// claim; each resolution carries a label of its author's beside its own two.
+async fn labelled(w: &World) -> (Uuid, [Uuid; 2]) {
+    let claim = w.private(w.team, "settled").await;
+    let ch = w.challenge(w.bob, claim).await;
+    let first = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+    let on_it = w.challenge(w.bob, first).await;
+    let second = w
+        .settle(w.alice, on_it, "rejected")
+        .await
+        .resolution_claim_id;
+    let n = sqlx::query("UPDATE claims SET labels = labels || 'A WORD'::text WHERE id = ANY($1)")
+        .bind([first, second].as_slice())
+        .execute(&w.pool)
+        .await
+        .expect("label")
+        .rows_affected();
+    assert_eq!(n, 2);
+    (claim, [first, second])
+}
+
+async fn labels(w: &World, claim: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT labels FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(&w.pool)
+        .await
+        .expect("labels")
+}
+
+/// A resolution blanked by a seal keeps no label, at either level (564). One
+/// about another claim keeps its own, and so does one with ciphertext of its
+/// own, which this act does not write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_the_labels_of_the_resolutions_it_blanks(pool: PgPool) {
+    let w = world(pool).await;
+    let (claim, taken) = labelled(&w).await;
+    let (_, kept) = labelled(&w).await;
+    let (other, [own, about_own]) = labelled(&w).await;
+    let whole = labels(&w, kept[0]).await;
+    assert_eq!(whole.len(), 3, "CALIBRATION: {whole:?}");
+    w.seal(claim, w.team).await;
+    for r in taken {
+        assert_eq!(labels(&w, r).await, Vec::<String>::new());
+    }
+    for r in kept {
+        assert_eq!(labels(&w, r).await, whole, "another claim's stay");
+    }
+    w.seal(own, w.team).await;
+    w.seal(other, w.team).await;
+    assert_eq!(labels(&w, own).await, whole, "sealed for itself");
+    assert_eq!(labels(&w, about_own).await, Vec::<String>::new());
+}
+
+/// 564's undo restores 471's body, under which the labels stay, and refuses
+/// where it is not the last word; 564 refuses a body it was not written from.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_564_undo_restores_471s_body_and_564_re_applies(pool: PgPool) {
+    let w = world(pool).await;
+    let with = catalog(&w.pool).await;
+    let undo = &repo_file("docs/runbooks/564-undo.sql");
+    let up = &repo_file("migrations/564_blanked_resolution_labels.sql");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(undo)
+            .execute(&w.pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        let now = catalog(&w.pool).await;
+        let changed: Vec<_> = now.symmetric_difference(&with).collect();
+        assert_eq!(changed.len(), 2, "{run}: {changed:?}");
+        assert!(changed
+            .iter()
+            .all(|l| l.starts_with("fn epigraph_resolution_scrub()")));
+    }
+    let body: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc WHERE oid = 'public.epigraph_resolution_scrub()'::regprocedure",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .expect("body");
+    assert!(repo_file("migrations/471_resolutions_are_claims.sql").contains(&body));
+    let (claim, taken) = labelled(&w).await;
+    w.seal(claim, w.team).await;
+    assert_eq!(labels(&w, taken[0]).await.len(), 3, "471 kept them");
+
+    let apply = |sql: String| {
+        let pool = w.pool.clone();
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            let done = sqlx::raw_sql(&sql).execute(&mut *tx).await;
+            match done {
+                Ok(_) => tx.commit().await.map(|()| String::new()),
+                Err(e) => Ok(e
+                    .as_database_error()
+                    .and_then(|d| d.code().map(|c| c.to_string()))
+                    .expect("a refusal")),
+            }
+            .expect("commit")
+        }
+    };
+    assert_eq!(apply(up.clone()).await, "", "564 re-applies");
+    assert_eq!(catalog(&w.pool).await, with);
+    assert_eq!(apply(up.clone()).await, "55000", "not over its own body");
+    let later = up
+        .split_once("-- 471's body; delta")
+        .expect("the function")
+        .1
+        .split_once('\n')
+        .expect("a line")
+        .1
+        .replace("    LOOP\n", "    -- later\n    LOOP\n");
+    assert_eq!(apply(later).await, "", "a later body");
+    let theirs = catalog(&w.pool).await;
+    assert_ne!(theirs, with);
+    // On one connection: the script opens a transaction and a refusal leaves it
+    // aborted, so it is closed here before the connection goes back.
+    let mut conn = w.pool.acquire().await.expect("a connection");
+    let refused = sqlx::raw_sql(undo).execute(&mut *conn).await;
+    let code = refused
+        .expect_err("the undo refuses a later body")
+        .as_database_error()
+        .and_then(|d| d.code().map(|c| c.to_string()));
+    assert_eq!(code.as_deref(), Some("55000"));
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *conn)
+        .await
+        .expect("close it");
+    drop(conn);
+    assert_eq!(catalog(&w.pool).await, theirs);
 }
 
 /// A seal waits for the resolutions being written about those it takes, also
