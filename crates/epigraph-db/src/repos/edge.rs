@@ -1075,6 +1075,30 @@ impl EdgeRepository {
         Ok(())
     }
 
+    /// The per-claim link lock of `claim`, exclusive
+    /// ([`Self::lock_link_endpoint_for_repoint`]) or shared
+    /// ([`Self::lock_link_endpoints_shared`]), if no other session is in its way:
+    /// `false`, and nothing taken, if one is. For a writer that holds claim rows.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn try_lock_link_endpoint(
+        conn: &mut sqlx::PgConnection,
+        claim: Uuid,
+        exclusive: bool,
+    ) -> Result<bool, DbError> {
+        let sql = if exclusive {
+            "SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))"
+        } else {
+            "SELECT pg_try_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))"
+        };
+        Ok(sqlx::query_scalar(sql)
+            .bind(LINK_ENDPOINT_LOCK)
+            .bind(claim)
+            .fetch_one(&mut *conn)
+            .await?)
+    }
+
     /// The claims that `claims`' links in force name at either end (an evidence
     /// end's claim with them), and `claims` themselves, locked `FOR KEY SHARE` in
     /// id order. For a writer that is about to re-point those links: the tenancy
@@ -1179,7 +1203,8 @@ impl EdgeRepository {
     /// UPDATE` and each claim of `chain` (its canonical, then what replaced it) `FOR
     /// SHARE`, each at its place in the one id order. The links of `chain` name every
     /// other duplicate of the same canonical, so two un-marks of one canonical need
-    /// each other's row.
+    /// each other's row. The move of a superseded claim's links takes the same, with
+    /// that claim for `dup` and its replacements for `chain`.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.

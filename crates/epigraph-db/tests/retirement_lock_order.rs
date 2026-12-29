@@ -8,7 +8,9 @@
 mod fixture;
 
 use epigraph_core::{ClaimId, TruthValue};
-use epigraph_db::{ClaimRepository, ConsolidateMode, DbError, SupersedeActor, SupersedeTool};
+use epigraph_db::{
+    ClaimRepository, ConsolidateMode, DbError, EdgeRepository, SupersedeActor, SupersedeTool,
+};
 use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
@@ -328,4 +330,289 @@ async fn one_transaction_waits_for_a_linked_claim_before_it_retires(pool: PgPool
         assert_eq!(links_on(&pool, retired).await, 0, "{what}");
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The two moves of a supersession's links: onto the recorded successor, and onto the
+/// head of its chain.
+const MOVES: [&str; 2] = ["the successor", "the head"];
+
+/// A move of the links of `old`, superseded by `new`. It gives up a wait for a lock
+/// after `patience`.
+async fn move_onto(
+    pool: PgPool,
+    which: &'static str,
+    (old, new): (Uuid, Uuid),
+    patience: &'static str,
+) -> Result<(), DbError> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("SELECT set_config('lock_timeout', $1, false)")
+        .bind(patience)
+        .execute(&mut *conn)
+        .await?;
+    let moved = if which == "the head" {
+        let (_scoped, viewer) = fixture::bypass(&pool).await;
+        ClaimRepository::migrate_superseded_edges_to_head_conn(&mut conn, &viewer, old, new)
+            .await
+            .map(|_| ())
+    } else {
+        ClaimRepository::migrate_superseded_edges_conn(&mut conn, old, new)
+            .await
+            .map(|_| ())
+    };
+    sqlx::query("RESET lock_timeout")
+        .execute(&mut *conn)
+        .await?;
+    moved
+}
+
+impl Writer {
+    /// `claim` superseded, its links not moved: `(claim, successor)`.
+    async fn superseded(&self, claim: Uuid) -> (Uuid, Uuid) {
+        match self.act("supersession", claim).await {
+            Retired::Superseded(old, new) => (old, new),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// A move of a supersession's links holds neither the old claim nor the one it moves
+/// onto while it waits for a linked claim with a lower id: a seal of the two takes the
+/// lower first. Mutation: either move without `lock_move_onto`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supersession_waits_for_a_linked_claim_before_it_holds_its_successor(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let mut wrong = Vec::new();
+    for which in MOVES {
+        let (low, old) = (w.claim(id(1)).await, w.claim(id(5)).await);
+        w.link(Uuid::new_v4(), low, old).await;
+        let act = w.superseded(old).await;
+        let mut seal = pool.begin().await.expect("begin");
+        hold(&mut seal, "claims", &[low], "FOR UPDATE")
+            .await
+            .expect("hold");
+        let moved = tokio::spawn(move_onto(pool.clone(), which, act, "0"));
+        until_waiting(&pool, 1).await;
+        if let Err(e) = hold(&mut seal, "claims", &[old, act.1], "FOR UPDATE NOWAIT").await {
+            wrong.push(format!("{which}: {e}"));
+        }
+        seal.rollback().await.expect("release");
+        moved.await.expect("join").expect("the move goes through");
+        assert_eq!(links_on(&pool, old).await, 0, "{which}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A link that lands on the old claim while its move waits: the move takes the claim at
+/// its other end before the link. A retirement of that claim takes them so. Mutation:
+/// either move without `lock_move_onto`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supersession_takes_the_far_end_of_a_late_link_before_the_link(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let mut wrong = Vec::new();
+    for which in MOVES {
+        let (low, old, late) = (
+            w.claim(id(1)).await,
+            w.claim(id(5)).await,
+            w.claim(id(8)).await,
+        );
+        w.link(Uuid::new_v4(), low, old).await;
+        let act = w.superseded(old).await;
+        let mut first = pool.begin().await.expect("begin");
+        hold(&mut first, "claims", &[low], "FOR UPDATE")
+            .await
+            .expect("hold");
+        let moved = tokio::spawn(move_onto(pool.clone(), which, act, "0"));
+        until_waiting(&pool, 1).await;
+        let link = w.link(Uuid::new_v4(), late, old).await;
+        let mut other = pool.begin().await.expect("begin");
+        hold(&mut other, "claims", &[late], "FOR UPDATE")
+            .await
+            .expect("hold");
+        first.rollback().await.expect("release");
+        // The move waits again, now for `late`.
+        until_waiting(&pool, 1).await;
+        if let Err(e) = hold(&mut other, "edges", &[link], "FOR UPDATE NOWAIT").await {
+            wrong.push(format!("{which}: {e}"));
+        }
+        other.rollback().await.expect("release");
+        moved.await.expect("join").expect("the move goes through");
+        assert_eq!(links_on(&pool, old).await, 0, "{which}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A link writer holds the link locks of its claims before it asks for their rows. A
+/// move that finds the lock taken waits for it without a row. Mutation: `lock_move_onto`
+/// waits for the link locks in its first round.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supersession_waits_for_a_link_writer_without_a_row(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let mut wrong = Vec::new();
+    for which in MOVES {
+        let (far, old) = (w.claim(id(1)).await, w.claim(id(5)).await);
+        w.link(Uuid::new_v4(), far, old).await;
+        let act = w.superseded(old).await;
+        let mut writer = pool.begin().await.expect("begin");
+        EdgeRepository::lock_link_endpoints_shared(&mut writer, &[old, act.1])
+            .await
+            .expect("the writer's link locks");
+        let moved = tokio::spawn(move_onto(pool.clone(), which, act, "0"));
+        until_waiting(&pool, 1).await;
+        let rows = [far, old, act.1];
+        if let Err(e) = hold(&mut writer, "claims", &rows, "FOR UPDATE NOWAIT").await {
+            wrong.push(format!("{which}: {e}"));
+        }
+        writer.rollback().await.expect("release");
+        moved.await.expect("join").expect("the move goes through");
+        assert_eq!(links_on(&pool, old).await, 0, "{which}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A claim superseded four times over, its first move still to come: the claims in the
+/// middle of the chain take their place in the one id order too. The move waits for the
+/// lowest of the chain and holds none of the others. Mutation: `lock_move_onto` with
+/// the head for the chain.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_onto_the_head_takes_the_chain_in_id_order(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    // The act draws the ids: ask for a chain whose lowest is neither its first nor its
+    // last two, which the links of the old claim and of the head name.
+    let (old, chain) = loop {
+        let old = w.claim(id(0xffff_ffff)).await;
+        let mut chain: Vec<Uuid> = Vec::new();
+        for _ in 0..4 {
+            let at = chain.last().copied().unwrap_or(old);
+            chain.push(w.superseded(at).await.1);
+        }
+        if chain.iter().min() == Some(&chain[1]) {
+            break (old, chain);
+        }
+    };
+    let far = w.claim(id(1)).await;
+    w.link(Uuid::new_v4(), far, old).await;
+    let mut seal = pool.begin().await.expect("begin");
+    hold(&mut seal, "claims", &[chain[1]], "FOR UPDATE")
+        .await
+        .expect("hold");
+    let moved = tokio::spawn(move_onto(pool.clone(), "the head", (old, chain[0]), "0"));
+    until_waiting(&pool, 1).await;
+    let others = [old, chain[0], chain[2], chain[3]];
+    let free = hold(&mut seal, "claims", &others, "FOR UPDATE NOWAIT").await;
+    seal.rollback().await.expect("release");
+    moved.await.expect("join").expect("the move goes through");
+    assert_eq!(free, Ok(()));
+    assert_eq!(
+        (links_on(&pool, old).await, links_on(&pool, chain[3]).await),
+        (0, 1)
+    );
+}
+
+/// The head is superseded, with a link of its own, while the move waits for it: the move
+/// starts again with the new head and takes the claims of its links first. Mutation:
+/// `lock_move_onto` without the second look at the chain.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_starts_again_when_its_head_was_replaced(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let (low, far, old) = (
+        w.claim(id(1)).await,
+        w.claim(id(2)).await,
+        w.claim(id(5)).await,
+    );
+    w.link(Uuid::new_v4(), far, old).await;
+    let act = w.superseded(old).await;
+    let mut revision = pool.begin().await.expect("begin");
+    let (head, _) = ClaimRepository::supersede_act_conn(
+        &mut revision,
+        None,
+        ClaimId::from_uuid(act.1),
+        "the third wording",
+        TruthValue::clamped(0.8),
+        "wording",
+        w.actor(),
+    )
+    .await
+    .expect("supersession of the head");
+    let moved = tokio::spawn(move_onto(pool.clone(), "the head", act, "0"));
+    until_waiting(&pool, 1).await;
+    // Without the trigger, whose lock on `low` would last until the commit: a seal holds
+    // `low` from before it.
+    for sql in [
+        "SET LOCAL session_replication_role = replica",
+        &format!(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                visibility, owner_group_id) \
+             VALUES ('{low}', 'claim', '{head}', 'claim', 'supports', 'public', '{}')",
+            w.group
+        ),
+        "SET LOCAL session_replication_role = origin",
+    ] {
+        sqlx::query(sql)
+            .execute(&mut *revision)
+            .await
+            .expect("link of the new head");
+    }
+    let mut seal = pool.begin().await.expect("begin");
+    hold(&mut seal, "claims", &[low], "FOR UPDATE")
+        .await
+        .expect("hold");
+    revision.commit().await.expect("commit");
+    // The move goes on and waits again, now for `low`.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    until_waiting(&pool, 1).await;
+    let free = hold(
+        &mut seal,
+        "claims",
+        &[old, act.1, head],
+        "FOR UPDATE NOWAIT",
+    )
+    .await;
+    seal.rollback().await.expect("release");
+    moved.await.expect("join").expect("the move goes through");
+    assert_eq!(free, Ok(()));
+    assert_eq!(
+        (links_on(&pool, old).await, links_on(&pool, head).await),
+        (0, 2)
+    );
+}
+
+/// A move whose wait runs out fails as a lock conflict, which its callers answer as one
+/// to retry, and has moved nothing; the next one moves the links.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supersession_whose_wait_runs_out_moves_nothing(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    for which in MOVES {
+        let (low, high, old) = (
+            w.claim(id(1)).await,
+            w.claim(id(8)).await,
+            w.claim(id(5)).await,
+        );
+        w.link(Uuid::new_v4(), low, old).await;
+        w.link(Uuid::new_v4(), old, high).await;
+        let act = w.superseded(old).await;
+        for held in [low, high] {
+            let mut other = pool.begin().await.expect("begin");
+            hold(&mut other, "claims", &[held], "FOR UPDATE")
+                .await
+                .expect("hold");
+            let lost = move_onto(pool.clone(), which, act, "200ms").await;
+            other.rollback().await.expect("release");
+            let lost = lost.expect_err("an end is held");
+            assert!(lost.is_lock_conflict(), "{which}: {lost}");
+            assert_eq!(links_on(&pool, old).await, 2, "{which}");
+        }
+        let mut writer = pool.begin().await.expect("begin");
+        EdgeRepository::lock_link_endpoints_shared(&mut writer, &[act.1])
+            .await
+            .expect("a writer's link lock");
+        let lost = move_onto(pool.clone(), which, act, "200ms").await;
+        writer.rollback().await.expect("release");
+        let lost = lost.expect_err("the link lock is held");
+        assert!(lost.is_lock_conflict(), "{which}: {lost}");
+        assert_eq!(links_on(&pool, old).await, 2, "{which}");
+        move_onto(pool.clone(), which, act, "0")
+            .await
+            .expect("the move goes through");
+        assert_eq!(links_on(&pool, old).await, 0, "{which}");
+    }
 }

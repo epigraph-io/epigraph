@@ -3384,8 +3384,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "edge.rs",
         "lock_claims_of_unmark_conn",
-        "WRITE-PATH LOCK (backlog wave e9), crate-private to the un-mark: the duplicate's row \
-         `FOR UPDATE` and the canonical's chain `FOR SHARE`, each at its place among the claims \
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the un-mark and the move of a \
+         supersession: the duplicate's (superseded claim's) row `FOR UPDATE` and the chain of its \
+         canonical (replacement) `FOR SHARE`, each at its place among the claims \
          of `lock_claims_of_links_conn`, in one id order. It returns nothing.",
     ),
     (
@@ -3444,6 +3445,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE-PATH LOCK: `lock_link_fact` on those links a document ingest names that no row \
          states yet, by the probe of the create that follows, on the ingest's own transaction. \
          The probe decides only which locks are taken; nothing is returned.",
+    ),
+    (
+        "edge.rs",
+        "try_lock_link_endpoint",
+        "WRITE-PATH LOCK, crate-private to the supersession cascade: the per-claim advisory link \
+         lock of one claim if it is free, on the cascade's own privileged transaction. Names no \
+         table; it returns whether it was taken.",
     ),
     (
         "edge.rs",
@@ -8090,20 +8098,26 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "EdgeRepository::lock_link_endpoint_for_repoint",
             "EdgeRepository::lock_link_endpoints_shared",
+            "EdgeRepository::try_lock_link_endpoint",
+        ],
+    ),
+    // write: the locks of the move below on the superseded claim, the chain that its spliced
+    // walk admitted and the claims and workflows at the ends of their links; the chain is
+    // read again under them, and the locks return nothing.
+    (
+        "claim.rs",
+        "lock_move_onto",
+        &[
+            "EdgeRepository::lock_claims_of_unmark_conn",
+            "lock_repoint_destination",
         ],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
-    // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
-    // the locks are advisory or `FOR KEY SHARE`, on that head and on the plans its links join, and read nothing back.
+    // re-points the superseded claim's edges to the head of the chain the spliced read admitted.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
-        &[
-            "EdgeRepository::lock_plans_of_links_conn",
-            "lock_repoint_destination",
-            "migrate_superseded_edges",
-            "require_privileged_session",
-        ],
+        &["migrate_superseded_edges", "require_privileged_session"],
     ),
     // session: as `search_by_embedding_scoped_in_space` (below): the novelty gate's kNN (backlog
     // b00aa40e).
