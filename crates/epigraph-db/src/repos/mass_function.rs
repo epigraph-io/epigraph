@@ -472,9 +472,59 @@ pub enum BbaRetractError {
     /// that frame ([`ONE_LIVE_UNSLOTTED_INDEX`], migration 372).
     #[error("refused: {0}")]
     State(String),
+    /// The row's claim is sealed and the reason is the caller's own text. The
+    /// message opens with [`super::claim::CLAIM_SEALED`]: a transport sends it
+    /// as it stands, so that the code is read.
+    #[error("{0}")]
+    Sealed(String),
     /// Anything else.
     #[error(transparent)]
     Db(#[from] DbError),
+}
+
+/// The one reason a caller may give for retracting or un-retracting a BBA of a
+/// sealed claim: that there is one and it is not written down.
+pub const SEALED_RETRACT_REASON: &str = "withheld";
+
+/// The server's own reason for retracting an agent's assessment that its
+/// human's replaces (`routes::assess`). Fixed text that says nothing about the
+/// claim, so a sealed claim takes it too.
+pub const ASSESSMENT_SUPERSEDED_REASON: &str =
+    "assessment superseded by the agent's human's assessment slot: the agent assessed this claim \
+     before it was linked to its human";
+
+/// Refuse `reason` for BBA `id` when the BBA's claim is sealed and `reason` is
+/// not one of the fixed texts above: the retraction keeps it on the row and in
+/// its audit record, both readable beside the sealed claim.
+///
+/// Asked before the definer writes. A seal in flight is waited for
+/// ([`super::claim::claim_is_sealed_conn`]). A row this session cannot read, or
+/// whose claim it cannot read, passes: the definer answers it.
+async fn refuse_own_words_on_sealed_claim(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    reason: &str,
+) -> Result<(), BbaRetractError> {
+    if [SEALED_RETRACT_REASON, ASSESSMENT_SUPERSEDED_REASON].contains(&reason.trim()) {
+        return Ok(());
+    }
+    let claim: Option<Uuid> = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. Guards the caller's own retraction of this row; not a disclosure to a caller.
+        SELECT claim_id FROM mass_functions WHERE id = $1"#,
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(DbError::from)?;
+    let Some(claim) = claim else { return Ok(()) };
+    if !super::claim::claim_is_sealed_conn(conn, claim).await? {
+        return Ok(());
+    }
+    Err(BbaRetractError::Sealed(format!(
+        "{}: claim {claim} is sealed, and a retraction on a sealed claim keeps no text of the \
+         caller's: send the reason \"{SEALED_RETRACT_REASON}\"; nothing was written",
+        super::claim::CLAIM_SEALED
+    )))
 }
 
 /// The refusal of 184's retract / un-retract definers as a
@@ -1346,13 +1396,16 @@ impl MassFunctionRepository {
     /// [`BbaRetractError::NotFound`] for a missing or unreadable row (one
     /// answer for both), [`BbaRetractError::Forbidden`] when the session may
     /// not retract it, [`BbaRetractError::InvalidReason`] for an empty or
-    /// over-long reason, [`BbaRetractError::Db`] otherwise.
+    /// over-long reason, [`BbaRetractError::Sealed`] for a reason other than
+    /// [`SEALED_RETRACT_REASON`] on a sealed claim, [`BbaRetractError::Db`]
+    /// otherwise.
     pub async fn retract_conn(
         conn: &mut sqlx::PgConnection,
         id: Uuid,
         reason: &str,
         admin: Option<super::claim::AdminToken>,
     ) -> Result<BbaRetraction, BbaRetractError> {
+        refuse_own_words_on_sealed_claim(&mut *conn, id, reason).await?;
         let out: serde_json::Value =
             sqlx::query_scalar("SELECT public.epigraph_retract_mass_function($1, $2, $3, $4)")
                 .bind(id)
@@ -1440,6 +1493,7 @@ impl MassFunctionRepository {
         reason: &str,
         admin: Option<super::claim::AdminToken>,
     ) -> Result<BbaUnretraction, BbaRetractError> {
+        refuse_own_words_on_sealed_claim(&mut *conn, id, reason).await?;
         let out: serde_json::Value =
             sqlx::query_scalar("SELECT public.epigraph_unretract_mass_function($1, $2, $3, $4)")
                 .bind(id)

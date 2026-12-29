@@ -3542,6 +3542,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "mass_function.rs",
+        "refuse_own_words_on_sealed_claim",
+        "WRITE path: the claim of the ONE BBA the caller is about to retract or restore, and \
+         whether it is sealed, on the act's own transaction. A row this session cannot read \
+         yields no answer here, and the act then answers it as missing. It projects no row \
+         content.",
+    ),
+    (
+        "mass_function.rs",
         "retract_conn",
         "WRITE through migration 184's SECURITY DEFINER `epigraph_retract_mass_function` \
          (ruling R-79). The function takes the retractor from the session's \

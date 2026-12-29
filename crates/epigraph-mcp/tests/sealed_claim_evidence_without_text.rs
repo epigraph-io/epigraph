@@ -17,7 +17,8 @@
 //! * each field that holds text is refused with `EVS01`, by name, never
 //!   repeated, and is kept in no table; a seal that commits while the call
 //!   waits is seen;
-//! * the BBA is retracted like any other;
+//! * the BBA is retracted like any other, but `retract_bba` and `unretract_bba`
+//!   take one fixed reason: any other is refused and kept in no table;
 //! * an open claim still needs `evidence_data`;
 //! * `submit_ds_evidence` on a sealed claim takes an `evidence_type` and a
 //!   `locality_tag` from their fixed lists only, and a repeat of it moves a
@@ -39,12 +40,15 @@ mod common;
 
 use common::{build_scoped_test_server, first_text};
 use epigraph_auth::{AuthContext, ClientType};
+use epigraph_db::repos::mass_function::SEALED_RETRACT_REASON;
 use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
 };
 use epigraph_db::Viewer;
 use epigraph_mcp::errors::McpError;
-use epigraph_mcp::tools::bba_retract::{retract_bba, RetractBbaParams};
+use epigraph_mcp::tools::bba_retract::{
+    retract_bba, unretract_bba, RetractBbaParams, UnretractBbaParams,
+};
 use epigraph_mcp::tools::claims::update_with_evidence;
 use epigraph_mcp::tools::ds::submit_ds_evidence;
 use epigraph_mcp::types::{SubmitDsEvidenceParams, UpdateWithEvidenceParams};
@@ -830,7 +834,7 @@ async fn evidence_without_text_is_retracted_by_its_bba(pool: PgPool) {
     let viewer = Viewer::resolve(&pool, w.human).await.expect("viewer");
     let retract: RetractBbaParams = serde_json::from_value(json!({
         "mass_function_id": said["mass_function_id"],
-        "reason": "sent twice",
+        "reason": SEALED_RETRACT_REASON,
     }))
     .expect("params");
     retract_bba(&w.server, &viewer, retract, Some(&auth))
@@ -848,6 +852,83 @@ async fn evidence_without_text_is_retracted_by_its_bba(pool: PgPool) {
     assert_repeat(&err, &said["mass_function_id"], "retracted");
     assert!(err.message.contains("retracted since"), "{err:?}");
     assert_eq!(belief(&pool, w.sealed).await, back);
+}
+
+/// Whether BBA `id` is retracted, and the reason it keeps.
+async fn retraction(pool: &PgPool, id: &Value) -> (bool, Option<String>) {
+    sqlx::query_as(
+        "SELECT retracted_at IS NOT NULL, retract_reason FROM mass_functions WHERE id = $1::uuid",
+    )
+    .bind(id.as_str().expect("an id"))
+    .fetch_one(pool)
+    .await
+    .expect("the BBA")
+}
+
+/// Retracting and un-retracting a BBA of a sealed claim keep no words of the
+/// caller's: another reason than the fixed one is refused by the claim's code
+/// and changes nothing. An open claim keeps any reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_on_a_sealed_claim_keeps_no_word(pool: PgPool) {
+    let w = world(&pool).await;
+    let auth = token(w.human, WRITES);
+    let viewer = Viewer::resolve(&pool, w.human).await.expect("viewer");
+    let act = |undo: bool, id: Value, reason: &str| {
+        let params = json!({ "mass_function_id": id, "reason": reason });
+        let (server, viewer, auth) = (&w.server, &viewer, Some(&auth));
+        async move {
+            if undo {
+                let params: UnretractBbaParams = serde_json::from_value(params).expect("params");
+                unretract_bba(server, viewer, params, auth).await
+            } else {
+                let params: RetractBbaParams = serde_json::from_value(params).expect("params");
+                retract_bba(server, viewer, params, auth).await
+            }
+        }
+    };
+    let params = textless(w.sealed, true, 0.9, json!({}));
+    let said = send(&w, &pool, w.human, Some(&auth), params)
+        .await
+        .expect("filed");
+    let bba = said["mass_function_id"].clone();
+    let kept = Some(SEALED_RETRACT_REASON.to_string());
+    for (undo, before) in [(false, (false, None)), (true, (true, kept))] {
+        let served = belief(&pool, w.sealed).await;
+        let err = act(undo, bba.clone(), WORD).await.expect_err("own words");
+        assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "undo {undo}: {err:?}");
+        assert_eq!(
+            err.data,
+            Some(json!({ "kind": "conflict", "code": "claim_sealed" })),
+            "undo {undo}: {err:?}"
+        );
+        assert!(err.message.contains("\"withheld\""), "{err:?}");
+        assert!(!err.message.contains(WORD), "{err:?}");
+        assert_eq!(retraction(&pool, &bba).await, before, "undo {undo}");
+        assert_eq!(belief(&pool, w.sealed).await, served, "undo {undo}");
+        assert_eq!(tables_with_word(&pool).await, Vec::<String>::new());
+        act(undo, bba.clone(), SEALED_RETRACT_REASON)
+            .await
+            .expect("the fixed reason");
+        assert_eq!(retraction(&pool, &bba).await.0, !undo, "undo {undo}");
+    }
+
+    let text = json!({ "evidence_data": "measured" });
+    let said = send(
+        &w,
+        &pool,
+        w.human,
+        Some(&auth),
+        textless(w.open, true, 0.9, text),
+    )
+    .await
+    .expect("filed on the open claim");
+    let bba = said["mass_function_id"].clone();
+    for undo in [false, true] {
+        act(undo, bba.clone(), WORD)
+            .await
+            .expect("CONTROL: an open claim keeps any reason");
+    }
+    assert!(!tables_with_word(&pool).await.is_empty(), "CONTROL");
 }
 
 async fn binary_frame(pool: &PgPool) -> Uuid {

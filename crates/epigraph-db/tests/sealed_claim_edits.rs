@@ -2,7 +2,8 @@
 //! labels or properties refuses one with `claim_sealed` and writes nothing,
 //! and an edit that waited for a seal of the same claim is refused by it. A
 //! duplicate mark and a retraction stand when either of their claims is
-//! sealed, and keep no text of their reason.
+//! sealed, and keep no text of their reason. A retraction of one of its BBAs
+//! takes a fixed reason only.
 //!
 //! The claims here are sealed by the seal itself
 //! (`PrivatizationRepository::seal_claims_conn`), so the row carries the
@@ -18,12 +19,13 @@
 use std::time::{Duration, Instant};
 
 use epigraph_core::ClaimId;
+use epigraph_db::repos::mass_function::{self, BbaRetractError};
 use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
 };
 use epigraph_db::{
     AdminClaimAction, AdminToken, ClaimRepository, DbError, DuplicateProvenance,
-    HypothesisRepository, PatchClaimInput, RefusalKind, Viewer,
+    HypothesisRepository, MassFunctionRepository, PatchClaimInput, RefusalKind, Viewer,
 };
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
@@ -647,4 +649,63 @@ async fn an_act_that_waited_for_a_seal_withholds_its_reason(pool: PgPool) {
             assert_withheld(&pool, act, racing.await.expect("join"), a, &what).await;
         }
     }
+}
+
+/// A retraction of a BBA of a sealed claim keeps no words of the caller's own.
+/// The server's fixed reason stands, with which an agent's earlier assessment
+/// makes way for its human's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_on_a_sealed_claim_takes_only_a_fixed_reason(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed bba").await;
+    let claim = fixture::seed_group_claim(&pool, agent, group, "assessed, then sealed").await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('sealed bba', ARRAY['h0','h1']) \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("frame");
+    let bba: Uuid = sqlx::query_scalar(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+         VALUES ($1, $2, $3, '{\"0\": 0.6, \"0,1\": 0.4}') RETURNING id",
+    )
+    .bind(claim)
+    .bind(frame)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("the assessment");
+    let mut tx = pool.begin().await.expect("begin");
+    seal(&mut tx, claim, group).await;
+    sqlx::query(
+        "SELECT set_config('epigraph.principal_id', $1, true), \
+                set_config('epigraph.group_ids', $2, true), \
+                set_config('epigraph.writable_group_ids', $2, true)",
+    )
+    .bind(agent.to_string())
+    .bind(group.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("the agent's session");
+
+    let refused = MassFunctionRepository::retract_conn(&mut tx, bba, WORD, None).await;
+    match refused {
+        Err(BbaRetractError::Sealed(message)) => assert!(
+            message.starts_with("claim_sealed: ") && !message.contains(WORD),
+            "{message}"
+        ),
+        other => panic!("expected claim_sealed, got {other:?}"),
+    }
+    let done = MassFunctionRepository::retract_conn(
+        &mut tx,
+        bba,
+        mass_function::ASSESSMENT_SUPERSEDED_REASON,
+        None,
+    )
+    .await
+    .expect("the server's own reason");
+    assert_eq!(
+        done.retract_reason,
+        mass_function::ASSESSMENT_SUPERSEDED_REASON
+    );
 }

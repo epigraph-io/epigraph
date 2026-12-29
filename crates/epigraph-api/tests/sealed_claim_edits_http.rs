@@ -11,6 +11,9 @@
 //! calibration's list only: any other is the same 409. Sent again, neither
 //! moves a sealed claim's belief, nor an open one's.
 //!
+//! `POST /api/v1/mass-functions/:id/retract` and `/unretract` take one fixed
+//! reason on a sealed claim; any other is the same 409.
+//!
 //! `POST /api/v1/claims/:id/dedup` and `/retract` stand on a sealed claim; the
 //! text of their reason is then kept in no table and no log line, and the
 //! answer says so.
@@ -31,8 +34,9 @@ use axum::http::Request;
 use axum::routing::{patch, post};
 use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::{assess, belief, claims, versioning, workflows};
+use epigraph_api::routes::{assess, bba_retract, belief, claims, versioning, workflows};
 use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::repos::mass_function::SEALED_RETRACT_REASON;
 use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
 };
@@ -77,6 +81,14 @@ async fn app(pool: &PgPool) -> axum::Router {
         .route(
             "/api/v1/claims/:id/retract",
             post(versioning::retract_claim),
+        )
+        .route(
+            "/api/v1/mass-functions/:id/retract",
+            post(bba_retract::retract_bba),
+        )
+        .route(
+            "/api/v1/mass-functions/:id/unretract",
+            post(bba_retract::unretract_bba),
         )
         .route(
             "/api/v1/workflows/:id/outcome",
@@ -393,6 +405,58 @@ async fn a_belief_input_on_a_sealed_claim_carries_no_word(pool: PgPool) {
     let kinds = |kind: &str| vec![Some(kind.to_string()); 2];
     assert_eq!(stored(sealed).await.expect("BBAs"), kinds("empirical"));
     assert_eq!(stored(open).await.expect("BBAs"), kinds(WORD));
+}
+
+/// `POST /api/v1/mass-functions/:id/retract` and `/unretract` take one fixed
+/// reason on a sealed claim: any other is the same 409, and the BBA stays as it
+/// was. An open claim keeps any reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_on_a_sealed_claim_keeps_no_word(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-retraction").await;
+    let sealed = seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let open = seed_group_claim(&pool, agent, group, "an open claim").await;
+    seal(&pool, sealed, group).await;
+    oauth_client(&pool, agent, &["claims:write", "evidence:write"]).await;
+    let auth = token(
+        agent,
+        agent,
+        &["claims:read", "claims:write", "evidence:write"],
+    );
+    let before = row(&pool, sealed).await;
+    for (claim, reason) in [(sealed, SEALED_RETRACT_REASON), (open, WORD)] {
+        let uri = format!("/api/v1/claims/{claim}/assess");
+        let body = json!({ "evidence_type": "empirical", "methodology": "instrumental",
+                           "confidence": 0.9, "supports": true });
+        let (status, answer) = send(&app, &auth, "POST", &uri, &body).await;
+        assert!((200..300).contains(&status), "PREMISE: {status} {answer}");
+        let bba: Uuid = sqlx::query_scalar("SELECT id FROM mass_functions WHERE claim_id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("one BBA");
+        for (act, retracted) in [("retract", true), ("unretract", false)] {
+            let uri = format!("/api/v1/mass-functions/{bba}/{act}");
+            let state = || {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT retracted_at IS NOT NULL FROM mass_functions WHERE id = $1",
+                )
+                .bind(bba)
+                .fetch_one(&pool)
+            };
+            if claim == sealed {
+                let out = send(&app, &auth, "POST", &uri, &json!({ "reason": WORD })).await;
+                assert!(!out.1.to_string().contains(WORD), "{act}: {}", out.1);
+                assert_refused(&pool, sealed, &before, out, act).await;
+                assert_eq!(state().await.expect("the BBA"), !retracted, "{act}");
+                assert_eq!(tables_with_word(&pool).await, Vec::<String>::new());
+            }
+            let (status, answer) =
+                send(&app, &auth, "POST", &uri, &json!({ "reason": reason })).await;
+            assert_eq!(status, 200, "{act}: {answer}");
+            assert_eq!(state().await.expect("the BBA"), retracted, "{act}");
+        }
+    }
 }
 
 /// Both routes write one BBA per author and key, so the same call sent again

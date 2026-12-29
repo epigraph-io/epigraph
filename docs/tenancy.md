@@ -3038,6 +3038,10 @@ plaintext is one `pg_dump` away.
   encrypted successor, and those paths store plaintext. Unseal the claim first.
   `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
   retire nothing and are admitted: the sealed claim stays current.
+- **A retraction on a sealed claim keeps no words of the caller's own.**
+  `retract_bba`, `unretract_bba` and their HTTP routes take one reason there,
+  `withheld`, and refuse any other with `claim_sealed`: the reason is kept on the
+  BBA and in its audit record.
 - **A sealed claim is not edited in place.** A write of its labels or
   properties is refused with `claim_sealed` (HTTP 409, `details.code`; MCP
   `INVALID_REQUEST`, `data.code`) and writes nothing, on every route and tool,

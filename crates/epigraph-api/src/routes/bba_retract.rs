@@ -14,6 +14,8 @@
 //! * 403 for a readable BBA the caller may not retract, and for a token
 //!   without `claims:write`;
 //! * 400 for an empty or over-long reason;
+//! * 409 with `details.code` `claim_sealed` for a reason other than
+//!   `mass_function::SEALED_RETRACT_REASON` on a sealed claim;
 //! * 200 with `status: "retracted"` on the first retraction (one
 //!   `security_events` row, `mass_functions.retract`), and with
 //!   `status: "already_retracted"` on a repeat, which writes nothing.
@@ -115,7 +117,9 @@ pub async fn retract_bba(
                 field: "reason".to_string(),
                 reason,
             },
-            BbaRetractError::State(reason) => ApiError::Conflict { reason },
+            BbaRetractError::State(reason) | BbaRetractError::Sealed(reason) => {
+                ApiError::Conflict { reason }
+            }
             BbaRetractError::Db(e) => ApiError::DatabaseError {
                 message: e.to_string(),
             },
@@ -225,7 +229,9 @@ pub async fn unretract_bba(
                 field: "reason".to_string(),
                 reason,
             },
-            BbaRetractError::State(reason) => ApiError::Conflict { reason },
+            BbaRetractError::State(reason) | BbaRetractError::Sealed(reason) => {
+                ApiError::Conflict { reason }
+            }
             BbaRetractError::Db(e) => ApiError::DatabaseError {
                 message: e.to_string(),
             },
