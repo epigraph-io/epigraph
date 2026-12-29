@@ -2018,6 +2018,9 @@ async fn the_trigger_and_the_reown_carry_the_writer_rule_and_the_one_scope(pool:
             // evidence with the same rule as publicize, so it reads the scope.
             "epigraph_narrow_claims".to_string(),
             "epigraph_publicize_claims".to_string(),
+            // Migration 568's workflow publish re-meets the links of the rows
+            // it publishes with publicize's rule, so it reads the scope too.
+            "epigraph_publicize_workflow_rows".to_string(),
             "epigraph_reown_legacy_edges_to_signer".to_string(),
             // Migration 406's paper widening re-meets the edges on a widened
             // paper with publicize's rule, so it reads the scope too.
