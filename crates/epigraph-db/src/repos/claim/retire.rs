@@ -381,6 +381,19 @@ impl ClaimRepository {
             "supersede_conn (its edge migration re-points other writers' edges)",
         )
         .await?;
+        // The act holds the old claim until the move of its links asks for the claims
+        // they name: all of them first, in one id order, after the lock on the content
+        // that every writer of a claim takes before its first row. There is no
+        // successor to name yet.
+        let old_uuid: Uuid = old_claim_id.into();
+        let content_hash = ContentHasher::hash(new_content.as_bytes());
+        Self::lock_claim_any_visibility(&mut *conn, content_hash.as_slice(), actor.agent).await?;
+        crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+            &mut *conn,
+            &[old_uuid],
+            old_uuid,
+        )
+        .await?;
         // Unsigned: the privileged one-transaction form has no request
         // transport whose key could attest the act's edges (its callers are the
         // pool form and maintenance fixtures). A request path signs through

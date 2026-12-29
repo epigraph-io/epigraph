@@ -11882,6 +11882,17 @@ impl ClaimRepository {
         )
         .await?;
         let mut tx = conn.begin().await?;
+        // As `supersede_conn`: the content, then every claim that the act retires or
+        // the move of the links asks for, before the act holds one.
+        if let (Some(&first), true) = (source_ids.first(), mode.retires_sources()) {
+            let content_hash = ContentHasher::hash(merged_content.as_bytes());
+            Self::lock_claim_any_visibility(&mut tx, content_hash.as_slice(), acting_agent_id)
+                .await?;
+            crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+                &mut tx, source_ids, first,
+            )
+            .await?;
+        }
         // Unsigned: the privileged one-transaction form has no request
         // transport's key (pool form and maintenance fixtures); a request path
         // signs through `consolidate_act_conn` with its own key.

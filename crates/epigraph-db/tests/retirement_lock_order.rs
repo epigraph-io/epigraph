@@ -287,3 +287,45 @@ async fn a_consolidation_waits_for_a_linked_claim_before_it_holds_a_source(pool:
     assert_eq!(source_is_free, Ok(()));
     assert_eq!(links_on(&pool, source).await, 0);
 }
+
+/// The same of an act that retires and moves the links in one transaction, for a
+/// supersession and for a consolidation: it holds nothing it retires while it waits for
+/// a linked claim with a lower id. Mutation: `supersede_conn` or `consolidate_conn`
+/// without `lock_claims_of_retirement_conn`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_transaction_waits_for_a_linked_claim_before_it_retires(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let mut wrong = Vec::new();
+    for what in ["supersession", "consolidation"] {
+        let (low, retired) = (w.claim(id(1)).await, w.claim(id(5)).await);
+        w.link(Uuid::new_v4(), low, retired).await;
+        let second = w.claim(Uuid::new_v4()).await;
+        let mut merge = pool.begin().await.expect("begin");
+        hold(&mut merge, "claims", &[low], "FOR UPDATE")
+            .await
+            .expect("hold");
+        let (task_pool, agent, actor) = (pool.clone(), w.agent, w.actor());
+        let act = tokio::spawn(async move {
+            let next = format!("in place of {retired}");
+            if what == "supersession" {
+                let (old, truth) = (ClaimId::from_uuid(retired), TruthValue::clamped(0.8));
+                ClaimRepository::supersede(&task_pool, old, &next, truth, "wording", actor)
+                    .await
+                    .map(|_| ())
+            } else {
+                let (sources, mode) = ([retired, second], ConsolidateMode::Merge);
+                ClaimRepository::consolidate(&task_pool, &sources, &next, 0.6, mode, "one", agent)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        until_waiting(&pool, 1).await;
+        if let Err(e) = hold(&mut merge, "claims", &[retired], "FOR KEY SHARE NOWAIT").await {
+            wrong.push(format!("{what}: {e}"));
+        }
+        merge.rollback().await.expect("release");
+        act.await.expect("join").expect("the act goes through");
+        assert_eq!(links_on(&pool, retired).await, 0, "{what}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
