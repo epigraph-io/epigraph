@@ -1999,6 +1999,62 @@ async fn publicize_replaces_a_workflow_truth_value_copied_from_an_outcome_left_b
     );
 }
 
+/// `x` supports `y` and belongs, public, to a team that neither the person who stated
+/// the link nor the one who publishes `y` writes for. The link stays private then, and
+/// the readers `y` gains are not served what it gives `y`: they see the number of `y`'s
+/// own evidence, 1 - 0.4 / 2, and not 1 - 0.4 * (1 - 0.56 * 0.6) / 2.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publish_leaves_out_a_link_the_team_its_source_moved_to_did_not_state(pool: PgPool) {
+    const OWN: f64 = 0.6;
+    let s = app_role(&pool).await;
+    let theirs = team(&pool, "another team").await;
+    let (eve, eves) = fixture::seed_human_operator(&pool, "link-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "publisher").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    let (binary, _) = frames(&pool).await;
+    // Left with the link's author, and moved to the other team by an operator.
+    for (moved, counts) in [(false, true), (true, false)] {
+        let x = write(&pool, &s, eve, &format!("x {moved}"), "public", None).await;
+        let y = write(&pool, &s, dora, &format!("y {moved}"), "private", None).await;
+        for (claim, author) in [(x, eve), (y, dora)] {
+            drop_bbas(&pool, claim).await;
+            let ev = fixture::seed_evidence(&pool, claim, "testimony").await;
+            bba_on(&pool, claim, binary, author, ev, OWN).await;
+            refold(&pool, &s, author, claim).await;
+        }
+        let link = wire(&pool, x, eve, y, "supports").await;
+        sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
+            .bind(link)
+            .bind(eves)
+            .execute(&pool)
+            .await
+            .expect("stated by eve");
+        assert_eq!(tenancy(&pool, "edges", link).await.0, "group", "PREMISE");
+        if moved {
+            sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+                .bind(x)
+                .bind(theirs)
+                .execute(&pool)
+                .await
+                .expect("the operator's move");
+        }
+        let holds = if moved { theirs } else { eves };
+        let now = tenancy(&pool, "claims", x).await;
+        assert_eq!(now, ("public".to_string(), holds), "PREMISE");
+
+        publicize(&pool, &s, dora, &[y]).await.expect("public");
+        let shown = served_cache(&pool, &s, carol, y).await.0.expect("BetP");
+        let left = if counts { 1.0 - 0.56 * OWN } else { 1.0 };
+        let want = 1.0 - (1.0 - OWN) * left / 2.0;
+        assert_eq!(
+            reads_row(&pool, &s, carol, "edges", link).await,
+            counts,
+            "moved: {moved}, the link"
+        );
+        assert!((shown - want).abs() < 1e-9, "moved: {moved}, {shown}");
+    }
+}
+
 /// Publicize a claim at the deprecation marker that is still current, as
 /// `delete_step` left a soft-deleted step before migration 364 (which keeps
 /// such rows at 0.05; `delete_step` now retires the membership edge instead):
