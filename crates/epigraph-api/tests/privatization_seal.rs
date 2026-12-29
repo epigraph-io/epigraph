@@ -135,7 +135,15 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
             .is_some_and(|t| t.contains(&"entity_mentions")),
         "the seal preview must name the derived tables it destroys"
     );
-    assert!(effects.reversibility.is_some());
+    let lost = effects
+        .reversibility
+        .expect("the seal preview must say what an unseal does not bring back");
+    for needle in [
+        "from its match candidates and from the edges the matcher wrote",
+        "loses its signature too",
+    ] {
+        assert!(lost.contains(needle), "{needle:?}: {lost}");
+    }
     // Ruling R-5: the seal KEEPS an outsider's (writer-owned) challenge,
     // unencrypted, so the preview must say so rather than list `challenges`
     // as destroyed and nothing more.
@@ -165,6 +173,7 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
         "whatever group",
         "the losing claim when that challenge was accepted, the upheld one when it was rejected",
         "goes with that claim only",
+        "its labels but for the server's own two (resolution and telemetry)",
         "stay in plaintext, readable to that side's readers",
     ] {
         assert!(blanked.contains(needle), "{needle:?}: {blanked}");
@@ -175,12 +184,12 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
         .join("\n");
     for needle in [
         "a former group of the claim still holds",
-        "properties of the edges",
-        "include its words about both claims",
+        "properties that the edges to and from a sealed claim have",
+        "except the cross-source matcher's words on the edges it wrote that end at the claim",
         "provenance-log rows about those edges",
-        "An edge added while the claim is sealed keeps its properties in plaintext",
+        "An edge added while the claim is sealed keeps of its properties only listed keys",
         "evidence type and locality tag",
-        "the reason given when one is retracted",
+        "the reason given when one was retracted before the seal",
         "evidence is added without text",
         "evidence with text is refused until the claim is unsealed",
         "is not searched for",
