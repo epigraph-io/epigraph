@@ -1529,6 +1529,62 @@ async fn the_546_undo_waits_for_a_record_that_is_being_written(pool: PgPool) {
     assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
 }
 
+/// A record that is committed while the undo waits for its job is counted: the undo
+/// refuses, and the record and its table stand.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_546_undo_counts_a_record_committed_while_it_waits(pool: PgPool) {
+    async fn pid(conn: &mut PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .expect("the session's pid")
+    }
+    let at = catalog(&pool).await;
+    let link = Uuid::new_v4();
+    let mut job = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO plan_kept_links (edge_id, origin, ends, stands) \
+         VALUES ($1, ARRAY[$1, NULL]::uuid[], '{}', ARRAY[$1, NULL, NULL, NULL]::uuid[])",
+    )
+    .bind(link)
+    .execute(&mut *job)
+    .await
+    .expect("record a link");
+    let writer = pid(&mut job).await;
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    let waiter = pid(&mut conn).await;
+    let sql = undo_sql();
+    let undo = sqlx::raw_sql(&sql).execute(&mut conn);
+    let commit = async {
+        // Less than the 3 s after which the undo gives up.
+        let mut blocked = false;
+        for _ in 0..400 {
+            blocked = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(writer)
+                .bind(waiter)
+                .fetch_one(&pool)
+                .await
+                .expect("who blocks the undo");
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        job.commit().await.expect("commit");
+        blocked
+    };
+    let (ended, blocked) = tokio::join!(undo, commit);
+    assert!(blocked, "PREMISE: the undo waits for the job");
+    let e = ended.expect_err("the record refuses");
+    assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
+    assert_eq!(catalog(&pool).await, at, "nothing changed");
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT edge_id FROM plan_kept_links")
+        .fetch_all(&pool)
+        .await
+        .expect("the table stands");
+    assert_eq!(left, [link]);
+}
+
 #[sqlx::test(migrations = false)]
 async fn migration_546_and_its_undo_refuse_a_foreign_body(pool: PgPool) {
     migrate(&pool, 545).await.expect("below 546");
