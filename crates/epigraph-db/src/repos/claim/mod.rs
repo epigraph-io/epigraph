@@ -11914,6 +11914,17 @@ impl ClaimRepository {
         )
         .await?;
         let mut tx = conn.begin().await?;
+        // As `supersede_conn`: the content, then every claim that the act retires or
+        // the move of the links asks for, before the act holds one.
+        if let (Some(&first), true) = (source_ids.first(), mode.retires_sources()) {
+            let content_hash = ContentHasher::hash(merged_content.as_bytes());
+            Self::lock_claim_any_visibility(&mut tx, content_hash.as_slice(), acting_agent_id)
+                .await?;
+            crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+                &mut tx, source_ids, first,
+            )
+            .await?;
+        }
         // Unsigned: the privileged one-transaction form has no request
         // transport's key (pool form and maintenance fixtures); a request path
         // signs through `consolidate_act_conn` with its own key.
@@ -12431,7 +12442,12 @@ impl ClaimRepository {
         )
         .await?;
         let mut tx = conn.begin().await?;
-        // In id order, as `consolidate_act_conn` locks them.
+        // The sources and the claims their links name, in one id order: a merge of a
+        // linked claim holds that claim and asks for a source.
+        crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+            &mut tx, source_ids, merged_id,
+        )
+        .await?;
         let merged: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read verifies the act the mutation follows.
             SELECT id, supersedes, COALESCE(is_current, true)
@@ -12485,6 +12501,8 @@ async fn migrate_consolidated_edges(
     // The workflows of the links it moves come before any claim row.
     crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(&mut *tx, source_ids).await?;
     lock_repoint_destination(&mut *tx, merged_id).await?;
+    crate::repos::edge::EdgeRepository::lock_links_between_claims_conn(&mut *tx, source_ids)
+        .await?;
     let unique: std::collections::HashSet<Uuid> = source_ids.iter().copied().collect();
     // Collect every LIVE non-supersedes edge (either spelling: a legacy
     // upper-case `SUPERSEDES` is lineage too, SPEC §5.1) touching a source,

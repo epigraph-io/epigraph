@@ -381,6 +381,19 @@ impl ClaimRepository {
             "supersede_conn (its edge migration re-points other writers' edges)",
         )
         .await?;
+        // The act holds the old claim until the move of its links asks for the claims
+        // they name: all of them first, in one id order, after the lock on the content
+        // that every writer of a claim takes before its first row. There is no
+        // successor to name yet.
+        let old_uuid: Uuid = old_claim_id.into();
+        let content_hash = ContentHasher::hash(new_content.as_bytes());
+        Self::lock_claim_any_visibility(&mut *conn, content_hash.as_slice(), actor.agent).await?;
+        crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+            &mut *conn,
+            &[old_uuid],
+            old_uuid,
+        )
+        .await?;
         // Unsigned: the privileged one-transaction form has no request
         // transport whose key could attest the act's edges (its callers are the
         // pool form and maintenance fixtures). A request path signs through
@@ -687,6 +700,9 @@ impl ClaimRepository {
                 })
             }
         }
+        if let Err(reason) = lock_move_onto(&mut tx, None, old_id, new_id).await? {
+            return Err(DbError::InvalidData { reason });
+        }
         let migration = migrate_superseded_edges(&mut tx, old_id, &[new_id]).await?;
         tx.commit().await?;
         Ok(migration)
@@ -706,8 +722,8 @@ impl ClaimRepository {
     /// that traversal and belief from the live head never reach (backlog
     /// 6a670eab). The chain is read through `viewer` (the maintenance
     /// session's bypass viewer) by the un-mark's own walk, with every claim of
-    /// it held `FOR SHARE` until this transaction ends, so the head cannot be
-    /// retired while the edges move onto it. Refused, with nothing moved, when
+    /// it held `FOR SHARE` until this transaction ends ([`lock_move_onto`]), so the
+    /// head cannot be retired while the edges move onto it. Refused, with nothing moved, when
     /// there is no single current head: a claim of the chain was marked a
     /// duplicate, retired with no replacement, or replaced twice.
     ///
@@ -753,23 +769,7 @@ impl ClaimRepository {
                 })
             }
         }
-        // The link locks BEFORE the chain's row locks: a link writer holds
-        // them in share mode when it writes the head's belief, so a cascade
-        // holding the row and waiting for a lock would deadlock it. The chain is
-        // read again under the row locks; a head that changed in between gets
-        // its lock in `migrate_superseded_edges`.
-        if let Ok(chain) = canonical_chain(&mut tx, viewer, new_id, ChainLock::None).await? {
-            if let Some(&head) = chain.last() {
-                crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(
-                    &mut tx,
-                    &[old_id, head],
-                )
-                .await?;
-                lock_repoint_destination(&mut tx, head).await?;
-                lock_links_moved_onto(&mut tx, viewer, old_id, head).await?;
-            }
-        }
-        let chain = match canonical_chain(&mut tx, viewer, new_id, ChainLock::ForShare).await? {
+        let chain = match lock_move_onto(&mut tx, Some(viewer), old_id, new_id).await? {
             Ok(chain) => chain,
             Err(why) => {
                 return Err(DbError::InvalidData {
@@ -1169,9 +1169,74 @@ const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility,
                                         AND mf.slot_kind = 'edge' AND mf.slot_id = edges.id \
                                         AND mf.retracted_at IS NULL) AS keys_bba";
 
+/// How often [`lock_move_onto`] gives its locks back and starts again.
+const MOVE_LOCK_ROUNDS: usize = 5;
+
+/// The locks of a move of `old`'s links onto the current head of the supersedes chain
+/// that starts at `new`, before it moves one. Returns that chain, or why it has no
+/// single current head. Without a `viewer` the chain is `new` alone.
+///
+/// The claims come first, in one id order: `old` `FOR UPDATE`, so that no link lands on
+/// it afterwards, every claim of the chain `FOR SHARE` and the claims of the links `FOR
+/// KEY SHARE`. A seal or a retirement of one of them holds it while it asks for the
+/// next.
+///
+/// Then the link locks ([`lock_links_moved_onto`]). A link writer holds its own while it
+/// asks for its claims' rows, so they are never waited for with a row held: when one is
+/// taken, the rows are given back (a savepoint), the lock is waited for alone, and all of
+/// it starts again. So it does when the head was replaced in between. The last round
+/// waits, and leaves a deadlock to the database.
+async fn lock_move_onto(
+    conn: &mut sqlx::PgConnection,
+    viewer: Option<&crate::visibility::Viewer>,
+    old: Uuid,
+    new: Uuid,
+) -> Result<Result<Vec<Uuid>, String>, DbError> {
+    use sqlx::Acquire;
+    let mut again = MOVE_LOCK_ROUNDS;
+    loop {
+        again -= 1;
+        let chain = match viewer {
+            Some(viewer) => {
+                match canonical_chain(&mut *conn, viewer, new, ChainLock::None).await? {
+                    Ok(chain) => chain,
+                    Err(why) => return Ok(Err(why)),
+                }
+            }
+            None => vec![new],
+        };
+        let mut rows = conn.begin().await?;
+        crate::repos::edge::EdgeRepository::lock_claims_of_unmark_conn(&mut rows, old, &chain)
+            .await?;
+        let now = match viewer {
+            Some(viewer) => canonical_chain(&mut rows, viewer, new, ChainLock::ForShare).await?,
+            None => Ok(chain.clone()),
+        };
+        if again > 0 && now.as_ref() != Ok(&chain) {
+            rows.rollback().await?;
+            continue;
+        }
+        if let Ok(chain) = &now {
+            let head = chain.last().copied().unwrap_or(new);
+            lock_repoint_destination(&mut rows, head).await?;
+            if !lock_links_moved_onto(&mut rows, viewer, old, head, again == 0).await? {
+                rows.rollback().await?;
+                let mut alone = conn.begin().await?;
+                lock_links_moved_onto(&mut alone, viewer, old, head, true).await?;
+                alone.rollback().await?;
+                continue;
+            }
+        }
+        rows.commit().await?;
+        return Ok(now);
+    }
+}
+
 /// The link locks of a supersession cascade that moves `old`'s edges onto
 /// `head`: the head's, exclusive, and, SHARED, that of every claim waiting for
-/// review at the other end of one of those edges, all in id order.
+/// review at the other end of one of those edges, all in id order. Unless it may
+/// `wait`, it answers `false` at the first that another session holds. Without a
+/// `viewer`, the head's alone.
 ///
 /// The commit of a waiting claim holds its lock exclusively and gives each of
 /// its links its factor; the cascade gives one to each edge it moved
@@ -1181,37 +1246,45 @@ const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility,
 /// the claim committed.
 async fn lock_links_moved_onto(
     conn: &mut sqlx::PgConnection,
-    viewer: &crate::visibility::Viewer,
+    viewer: Option<&crate::visibility::Viewer>,
     old: Uuid,
     head: Uuid,
-) -> Result<(), DbError> {
+    wait: bool,
+) -> Result<bool, DbError> {
     use crate::repos::edge::EdgeRepository;
-    let sql = viewer.splice(
-        "SELECT DISTINCT c.id FROM edges e \
-           JOIN claims c ON c.id = CASE WHEN e.source_id = $1 THEN e.target_id \
-                                        ELSE e.source_id END \
-          WHERE (e.source_id = $1 OR e.target_id = $1) \
-            AND e.source_type = 'claim' AND e.target_type = 'claim' \
-            AND e.valid_to IS NULL AND c.candidate_state = 'candidate' \
-            /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */",
-        2,
-    );
-    let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(old);
-    if let Some(g) = viewer.group_bind() {
-        q = q.bind(g);
+    let mut claims = Vec::new();
+    if let Some(viewer) = viewer {
+        let sql = viewer.splice(
+            "SELECT DISTINCT c.id FROM edges e \
+               JOIN claims c ON c.id = CASE WHEN e.source_id = $1 THEN e.target_id \
+                                            ELSE e.source_id END \
+              WHERE (e.source_id = $1 OR e.target_id = $1) \
+                AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                AND e.valid_to IS NULL AND c.candidate_state = 'candidate' \
+                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(old);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        claims = q.fetch_all(&mut *conn).await?;
     }
-    let mut claims = q.fetch_all(&mut *conn).await?;
     claims.push(head);
     claims.sort_unstable();
     claims.dedup();
     for claim in claims {
-        if claim == head {
+        if !wait {
+            if !EdgeRepository::try_lock_link_endpoint(&mut *conn, claim, claim == head).await? {
+                return Ok(false);
+            }
+        } else if claim == head {
             EdgeRepository::lock_link_endpoint_for_repoint(&mut *conn, claim).await?;
         } else {
             EdgeRepository::lock_link_endpoints_shared(&mut *conn, &[claim]).await?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The two edge-migration statements of a supersession, unchecked: the
@@ -1394,6 +1467,8 @@ async fn migrate_superseded_edges(
         .map(|s| (*s).to_string())
         .collect();
     crate::repos::edge::EdgeRepository::lock_claims_of_links_conn(&mut *conn, &[old_uuid, onto])
+        .await?;
+    crate::repos::edge::EdgeRepository::lock_links_between_claims_conn(&mut *conn, &[old_uuid])
         .await?;
     let retarget_sql = format!(
         "WITH movers AS MATERIALIZED (\

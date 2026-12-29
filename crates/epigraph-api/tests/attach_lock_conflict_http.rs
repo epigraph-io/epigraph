@@ -744,6 +744,79 @@ async fn every_link_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A promote or reject of a match candidate that loses a lock conflict is told to retry,
+/// and the candidate still waits. The route is on neither list: it reads the candidate
+/// again after its commit. Mutation: `decide_candidate` without `undecided`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_decision_on_a_match_that_loses_a_lock_conflict_is_told_to_retry(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "alc-match").await;
+    let route = "/api/v1/match_candidates/:id/decide";
+    assert!(!ATTACH_ROUTES
+        .iter()
+        .chain(LINK_ROUTES)
+        .any(|r| r.1 == route));
+    let mut wrong = Vec::new();
+    for verdict in ["promote", "reject"] {
+        let a = fixture::seed_group_claim(&pool, agent, group, &format!("a {verdict}")).await;
+        let b = fixture::seed_group_claim(&pool, agent, group, &format!("b {verdict}")).await;
+        let candidate: Uuid = sqlx::query_scalar(
+            "INSERT INTO match_candidates (claim_a, claim_b, score, features, status, \
+                                           verifier_verdict) \
+             VALUES (LEAST($1, $2), GREATEST($1, $2), 0.9, '{}', 'pending', 'same') \
+             RETURNING id",
+        )
+        .bind(a)
+        .bind(b)
+        .fetch_one(&pool)
+        .await
+        .expect("candidate");
+        let status_of = || async {
+            sqlx::query_scalar::<_, String>("SELECT status FROM match_candidates WHERE id = $1")
+                .bind(candidate)
+                .fetch_one(&pool)
+                .await
+                .expect("status")
+        };
+        let path = route.replace(":id", &candidate.to_string());
+        let body = json!({ "verdict": verdict });
+        // The promote loses at its link, after the row says `promoted`.
+        let table = if verdict == "promote" {
+            "edges"
+        } else {
+            "match_candidates"
+        };
+        for (sqlstate, message) in [
+            ("40P01", "deadlock detected"),
+            ("55P03", "canceling statement due to lock timeout"),
+            ("XX000", "decision fault marker"),
+        ] {
+            fault(&pool, &[], sqlstate, message).await;
+            sqlx::query(&format!(
+                "CREATE TRIGGER zz_test_decision_fault BEFORE INSERT OR UPDATE ON {table} \
+                 FOR EACH ROW EXECUTE FUNCTION test_attach_fault()"
+            ))
+            .execute(&pool)
+            .await
+            .expect("fault trigger");
+            let (status, got) = send(&app, agent, &Method::POST, &path, &body).await;
+            no_fault(&pool).await;
+            let ok = if sqlstate == "XX000" {
+                status == 500 && !got.to_string().contains("lock_conflict")
+            } else {
+                is_retry(status, &got, LOCK_CONFLICT_RETRY)
+            };
+            if !ok || status_of().await != "pending" {
+                wrong.push(format!("{sqlstate} {verdict}: {status} {got}"));
+            }
+        }
+        let (status, got) = send(&app, agent, &Method::POST, &path, &body).await;
+        assert_eq!(status, 200, "CALIBRATION {verdict}: {got}");
+        assert_ne!(status_of().await, "pending", "{verdict}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A route on neither list keeps its answer: the same fault on the insert of a
 /// frame is a server fault that shows no cause.
 #[sqlx::test(migrations = "../../migrations")]
