@@ -2804,7 +2804,7 @@ supporter was given by the old claim is not given back to the new one: a
 supporter the old claim supports directly counts without that part, and one it
 supports by way of other claims is not counted, and is listed in
 belief_cascade.support_left_out. A link that contradicts or refutes the old
-claim stays with it.
+claim stays with it; contradictions_left is how many of those you can read.
 Use mark_duplicate to mark a duplicate WITHOUT
 creating a new claim.
 
