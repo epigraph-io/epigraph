@@ -6763,7 +6763,8 @@ Chains to keep in order:
 - **169 → 129 → 128 → 127.**
 - **The elevation stack:** 132 → 131 → 130 → 129 → 128 → 127 → 126 → 125 → 124.
 - Disarm the admin-scope switch before any of it, and roll back the binaries
-  (newest first) before the scripts.
+  (newest first) before the scripts. Exception: 546 with a row in
+  `plan_kept_links`, where the plans are reverted with the new programs first (its row above).
 
 Two scripts under `docs/runbooks/` are not undos:
 `060-pre-reconcile.sql` and `001-restore-missing-tables.sql` are legacy
