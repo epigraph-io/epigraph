@@ -66,7 +66,8 @@ pub async fn joined_meanwhile<T>(
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
                              WHERE a.datname = current_database() \
-                               AND $1 = ANY(pg_blocking_pids(a.pid)))",
+                               AND ($1 = ANY(pg_blocking_pids(a.pid)) \
+                                    OR a.wait_event = 'PgSleep'))",
         )
         .bind(me)
         .fetch_one(pool)

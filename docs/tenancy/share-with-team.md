@@ -270,7 +270,7 @@ plus `workflows` (183).
 | # | table | how a row gets its owner today | RLS | share behaviour | dependencies |
 |---|---|---|---|---|---|
 | 1 | `claims` | Declared by the writer: `ClaimRepository::default_decl_for_author` / `resolve_write_decl`. A successor inherits from `supersedes` or `step_lineage_id` (`epigraph_claims_require_tenancy`, 070 → 074). | 077 tier-A, 079 FORCE, 115 immutable, 074 `claims_block_widening` (group → public needs `epigraph.allow_declassify`; a sealed claim never goes public) | **root** | every row below; edges; `claim_themes.theme_id`; labels and embeddings are columns on the row |
-| 2 | `evidence` | 070 arm (c) `epigraph_inherit_tenancy_stmt` from the claim. 114 `evidence_attach_writer`: writer-owned on a public claim the writer cannot write. 110: a pin keeps the owner fixed. | 077 tier-A, FORCE, writer-owner guard | follows claim, **except** writer-owned on a public claim (stays) and pinned (stays, section 4.6) | edges with an evidence endpoint; `evidence_encryption`; `evidence_visibility_pins` |
+| 2 | `evidence` | 070 arm (c) `epigraph_inherit_tenancy_stmt` from the claim. 114 `evidence_attach_writer`: writer-owned on a public claim the writer cannot write. 554: a row that names its owner is that group's on a public claim, unless the claim is a team's its writer adds evidence for: then it is that team's. 110: a pin keeps the owner fixed. | 077 tier-A, FORCE, writer-owner guard | follows claim, **except** writer-owned on a public claim (stays) and pinned (stays, section 4.6) | edges with an evidence endpoint; `evidence_encryption`; `evidence_visibility_pins` |
 | 3 | `edges` | `epigraph_edges_tenancy` (070 → 072 → 120) on INSERT. The meet of the endpoints: public–public epistemic gets `writer_group_id` (D8); public–public structural gets `('public', world)`; one private side gets that side's group; two groups get owner plus `co_owner_group_id`. A declared `('group', G)` is kept. | 077 bespoke (co-owner INTERSECTION on read, world arm on write), 115 `edges_delete_owner`, 117 `edges_update_owner`, immutable owner/co-owner/`writer_group_id` | **meet**: re-met by arm (d) only when the new meet is non-public; widened only by 206 publicize, and only for edges that equalled their meet | `edge_encryption`; BBAs keyed on edges (`mass_functions`) |
 | 4–19 | `triples`, `entity_mentions`, `claim_versions`, `ds_combined_beliefs`, `ds_bayesian_divergence`, `claim_frames`, `harvester_claim_provenance`, `experiment_triples`, `experiment_entity_mentions`, `claim_clusters`, `claim_cluster_membership`, `claim_neighborhood_membership`, `claim_signature_revocations` (13); plus `mass_functions`, `reasoning_traces`, `challenges` (3) | Arm (c): stamped from `claim_id` after every INSERT, over any declaration (074 `*_require_tenancy`). `mass_functions` and `reasoning_traces` are 114 writer-owned on a public claim. `challenges` is 168 writer-owned for an outsider. | 077 tier-A, FORCE, 115 immutable (not on the writer-owned three, which have 114's writer-owner guard) | follows claim; writer-owned rows stay while the claim is public; an outsider's challenge always stays | `claim_versions` → `claim_version_encryption`; `claim_cluster_membership` → `graph_clusters` (untenanted); `claim_neighborhood_membership` → `graph_neighborhoods` (untenanted); `mass_functions` → `frames` |
 | 20 | `harvester_fragments` | Declared at harvest (root trigger). Re-stamped by arm (d) through `harvester_claim_provenance`. | 077 tier-A, FORCE, 115 immutable | follows claim **through provenance**. A fragment shared with a claim that is not moving is a shared node; `restrict.rs::TABLE_ROLES` calls it `SharedNode` and puts it back. | `harvester_audit_reports`, `harvester_sources` |
@@ -402,6 +402,8 @@ everything in terms of that set.
     and the claims at the other end of the edges it recomputes, and the public claims that the
     authors 476 takes along are credited on, as a narrowing or a publicize locks its own claims.
     The claims downstream of the share (section 4.6) are locked in that same statement.
+    Since 545 the claims that move are locked against links being written to them too, in
+    short turns: one that stays in use is answered `VIS04`, retry.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 
@@ -660,7 +662,12 @@ The roles:
     nobody outside the narrower audience has built on the claim since (R8: a writer-owned
     evidence row, BBA, trace or challenge, or a BBA, challenge or signed edge by an agent that
     does not read the target); `admitted_by: undo_window`. Inside the window but built on, the
-    refusal is `SHR13 built on: maintenance only`. Residual: an unsigned edge, or an evidence row
+    refusal is `SHR13 built on: maintenance only`. The act first waits for the links being
+    written to the claim (545). A signed edge that lands during that wait does not count: the
+    links are read before the request takes a lock, and kept for all its tries. The act goes
+    through and the edge takes the claim's new audience. A new request made later sees the edge
+    and is refused. Evidence, a BBA, a trace or a challenge that lands during the wait refuses,
+    as one from before does. Residual: an unsigned edge, or an evidence row
     or trace a member of the source group wrote through its membership, is not seen by R8.
   * Those audit rows are written by the definers only (a restrictive policy on
     `security_events`, whose privileged arms also pin `created_at = now()`), so an app session
@@ -804,6 +811,10 @@ The roles:
       answers the act once a whole walk, begun after every client transaction that could still
       commit a BBA derived from an earlier value had ended, changed nothing. An act that waits for
       such a transaction is counted in `waiting` too (`docs/tenancy.md`, the replay).
+    * A claim that feeds a moved one may itself have been moved by an act whose replay is still
+      to come. The act derives what that claim gives anew as well
+      (`epigraph_unfollowed_feeders`, migration 555), so the moved claim's new readers see a
+      number that counts it as it shows now.
     * The act's answer does not mention claims downstream.
 * **Residual: raw BBA rows.** A `mass_functions` row keyed on a pinned evidence row follows the
   claim, so the team reads its masses but not the hidden evidence text. Hiding is per evidence

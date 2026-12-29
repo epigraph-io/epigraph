@@ -257,7 +257,8 @@ async fn backend(conn: &mut PgConnection) -> i32 {
 }
 
 /// `first` runs in an open transaction; `second` starts in another session and
-/// is given until it is blocked by the first, or done; then the first ends.
+/// is given until it is blocked by the first, or sleeps between two looks at a claim
+/// (an act, migration 545), or is done; then the first ends.
 /// Their two answers, and whether the second was seen waiting.
 async fn race(pool: &PgPool, first: &(Uuid, Act), second: &(Uuid, Act)) -> (String, String, bool) {
     let mut a = session(pool, first.0).await;
@@ -277,12 +278,16 @@ async fn race(pool: &PgPool, first: &(Uuid, Act), second: &(Uuid, Act)) -> (Stri
     });
     let mut waited = false;
     while !task.is_finished() && !waited {
-        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
-            .bind(pid_a)
-            .bind(pid_b)
-            .fetch_one(pool)
-            .await
-            .expect("blocking pids");
+        waited = sqlx::query_scalar(
+            "SELECT $1 = ANY (pg_blocking_pids($2)) \
+                 OR EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE pid = $2 AND wait_event = 'PgSleep')",
+        )
+        .bind(pid_a)
+        .bind(pid_b)
+        .fetch_one(pool)
+        .await
+        .expect("blocking pids");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     a.execute(end).await.expect("end the first");

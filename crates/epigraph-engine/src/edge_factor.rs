@@ -2510,6 +2510,19 @@ pub(crate) async fn cache_is_a_fold(
     Ok(judge_widened_cache(&mut *conn, viewer, claim_id).await? == WidenedCache::Admissible)
 }
 
+/// Whether the claim has a cache and it is no fold its readers may be served
+/// ([`judge_widened_cache`]).
+///
+/// # Errors
+/// A database read.
+pub(crate) async fn cache_may_not_be_served(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+) -> Result<bool, String> {
+    Ok(judge_widened_cache(&mut *conn, viewer, claim_id).await? == WidenedCache::Unproven)
+}
+
 /// What a widening act finds in a cache it cannot refold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WidenedCache {

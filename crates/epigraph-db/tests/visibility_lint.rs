@@ -797,6 +797,29 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "admin_cascade.rs",
+        "record_operator_move",
+        "INSERT INTO `security_events` through `record`, twice: that one batch of an operator \
+         command moved claims, naming the command and no claim, and the claims whose belief is \
+         to follow, with the `truth_value` of those that show it, in a row only the maintenance \
+         connection reads (migration 514). Maintenance connection only.",
+    ),
+    (
+        "admin_cascade.rs",
+        "unfollowed_feeders",
+        "READ of `mass_functions`, `edges`, `security_events` and `privatization_audit`: which of \
+         the edges into the given claims come from a claim whose refold after a widening act is \
+         still to come. Maintenance connection only (the operator CLI and the replay), to derive \
+         those edges' masses anew; it returns pairs of claim ids and no content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "unfollowed_feeders_if_defined",
+        "READ of the catalog (is migration 555's function there), then `unfollowed_feeders` \
+         above; empty without the function. Maintenance connection only (the operator CLI and \
+         the replay).",
+    ),
+    (
         "run.rs",
         "create_conn",
         "WRITE: one `experiments` INSERT and its `provenance_log` row on the caller's stamped \
@@ -1789,10 +1812,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "same_tenancy_duplicate",
         "READ inside an evidence write's own transaction (migration 171, backlog 12b68201): the \
          owner and visibility of the row the caller just wrote, an advisory lock, then whether \
-         another row with the same digest, claim, owner AND visibility exists. Private, and the \
-         match is restricted to the tenancy of the row the caller was allowed to write, so it \
-         can only find a row the caller could read; a viewer predicate would add nothing and \
-         must not widen the match. Returns one boolean.",
+         another row with the same digest, claim, owner AND visibility exists, or, for a public \
+         row, a public one the same person filed under another owner. Private, and the match \
+         is restricted to the tenancy of the row the caller was allowed to write and to public \
+         rows, so it can only find a row the caller could read; a viewer predicate would add \
+         nothing and must not widen the match. Returns one boolean.",
     ),
     (
         "group_key_epoch.rs",
@@ -1939,7 +1963,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "privatization.rs",
         "lock_claims_in_id_order_conn",
-        "LOCKING READ of `claims` (`SELECT 1 ... ORDER BY c.id FOR NO KEY UPDATE`), returning \
+        "LOCKING READ of `claims` (545's `epigraph_lock_claims_for_audience_change`), returning \
          nothing: the id-order pre-lock `seal_claims_conn`, `unseal_claims_conn`, \
          `restrict_claims_conn` and `restore_claims_conn` take before their own writes (backlog \
          d1818fd0). It takes no `Viewer` for those writes' reason: it must lock exactly the rows \
@@ -1949,7 +1973,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "privatization.rs",
         "lock_public_plans_of_claims_conn",
-        "LOCKING READ of `workflows` and `edges` (`SELECT 1 ... ORDER BY w.id FOR UPDATE OF w`), \
+        "READ of `workflows` and `edges` ids, then the rows' lock through 545's \
+         `epigraph_lock_workflows_for_audience_change`, \
          returning nothing: `restrict_plan_items_conn` takes the public plans that execute the \
          batch's claims before the claims, the order every plan edit takes them in. No `Viewer`, \
          for `lock_claims_in_id_order_conn`'s reason: it must reach every row \
@@ -2096,6 +2121,70 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          FROM the endpoints' stored tenancy through `epigraph_node_tenancy`, so a viewer-narrowed \
          read of the endpoints would compute a meet from rows it could see and stamp the rest \
          wrong.",
+    ),
+    (
+        "privatization.rs",
+        "give_back_boundary_meet_conn",
+        "WRITE of `edges` tenancy: `recompute_boundary_meet_conn` for a plan's revert, on the same \
+         maintenance transaction and for the same reason. The plans and the group come from the \
+         job's own plan row.",
+    ),
+    (
+        "privatization.rs",
+        "remeet_conn",
+        "The statement of `recompute_boundary_meet_conn` and `give_back_boundary_meet_conn`: \
+         same table, same maintenance transaction and the same reason.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "record",
+        "READ and row lock of `edges`, and WRITE of `plan_kept_links` (migration 546), on an apply \
+         batch's maintenance transaction: which private links the batch may move that have a group \
+         neither end is private to. A viewer predicate would leave such a link out, and the revert would \
+         then not give it back.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "settle",
+        "WRITE of `edges` tenancy, narrowing, for the links `record` returned; same transaction \
+         and `recompute_boundary_meet_conn`'s reason.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "standing",
+        "READ and row lock of `plan_kept_links` and their `edges` on a revert batch's maintenance \
+         transaction; returns ids to the job only. Same reason as `record`.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "others",
+        "READ and row lock of `edges` on a revert batch's maintenance transaction; the rows go to \
+         `settle` in the same job only. Same reason as `record`.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "give_back",
+        "WRITE of `edges` tenancy back to what `record` noted, never a value a caller supplied, for \
+         the ids `standing` returned; same transaction.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "note",
+        "WRITE of `plan_kept_links` alone: how the links stand after `settle` or `give_back`.",
+    ),
+    (
+        "privatization.rs",
+        "plan_links_conn",
+        "READ of `edges` ids on an apply batch's maintenance transaction, for the plan's audit \
+         trail: which links are there, and public, before the batch moves their ends. A viewer predicate \
+         would leave a link out of the record, and the revert would then not give it back.",
+    ),
+    (
+        "privatization.rs",
+        "record_public_links_conn",
+        "WRITE (INSERT) of `privatization_audit` rows recording the links an apply batch took out \
+         of public. Same table and argument as `record_item_audit_conn`; the ids come from \
+         `plan_links_conn`, not from a caller.",
     ),
     (
         "privatization.rs",
@@ -3006,6 +3095,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          stamp.",
     ),
     (
+        "claim_visibility.rs",
+        "note_links_before_take_back_conn",
+        "READ of link ids through 545's definer `epigraph_links_before_take_back` on a STAMPED \
+         transaction, returning nothing: the definer keeps them, hashed, for the take-back that \
+         follows on the same transaction, and reads only at ends the session's own groups read.",
+    ),
+    (
         "workflow_visibility.rs",
         "share_rows_conn",
         "WRITE through 524's definer `epigraph_share_workflow_rows` on a STAMPED transaction: \
@@ -3248,6 +3344,59 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_claims_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the mark, its un-mark and the \
+         supersession cascade: `FOR KEY SHARE` on the claims at the ends of the links about to \
+         move, before the first link row. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_around_conn",
+        "WRITE-PATH LOCK (backlog wave e9): the locks of `lock_claims_of_retirement_conn` and \
+         `lock_claims_of_unmark_conn`, in one id order. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_around_once_conn",
+        "WRITE-PATH LOCK (backlog wave e9): one round of `lock_claims_of_links_around_conn`. It \
+         returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "ends_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), private to `lock_claims_of_links_around_conn`: the \
+         ids at the ends of the links about to move, to see whether a round of its locks missed \
+         one. They are compared and dropped.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_links_between_conn",
+        "WRITE-PATH LOCK (backlog wave e9): the `FOR KEY SHARE` statement of \
+         `lock_claims_of_links_conn` and `lock_claims_of_links_around_conn`. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_unmark_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the un-mark: the duplicate's row \
+         `FOR UPDATE` and the canonical's chain `FOR SHARE`, each at its place among the claims \
+         of `lock_claims_of_links_conn`, in one id order. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_claims_of_retirement_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the mark: the duplicate's row \
+         `FOR UPDATE` at its place among the claims of `lock_claims_of_links_conn`, in one id \
+         order. It returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_plans_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), crate-private to the re-pointing writers: `FOR KEY \
+         SHARE` on the workflows at the ends of the links about to move, before the first claim \
+         row. It returns nothing.",
+    ),
+    (
+        "edge.rs",
         "lock_link_endpoints",
         "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the create-or-get claim links and \
          the edge import: the shared half of the per-claim advisory link lock on both \
@@ -3357,6 +3506,35 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          viewer predicate could only DROP workflows from the set, which makes the gate fail \
          open. The ids stay in the server: a gate answers every refusal over an id the caller's \
          own read did not return as a missing parent. Returns workflow ids only, never content.",
+    ),
+    (
+        "workflow.rs",
+        "bound_statements",
+        "NO TABLE: reads and sets the transaction's `statement_timeout` (migration 544's evolve \
+         limit), and touches no graph row.",
+    ),
+    (
+        "workflow.rs",
+        "lock_lineages_for_audience_change",
+        "LOCK of `workflows` rows, nothing returned (migration 545): the same rows as \
+         `lock_lineages_for_deprecation`, for a share and a take-back, through 545's SECURITY \
+         DEFINER `epigraph_lock_workflows_for_audience_change`, which restates 183's read \
+         predicate for the session.",
+    ),
+    (
+        "workflow.rs",
+        "lock_rows_for_audience_change",
+        "LOCK of `workflows` rows, nothing returned: the call of 545's \
+         `epigraph_lock_workflows_for_audience_change`, on the ids \
+         `lock_lineages_for_audience_change` or `lock_public_plans_of_claims_conn` read.",
+    ),
+    (
+        "workflow.rs",
+        "rows_of_lineages",
+        "READ of `workflows` ids for a lock, never returned to a caller of the crate: every \
+         generation of the named plans that the session's row security lets it read, for \
+         `lock_lineages_for_deprecation`, `lock_lineages_for_audience_change` and \
+         `ClaimRepository::note_links_before_take_back_conn`.",
     ),
     (
         "workflow.rs",
@@ -5152,6 +5330,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          reaches a response. `submit_evidence` folds each community's belief from these ids, \
          and reads the BBAs themselves through its viewer.",
     ),
+    (
+        "community.rs",
+        "lock_members",
+        "The member perspectives of the communities named, locked for the caller's transaction: \
+         the two statements `lock_communities_of_perspective` (above) runs, over `groups` and \
+         `community_members`, ids only, none returned to a client. `epigraph_engine::\
+         scoped_belief` folds a stored community belief from them, after \
+         `CommunityRepository::get_by_id` has gated the community on the caller's viewer, and \
+         reads the BBAs through that viewer.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -5691,8 +5879,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "admin_cascade.rs",
         "unchanged_while_held",
         "READ of `claims` and `privatization_audit`: which of the given claims, those of one \
-         plan's revert, have a cached belief folded before the plan moved them. Maintenance \
-         connection only (the revert job and the replay); it returns ids the caller passed in.",
+         plan's revert or of an operator's reversal, have a cached belief folded before they were \
+         moved. Maintenance connection only (the revert job, the replay and the operator CLI); it \
+         returns ids the caller passed in.",
     ),
     (
         "admin_cascade.rs",
@@ -5704,9 +5893,23 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "showing_their_cache",
+        "READ of `claims`: which of the given claims show their cached belief as `truth_value`, \
+         with that value. Maintenance connection only (the operator CLI and the replay); it \
+         returns ids the caller passed in.",
+    ),
+    (
+        "admin_cascade.rs",
+        "is_operator_move",
+        "READ of `security_events`: whether one row records a batch of an operator command, for \
+         the replay of it. Maintenance connection only, like `pending_replays`; one boolean.",
+    ),
+    (
+        "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
-         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`. \
+         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`; \
+         for one of an operator command, from the progress row written with it. \
          Maintenance connection only, like `pending_replays`; no tenant content.",
     ),
     (
@@ -5853,6 +6056,16 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_with_source_url",
         "INSERT INTO `evidence`: the body of `evidence.rs::create` above, moved verbatim (the `query!` text is unchanged; only the `source_url` bind is now a parameter) so a caller can store a URL the evidence type has no slot for (MCP `empirical`, backlog 43ab8c73) and the combine step can key same-source re-observations on it (backlog 4c42c0bf). `create` delegates to it. Same argument as `create`: a write authorized by the table's `WITH CHECK` on the stamped connection, not an in-query predicate.",
     ),
+    (
+        "evidence.rs",
+        "create_for_owner",
+        "INSERT INTO `evidence` under a group the caller names (migration 554): the same insert as `create_with_source_url`, through the private `insert_with_edge`. A write; whether the session may store evidence for that group on that claim is decided by the trigger and the table's `WITH CHECK` on the stamped connection, so there is no viewer to take. Its one read is the owner of the row it has just written.",
+    ),
+    (
+        "evidence.rs",
+        "insert_with_edge",
+        "The private body of `create_with_source_url` and `create_for_owner`: the INSERT INTO `evidence`, its owner read back when one was named, the same-tenancy de-duplication and the claim edge. Same argument as `create_with_source_url`.",
+    ),
     // Backlog c7b9d39f / 74c48eb9: the edge reads that report `retired` judge
     // `valid_to` on the database clock, as `EDGE_IN_FORCE` does.
     (
@@ -5900,17 +6113,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          live admin evicts, never the last admin) runs under the roster lock inside the definer, \
          and `community_members` carries no RLS and no tenancy columns to filter. Pinned as \
          `epigraph_app` by `community_membership_integrity.rs`.",
-    ),
-    (
-        "community.rs",
-        "member_perspective_ids",
-        "ONE statement, `SELECT perspective_id FROM community_members WHERE community_id = $1`. \
-         `community_members` carries no RLS and no tenancy columns to filter (see `remove_member` \
-         above), and the ids returned are keys only: the one claim-data read they feed, \
-         `MassFunctionRepository::get_for_claim_frame_perspectives`, takes the viewer and \
-         splices it. Generic so a widening act (`epigraph_engine::scoped_belief`, backlog \
-         4d8df0cf) reads the members on its own stamped transaction, after \
-         `CommunityRepository::get_by_id` has gated the community on the caller's viewer.",
     ),
     (
         "recall_event.rs",
@@ -6861,6 +7063,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `compound_write_guard` already discloses for a readable claim and migration 193 \
          accepts.",
     ),
+    (
+        "claim_role.rs",
+        "compounds_among_by_definer",
+        "READ of ids the caller passed in: `is_compound_by_definer` for each of several claims. \
+         Its one caller is a batch of an operator command, on the maintenance connection.",
+    ),
     // Backlog 30c84267: the experiment-loop and method-catalog handlers run
     // every statement on the caller's stamped transaction or read, so the repo
     // functions they reach on it take a generic executor. Every `&PgPool`
@@ -6985,7 +7193,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "workflow.rs",
         "lock_stored_portability",
-        "LOCKING READ (`FOR UPDATE`) of `workflows` only: the portability marker and its plan \
+        "LOCKING READ (`FOR NO KEY UPDATE`) of `workflows` only: the portability marker and its plan \
          digest by primary key (backlog 893cb6d6), asked by `set_workflow_portability` (MCP) \
          after its workflow-authority gate on the act's own caller-stamped transaction. A \
          locking read must pass 183's `workflows_read` and 237's owner-scoped \
@@ -7860,6 +8068,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "graph_expand_seeds_since_conn",
         &["EdgeRepository::db_now"],
     ),
+    // write: the un-mark's locks on the workflows and claims at the ends of the links it may
+    // move, of claims the viewer's spliced reads named; it returns nothing.
+    (
+        "claim.rs",
+        "lock_rows_of_the_mark",
+        &["EdgeRepository::lock_claims_of_unmark_conn"],
+    ),
     // session: as `edge_wire_blocked` (above): on the head its caller's spliced read admitted
     // and on the waiting claims its own spliced read returned.
     (
@@ -7872,11 +8087,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
-    // the lock is `FOR KEY SHARE`, on that head, and reads nothing back.
+    // the locks are advisory or `FOR KEY SHARE`, on that head and on the plans its links join, and read nothing back.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
         &[
+            "EdgeRepository::lock_plans_of_links_conn",
             "lock_repoint_destination",
             "migrate_superseded_edges",
             "require_privileged_session",

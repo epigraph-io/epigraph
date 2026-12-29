@@ -184,7 +184,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // act's caller is told nothing of it.
     (
         "admin_cascade.rs",
-        "apply_after_widening",
+        "walk_after_widening",
         &["failed", "failed", "record_belief"],
     ),
     (
@@ -537,6 +537,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "settle_rederived",
         &["is_compound_target"],
     ),
+    // maintenance: which claims that feed the ones this pass locks were moved by
+    // another act whose refold is still to come; the pass derives their edges'
+    // masses anew.
+    (
+        "retraction_cascade.rs",
+        "lock_replay_pass",
+        &["admin_cascade::unfollowed_feeders_if_defined"],
+    ),
     // maintenance: the act's own audit row (which claims it moved, and when),
     // and for a plan's revert which claims nobody changed while the plan held
     // them, read by the replay on the maintenance connection.
@@ -546,10 +554,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "DivergenceRepository::delete_for_claim",
             "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::is_operator_move",
             "admin_cascade::reverted_and_showing_their_cache",
             "admin_cascade::reverted_plan",
+            "admin_cascade::showing_their_cache",
             "admin_cascade::unchanged_while_held",
             "admin_cascade::widening_act",
+            "scoped_belief::lock_community_scopes",
         ],
     ),
     // keyed: the write guard's whole-graph compound check (migration 193).
@@ -592,7 +603,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "global_fold",
         &["derivation_scope::retain_for_cache"],
     ),
-    // write + keyed: the member perspective ids of a community the fn has
+    // write + keyed: the member perspective ids (locked) of a community the fn has
     // just read through its viewer (`CommunityRepository::get_by_id`); the ids
     // only select the BBAs it then reads through the viewer
     // (`get_for_claim_frame_perspectives`).
@@ -600,7 +611,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "scoped_belief.rs",
         "refresh_one",
         &[
-            "CommunityRepository::member_perspective_ids",
+            "CommunityRepository::lock_members",
             "ScopedBeliefRepository::upsert",
         ],
     ),
@@ -685,6 +696,45 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "admin_cascade::unchanged_while_held",
         ],
     ),
+    // untenanted + keyed: locks the membership of the communities the claims hold
+    // stored rows for; no id leaves.
+    (
+        "visibility_act.rs",
+        "scoped_keys",
+        &["scoped_belief::lock_community_scopes"],
+    ),
+    // maintenance: the same for one batch of an operator command: the role of the
+    // claims concerned, which of them showed their cache, and after the write what
+    // is stored for the readers of before, and the batch's own audit row.
+    (
+        "visibility_act.rs",
+        "before_operator_move",
+        &[
+            "admin_cascade::showing_their_cache",
+            "claim_role::compounds_among_by_definer",
+            "may_count",
+        ],
+    ),
+    (
+        "visibility_act.rs",
+        "after_operator_move",
+        &[
+            "DivergenceRepository::delete_for_claim",
+            "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::record_operator_move",
+            "admin_cascade::unchanged_while_held",
+            "admin_cascade::unfollowed_feeders_if_defined",
+            "may_count",
+        ],
+    ),
+    // session: which claims feeding the act's another act has yet to follow up.
+    // Migration 555's definer answers for the session it runs in: a caller hears
+    // only of holders it writes, over sources, edges and BBAs it reads.
+    (
+        "visibility_act.rs",
+        "refold_for_new_audience",
+        &["admin_cascade::unfollowed_feeders"],
+    ),
     // session: clears, then reads, the transaction setting migration 476's act
     // leaves its author report in. The names it adds are read on the caller's
     // stamped session, under the row security of `agents`; the act in between
@@ -700,12 +750,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: 396's definer decides which of the claims the stamped session may
     // take back; the revisions left behind are read through the viewer. Then the
     // transaction setting migration 516's step leaves its author report in, as
-    // `apply` above.
+    // `apply` above. The links it judges by are read by 545's definer, at ends the
+    // session reads, and answer nothing to the caller.
     (
         "visibility_act.rs",
         "narrow_claims",
         &[
             "ClaimRepository::narrow_conn",
+            "ClaimRepository::note_links_before_take_back_conn",
             "WorkflowRepository::return_rows_conn",
             "lock_plans",
             "ClaimRepository::narrowed_author_outcomes_conn",

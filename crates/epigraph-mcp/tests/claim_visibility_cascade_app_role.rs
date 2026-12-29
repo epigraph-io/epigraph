@@ -1825,8 +1825,9 @@ async fn wire_refutation(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid) 
     wire(pool, source, agent, claim, "refutes").await;
 }
 
-/// Write an edge of `relationship` from `source` to `claim` and its BBA; the
-/// edge.
+/// Write an edge of `relationship` from `source` to `claim`, stated by `agent`,
+/// and its BBA; the edge. A publish opens a link for its publisher or for who
+/// stated it (migration 546), so an edge names its writer here as a served one does.
 async fn wire(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid, relationship: &str) -> Uuid {
     let edge: Uuid = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
@@ -1838,6 +1839,16 @@ async fn wire(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid, relationshi
     .fetch_one(pool)
     .await
     .expect("refutes");
+    let named = sqlx::query(
+        "UPDATE edges SET writer_group_id = g.id FROM groups g \
+          WHERE edges.id = $1 AND g.kind = 'personal' AND g.created_by_agent_id = $2",
+    )
+    .bind(edge)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("the writer of the edge");
+    assert_eq!(named.rows_affected(), 1, "PREMISE: a personal group");
     let (_scoped, bypass) = fixture::bypass(pool).await;
     let wired = epigraph_engine::edge_factor::auto_wire_ds_for_edge(
         &mut pool.acquire().await.expect("acquire"),
@@ -3386,15 +3397,30 @@ async fn wire_on(
     agent: Uuid,
     target: Uuid,
 ) {
-    let edge: Uuid = sqlx::query_scalar(
+    let edge = refutes(tx, source, target).await;
+    wire_link_on(tx, pool, edge, source, agent, target).await;
+}
+
+async fn refutes(conn: &mut sqlx::PgConnection, source: Uuid, target: Uuid) -> Uuid {
+    sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
          VALUES ($1, 'claim', $2, 'claim', 'refutes') RETURNING id",
     )
     .bind(source)
     .bind(target)
-    .fetch_one(&mut *tx)
+    .fetch_one(conn)
     .await
-    .expect("refutes");
+    .expect("refutes")
+}
+
+async fn wire_link_on(
+    tx: &mut sqlx::PgConnection,
+    pool: &PgPool,
+    edge: Uuid,
+    source: Uuid,
+    agent: Uuid,
+    target: Uuid,
+) {
     let (_scoped, bypass) = fixture::bypass(pool).await;
     let wired = epigraph_engine::edge_factor::auto_wire_ds_for_edge(
         tx, &bypass, edge, agent, source, target, "refutes",
@@ -3433,7 +3459,9 @@ async fn a_wire_that_commits_after_the_replay_is_corrected(pool: PgPool) {
             .fetch_one(&mut *open)
             .await
             .expect("pid");
-        wire_on(&mut open, &pool, from, eve, to).await;
+        // The link is there already: an act on `from` waits for one being written.
+        let edge = refutes(&mut pool.acquire().await.expect("acquire"), from, to).await;
+        wire_link_on(&mut open, &pool, edge, from, eve, to).await;
         publicize(&pool, &s, eve, &[from])
             .await
             .expect("publicized");
@@ -3879,12 +3907,10 @@ async fn the_replay_settles_a_compound_that_folded_an_input_it_replaces(pool: Pg
     assert_eq!(cache(&pool, compound).await, folded);
 }
 
-/// Edges wired from a claim while an act on it runs. On a claim the act has
-/// locked, the wire waits and derives its BBA from the new value. On one the
-/// act does not know, the wire reads the value of before, and stores its BBA
-/// later than the act's own time; the replay derives that one anew. (A third
-/// connection holds the moved claim's evidence, which stops the act after it
-/// has its first locks.)
+/// Edges wired from a claim while an act on it runs, to a claim the act knows and
+/// to one it does not: each wire waits for the act, because its link locks the moved
+/// claim (544), and derives its BBA from the new value. (A third connection holds
+/// the moved claim's evidence, which stops the act after it has its first locks.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_edge_wired_while_the_act_runs_ends_on_the_new_value(
     pool_opts: sqlx::postgres::PgPoolOptions,
@@ -3936,46 +3962,30 @@ async fn an_edge_wired_while_the_act_runs_ends_on_the_new_value(
             })
         };
         until_waiting(&pool, 1, &act).await;
-        let unseen = wire(&pool, from, eve, unknown, "supports").await;
-        let waiting = {
-            let pool = pool.clone();
-            tokio::spawn(async move { wire(&pool, from, eve, known, "supports").await })
-        };
-        until_waiting(&pool, 2, &waiting).await;
+        let mut wires = Vec::new();
+        for (n, to) in [(2, known), (3, unknown)] {
+            let (all, pool) = (pool.clone(), pool.clone());
+            wires.push(tokio::spawn(async move {
+                wire(&pool, from, eve, to, "supports").await
+            }));
+            until_waiting(&all, n, &wires[wires.len() - 1]).await;
+        }
         held.commit().await.expect("release");
         act.await.expect("the act's task").expect("publicized");
-        let waited = waiting.await.expect("the wire's task");
-        worlds.push((waited, unseen, known, unknown));
+        let mut wired = Vec::new();
+        for wire in wires {
+            wired.push(wire.await.expect("the wire's task"));
+        }
+        worlds.push((wired[0], wired[1], known, unknown));
     }
-    let [(waited, unseen, known, unknown), (waited_low, unseen_low, known_low, unknown_low)] =
-        worlds[..]
-    else {
+    let [(k, u, known, unknown), (k_low, u_low, known_low, unknown_low)] = worlds[..] else {
         panic!("two worlds");
     };
-    assert_eq!(
-        masses(waited).await,
-        masses(waited_low).await,
-        "on a claim the act had locked, right after the act"
-    );
-    assert_ne!(
-        masses(unseen).await,
-        masses(unseen_low).await,
-        "PREMISE: the other wire read the value of before the act"
-    );
-    let late: bool = sqlx::query_scalar(
-        "SELECT bool_and(m.created_at > (SELECT max(e.created_at) FROM security_events e \
-                                          WHERE e.event_type = 'claim.publicized')) \
-           FROM mass_functions m WHERE m.slot_id = $1",
-    )
-    .bind(unseen_low)
-    .fetch_one(&pool)
-    .await
-    .expect("the times");
-    assert!(late, "PREMISE: it was stored after the act's time");
-
+    for (high, low) in [(k, k_low), (u, u_low)] {
+        assert_eq!(masses(high).await, masses(low).await, "right after the act");
+    }
     let report = replay(&pool).await;
     assert_eq!((report.pending, report.applied), (2, 2), "{report:?}");
-    assert_eq!(masses(unseen).await, masses(unseen_low).await);
     for (high, low) in [(known, known_low), (unknown, unknown_low)] {
         assert_eq!(
             numbers(&pool, &s, eve, high, true).await,
@@ -4057,14 +4067,16 @@ async fn an_act_waits_for_the_replay_without_a_time_limit_and_is_counted(pool: P
     assert_eq!(summary.oldest_unwalked_age_s, None);
 }
 
-/// Wait until `n` backends of this database wait on a lock; panic when `task`
+/// Wait until `n` backends of this database wait on a lock, or sleep between two
+/// looks at a row (what an act does, migration 545); panic when `task`
 /// finishes first or the deadline passes.
 async fn until_waiting<T>(pool: &PgPool, n: i64, task: &tokio::task::JoinHandle<T>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+              WHERE datname = current_database() \
+                AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep') \
                 AND pid <> pg_backend_pid()",
         )
         .fetch_one(pool)
@@ -5023,7 +5035,9 @@ async fn is_judged(
 /// far as the record shows: the replay judges its cache, however old. Two worlds
 /// that differ in the input left behind read alike afterwards, whichever act
 /// moved the compound, and whether the first act stopped at its limit or was
-/// recorded by a server that leaves all claims downstream to the replay.
+/// recorded by a server that leaves all claims downstream to the replay. A
+/// publicize or share of the compound does not wait for the replay: it judges the
+/// cache itself, and leaves full ignorance.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_replay_judges_a_compound_a_later_act_moved(pool: PgPool) {
     use epigraph_engine::retraction_cascade::MAX_ACT_DOWNSTREAM;
@@ -5082,9 +5096,21 @@ async fn the_replay_judges_a_compound_a_later_act_moved(pool: PgPool) {
                     tx.commit().await.expect("commit");
                 }
             }
-            assert_eq!(cache(&pool, compound).await, folded, "PREMISE: {shape}");
+            let shows = cache(&pool, compound).await;
+            if matches!(by, LaterMove::Publicize | LaterMove::Share) {
+                let ignorance = (Some(0.5), Some(0.0), Some(1.0));
+                assert_eq!(shows, ignorance, "{shape}, mass {mass}: at once");
+                replay(&pool).await;
+                let shows = cache(&pool, compound).await;
+                assert_eq!(shows, ignorance, "{shape}, mass {mass}: after the replay");
+                continue;
+            }
+            assert_eq!(shows, folded, "PREMISE: {shape}");
             judged.push(is_judged(&pool, &maintenance, compound, since).await);
             worlds.push(compound);
+        }
+        if worlds.is_empty() {
+            continue;
         }
         assert_replay_makes_alike(&pool, &s, dora, &worlds, &shape).await;
         assert_eq!(judged, [true, true], "{shape}: as the replay's login asks");
@@ -5311,4 +5337,597 @@ async fn the_replay_judges_a_moved_compounds_cache_that_folds_what_it_replaces(p
         client.rollback().await.expect("end");
         assert_eq!(replay(&pool).await.applied, 2, "{shape}: both acts end");
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// An act beside another one whose follow-up is still to come
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The belief of a claim's own evidence, and of the evidence that stays behind.
+const OWN: f64 = 0.6;
+const STAYS: f64 = 0.9;
+
+/// `1 - (1 - 0.6)(1 - 0.56 * b1)... / 2`: own evidence, and `supports` edges from
+/// sources of belief `b1...`, each of which passes on 0.56 of it.
+fn supported_by(sources: &[f64]) -> f64 {
+    let left: f64 = sources.iter().map(|b| 1.0 - 0.56 * b).product();
+    1.0 - (1.0 - OWN) * left / 2.0
+}
+
+/// A claim of `author` alone, with one BBA of its own, of mass [`OWN`].
+async fn own_claim(pool: &PgPool, s: &AppRole, author: Uuid, what: &str) -> Uuid {
+    let claim = write(pool, s, author, what, "private", None).await;
+    only_own(pool, s, author, claim).await;
+    claim
+}
+
+/// Give `claim` one BBA of `author`'s, of mass [`OWN`], for all it has.
+async fn only_own(pool: &PgPool, s: &AppRole, author: Uuid, claim: Uuid) {
+    drop_bbas(pool, claim).await;
+    let (binary, _) = frames(pool).await;
+    let ev = fixture::seed_evidence(pool, claim, "testimony").await;
+    bba_on(pool, claim, binary, author, ev, OWN).await;
+    refold(pool, s, author, claim).await;
+}
+
+/// [`own_claim`] with evidence of mass [`STAYS`] that stays behind when it moves.
+async fn claim_with_more(pool: &PgPool, s: &AppRole, author: Uuid, what: &str) -> Uuid {
+    let claim = own_claim(pool, s, author, what).await;
+    hide_input(pool, s, author, claim, STAYS).await;
+    claim
+}
+
+/// What `reader` is served as the claim's pignistic probability.
+async fn betp(pool: &PgPool, s: &AppRole, reader: Uuid, claim: Uuid) -> f64 {
+    served_cache(pool, s, reader, claim).await.0.expect("BetP")
+}
+
+/// The stored masses of the BBAs that edges give `claim`.
+async fn edge_masses(pool: &PgPool, claim: Uuid) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT masses FROM mass_functions WHERE claim_id = $1 AND slot_kind = 'edge' ORDER BY id",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("the edges' BBAs")
+}
+
+/// The act that moved a feeding claim first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MovedFirst {
+    Publicize,
+    Share,
+    PlanRevert,
+    OperatorMove,
+}
+
+/// Move `claim`, private to `home`, by `act`: to the readers of `team`, or to
+/// everyone. Its own number is brought up to date, and nothing downstream is.
+async fn move_first(
+    pool: &PgPool,
+    s: &AppRole,
+    act: MovedFirst,
+    author: Uuid,
+    claim: Uuid,
+    team: Option<Uuid>,
+) {
+    use epigraph_db::repos::admin_cascade::{record_operator_move, record_plan_revert};
+    match act {
+        MovedFirst::Publicize => {
+            publicize(pool, s, author, &[claim]).await.expect("public");
+        }
+        MovedFirst::Share => {
+            let team = team.expect("PREMISE: a share is with a team");
+            share(pool, s, author, &[claim], team)
+                .await
+                .expect("shared");
+        }
+        MovedFirst::PlanRevert | MovedFirst::OperatorMove => {
+            let home = tenancy(pool, "claims", claim).await.1;
+            let (_scoped, bypass) = fixture::bypass(pool).await;
+            let mut tx = pool.begin().await.expect("begin");
+            if act == MovedFirst::PlanRevert {
+                revert_a_plan(&mut tx, author, claim, home).await;
+                let plan: Uuid = sqlx::query_scalar(
+                    "SELECT plan_id FROM privatization_plan_items WHERE entity_id = $1",
+                )
+                .bind(claim)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("its plan");
+                record_plan_revert(&mut *tx, plan).await.expect("recorded");
+            } else {
+                sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+                    .execute(&mut *tx)
+                    .await
+                    .expect("as the operator's commands set it");
+                sqlx::query(
+                    "UPDATE claims SET owner_group_id = COALESCE($2, owner_group_id), \
+                            visibility = CASE WHEN $2 IS NULL THEN 'public' ELSE 'group' END \
+                      WHERE id = $1",
+                )
+                .bind(claim)
+                .bind(team)
+                .execute(&mut *tx)
+                .await
+                .expect("the move");
+                record_operator_move(&mut tx, "regroup-claims", &[claim], &[])
+                    .await
+                    .expect("recorded");
+            }
+            epigraph_engine::edge_factor::recompute_widened_claim_cached_belief(
+                &mut tx, &bypass, claim,
+            )
+            .await
+            .expect("the moved claim's own value");
+            tx.commit().await.expect("commit");
+        }
+    }
+}
+
+/// `x` supports `y`, two people's own claims, and has evidence that stays with
+/// its author. `x` moves first; its author may not write `y`, so the BBA it gives
+/// `y` waits for the replay. `y` then moves, and its new readers must see it count
+/// what they may read of `x`: 1 - 0.4 * (1 - 0.56 * 0.6) / 2 = 0.8672. With the
+/// evidence that stayed behind, `x` had 0.96, and `y` would show 0.9075.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_does_not_count_what_an_earlier_one_has_yet_to_follow(pool: PgPool) {
+    use MovedFirst::*;
+    let s = app_role(&pool).await;
+    let ours = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "feeder-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "fed-author").await;
+    let (mate, _) = fixture::seed_agent_with_group(&pool, "team-reader").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    add_member(&pool, ours, eve, "admin").await;
+    add_member(&pool, ours, dora, "admin").await;
+    add_member(&pool, ours, mate, "reader").await;
+    let x_was = 1.0 - (1.0 - OWN) * (1.0 - STAYS);
+    let mut wrong = Vec::new();
+    for (first, to_team) in [
+        (Publicize, false),
+        (PlanRevert, false),
+        (OperatorMove, false),
+        (Publicize, true),
+        (Share, true),
+        (PlanRevert, true),
+        (OperatorMove, true),
+    ] {
+        let label = format!(
+            "{first:?}, then to {}",
+            if to_team { "team" } else { "all" }
+        );
+        let x = claim_with_more(&pool, &s, eve, &format!("x {label}")).await;
+        let y = own_claim(&pool, &s, dora, &format!("y {label}")).await;
+        wire(&pool, x, eve, y, "supports").await;
+        refold(&pool, &s, dora, y).await;
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            near(betp(&pool, &s, dora, y).await, supported_by(&[])),
+            "PREMISE, {label}: its author does not read `x`"
+        );
+        let given = edge_masses(&pool, y).await;
+
+        let team = to_team.then_some(ours);
+        move_first(&pool, &s, first, eve, x, team).await;
+        assert!(
+            near(betp(&pool, &s, dora, x).await, supported_by(&[])),
+            "PREMISE, {label}: `x` shows what its new readers may read"
+        );
+        assert_eq!(edge_masses(&pool, y).await, given, "PREMISE, {label}: left");
+
+        let reader = if to_team {
+            share(&pool, &s, dora, &[y], ours).await.expect("shared");
+            mate
+        } else {
+            publicize(&pool, &s, dora, &[y]).await.expect("public");
+            carol
+        };
+        for when in ["at once", "after the replay"] {
+            if when != "at once" {
+                replay(&pool).await;
+            }
+            let shows = betp(&pool, &s, reader, y).await;
+            if !near(shows, supported_by(&[OWN])) {
+                wrong.push(format!(
+                    "{label}, {when}: {shows}, not {} (with all `x` had: {})",
+                    supported_by(&[OWN]),
+                    supported_by(&[x_was])
+                ));
+            }
+            let truth = truth(&pool, y).await.0;
+            if !near(truth, supported_by(&[OWN])) {
+                wrong.push(format!("{label}, {when}: truth_value {truth}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// How a claim with evidence filed for a team moves.
+#[derive(Debug, Clone, Copy)]
+enum FiledOn {
+    /// Another author's public claim, which an operator gives to another team.
+    Regrouped,
+    /// Another author's public claim, which narrows and is then published.
+    NarrowedAndBack,
+    /// A claim of the team itself, which is published.
+    TheTeams,
+}
+
+/// The feeders `agent`'s session is told of for `holder`, and the maintenance one.
+async fn feeders_of(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    holder: Uuid,
+) -> [Vec<(Uuid, Uuid)>; 2] {
+    use epigraph_db::repos::admin_cascade::unfollowed_feeders;
+    let v = viewer(pool, agent).await;
+    let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+    let own = unfollowed_feeders(&mut conn, &[holder], &[]).await;
+    let all = fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let all = unfollowed_feeders(&mut conn, &[holder], &[]).await;
+        (conn, all)
+    })
+    .await;
+    [own.expect("the holder's writer"), all.expect("maintenance")]
+}
+
+/// Evidence filed for a named team (migration 554) beside migration 555. `x`
+/// supports `y`, and gains evidence of mass [`STAYS`] that its writer files for
+/// the team, or for nobody, before `x` moves. Whoever owns that row, no feeder is
+/// reported before the act, `x` is until its replay, and `y`, published meanwhile,
+/// counts the evidence, which its new readers read: 1 - 0.4 * (1 - 0.56 * 0.96) / 2.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_filed_for_a_team_is_followed_like_any_other(pool: PgPool) {
+    use epigraph_core::{AgentId, ClaimId, Evidence, EvidenceType};
+    use epigraph_db::{EvidenceEdge, EvidenceRepository};
+    use FiledOn::*;
+    let s = app_role(&pool).await;
+    let ours = team(&pool, "team").await;
+    let theirs = team(&pool, "another team").await;
+    let (eve, eves) = fixture::seed_human_operator(&pool, "feeder-author").await;
+    let (dora, doras) = fixture::seed_human_operator(&pool, "fed-author").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    add_member(&pool, ours, eve, "admin").await;
+    add_member(&pool, ours, dora, "writer").await;
+    // Who states `x`'s link writes where the operator moves `x`: 546 opens it then.
+    add_member(&pool, theirs, eve, "writer").await;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let public = |g: Uuid| ("public".to_string(), g);
+    let x_has = 1.0 - (1.0 - OWN) * (1.0 - STAYS);
+    let (binary, _) = frames(&pool).await;
+
+    for (on, named, before, after) in [
+        (Regrouped, true, public(ours), public(ours)),
+        (Regrouped, false, public(doras), public(doras)),
+        (NarrowedAndBack, true, public(ours), public(eves)),
+        (NarrowedAndBack, false, public(doras), public(eves)),
+        (TheTeams, true, group(ours), public(ours)),
+        (TheTeams, false, group(ours), public(ours)),
+    ] {
+        let label = format!("{on:?}, named: {named}");
+        let (visibility, owner) = match on {
+            TheTeams => ("team", Some(ours)),
+            _ => ("public", None),
+        };
+        let x = write(&pool, &s, eve, &format!("x {label}"), visibility, owner).await;
+        only_own(&pool, &s, eve, x).await;
+        let y = own_claim(&pool, &s, dora, &format!("y {label}")).await;
+        wire(&pool, x, eve, y, "supports").await;
+
+        let body = format!("seen by the team, {label}");
+        let row = Evidence::new(
+            AgentId::from_uuid(dora),
+            [0u8; 32],
+            epigraph_crypto::ContentHasher::hash(body.as_bytes()),
+            EvidenceType::Observation {
+                observed_at: chrono::Utc::now(),
+                method: "microscopy".to_string(),
+                location: None,
+            },
+            Some(body),
+            ClaimId::from_uuid(x),
+        );
+        let edge = EvidenceEdge::supports(None);
+        let mut tx = s
+            .scoped
+            .begin_as(&viewer(&pool, dora).await)
+            .await
+            .expect("stamped tx");
+        let filed = if named {
+            EvidenceRepository::create_for_owner(&mut *tx, &row, None, ours, edge).await
+        } else {
+            EvidenceRepository::create(&mut *tx, &row, edge).await
+        };
+        let evidence: Uuid = filed.expect("filed").id.into();
+        tx.commit().await.expect("commit");
+        bba_on(&pool, x, binary, dora, evidence, STAYS).await;
+        refold(&pool, &s, eve, x).await;
+        assert_eq!(
+            tenancy(&pool, "evidence", evidence).await,
+            before,
+            "{label}"
+        );
+        assert!(
+            near(betp(&pool, &s, dora, x).await, 1.0 - (1.0 - x_has) / 2.0),
+            "{label}"
+        );
+        let none = [vec![], vec![]];
+        assert_eq!(
+            feeders_of(&pool, &s, dora, y).await,
+            none,
+            "{label}: before"
+        );
+        let given = edge_masses(&pool, y).await;
+
+        match on {
+            Regrouped => {
+                sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+                    .bind(x)
+                    .bind(theirs)
+                    .execute(&pool)
+                    .await
+                    .expect("another team's");
+                move_first(&pool, &s, MovedFirst::OperatorMove, eve, x, None).await;
+            }
+            NarrowedAndBack | TheTeams => {
+                if matches!(on, NarrowedAndBack) {
+                    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+                        .bind(x)
+                        .execute(&pool)
+                        .await
+                        .expect("narrowed");
+                    let held = tenancy(&pool, "evidence", evidence).await;
+                    assert_eq!(held, group(eves), "{label}: narrowed");
+                }
+                publicize(&pool, &s, eve, &[x]).await.expect("public");
+            }
+        }
+        assert_eq!(tenancy(&pool, "evidence", evidence).await, after, "{label}");
+        assert_eq!(edge_masses(&pool, y).await, given, "PREMISE, {label}: left");
+        let holds = match on {
+            Regrouped => theirs,
+            NarrowedAndBack => eves,
+            TheTeams => ours,
+        };
+        assert_eq!(tenancy(&pool, "claims", x).await, public(holds), "{label}");
+        let told = [vec![(x, y)], vec![(x, y)]];
+        assert_eq!(feeders_of(&pool, &s, dora, y).await, told, "{label}: after");
+
+        publicize(&pool, &s, dora, &[y]).await.expect("public");
+        assert!(
+            reads_row(&pool, &s, carol, "evidence", evidence).await,
+            "{label}"
+        );
+        for when in ["at once", "after the replay"] {
+            if when != "at once" {
+                replay(&pool).await;
+            }
+            let shows = betp(&pool, &s, carol, y).await;
+            let counted = supported_by(&[x_has]);
+            assert!(
+                near(shows, counted),
+                "{label}, {when}: {shows}, not {counted}"
+            );
+        }
+        assert_eq!(
+            feeders_of(&pool, &s, dora, y).await,
+            none,
+            "{label}: followed"
+        );
+    }
+}
+
+/// Where the act cannot take back what the earlier one's claim gives a claim it
+/// moves, it fails, and the claim keeps its readers and its number.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_that_cannot_derive_such_an_edge_anew_changes_nothing(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "fed-author").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "feeder-author").await;
+    let x = claim_with_more(&pool, &s, eve, "moved before").await;
+    let y = own_claim(&pool, &s, dora, "moves").await;
+    wire(&pool, x, eve, y, "supports").await;
+    publicize(&pool, &s, eve, &[x]).await.expect("public");
+    sqlx::raw_sql(
+        "CREATE FUNCTION keep_edge_bbas() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'kept'; END $$; \
+         CREATE TRIGGER keep_edge_bbas BEFORE DELETE ON mass_functions FOR EACH ROW \
+           WHEN (OLD.slot_kind = 'edge') EXECUTE FUNCTION keep_edge_bbas()",
+    )
+    .execute(&pool)
+    .await
+    .expect("no such entry can go");
+    let before = (tenancy(&pool, "claims", y).await, cache(&pool, y).await);
+    assert!(publicize(&pool, &s, dora, &[y]).await.is_err());
+    let after = (tenancy(&pool, "claims", y).await, cache(&pool, y).await);
+    assert_eq!(after, before);
+
+    sqlx::raw_sql("DROP TRIGGER keep_edge_bbas ON mass_functions")
+        .execute(&pool)
+        .await
+        .expect("drop");
+    publicize(&pool, &s, dora, &[y]).await.expect("public");
+    let shows = betp(&pool, &s, dora, y).await;
+    assert!((shows - supported_by(&[OWN])).abs() < 1e-9, "{shows}");
+}
+
+/// `x`, public, supports `y`, two people's own claims, and `y`'s author publishes
+/// it. The author writes nothing for `x`'s group, so the link opens only for who
+/// stated it (migration 546). One that names nobody stays private, and `y` does not
+/// count it, at once or after the replay: 1 - 0.4 / 2 = 0.8, not 0.8672.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_that_names_no_writer_stays_private_and_is_not_counted(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (dora, doras) = fixture::seed_human_operator(&pool, "fed-author").await;
+    let (eve, eves) = fixture::seed_human_operator(&pool, "feeder-author").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    for (names_writer, stands, shows) in [
+        (false, group(doras), 0.8),
+        (true, ("public".to_string(), eves), supported_by(&[OWN])),
+    ] {
+        let label = format!("names its writer: {names_writer}");
+        let x = own_claim(&pool, &s, eve, &format!("x, {label}")).await;
+        publicize(&pool, &s, eve, &[x]).await.expect("public");
+        let y = own_claim(&pool, &s, dora, &format!("y, {label}")).await;
+        let link = wire(&pool, x, eve, y, "supports").await;
+        if !names_writer {
+            sqlx::query("UPDATE edges SET writer_group_id = NULL WHERE id = $1")
+                .bind(link)
+                .execute(&pool)
+                .await
+                .expect("no writer");
+        }
+        let before = tenancy(&pool, "edges", link).await;
+        assert_eq!(before, group(doras), "PREMISE, {label}");
+
+        publicize(&pool, &s, dora, &[y]).await.expect("public");
+        for when in ["at once", "after the replay"] {
+            if when != "at once" {
+                replay(&pool).await;
+            }
+            assert_eq!(
+                tenancy(&pool, "edges", link).await,
+                stands,
+                "{label}, {when}"
+            );
+            assert_eq!(
+                reads_row(&pool, &s, carol, "edges", link).await,
+                names_writer,
+                "{label}, {when}"
+            );
+            let number = betp(&pool, &s, carol, y).await;
+            assert!(
+                (number - shows).abs() < 1e-9,
+                "{label}, {when}: {number}, not {shows}"
+            );
+        }
+    }
+}
+
+/// The advisory lock that holds an act in [`an_act_beside`].
+const PAUSE: i64 = 555_001;
+
+/// `x` and `y` feed `z`, which stays private to dora; `x` has evidence that stays
+/// private to eve. dora shares `y` with a team eve is not in. eve makes `x`
+/// public: before that, or (`beside`) while dora's act is held at its write of
+/// `y`'s number. The two acts lock nothing in common there, since eve does not see
+/// `z`, so eve's commits. dora's folds `z` too: `y` is another group's now and no
+/// longer counts, and of `x` only what it shows now does,
+/// 1 - 0.4 * (1 - 0.56 * 0.6) / 2 = 0.8672. With all `x` had it would be 0.9075.
+async fn an_act_beside(pool: &PgPool, x_in_team: bool, beside: bool) {
+    use sqlx::Executor;
+    let s = app_role(pool).await;
+    let ours = team(pool, "team").await;
+    let third = team(pool, "third-team").await;
+    let (dora, _) = fixture::seed_human_operator(pool, "fed-author").await;
+    let (eve, _) = fixture::seed_human_operator(pool, "feeder-author").await;
+    add_member(pool, ours, eve, "admin").await;
+    add_member(pool, ours, dora, "reader").await;
+    add_member(pool, third, dora, "admin").await;
+    let x = if x_in_team {
+        let x = write(pool, &s, eve, "x", "team", Some(ours)).await;
+        only_own(pool, &s, eve, x).await;
+        hide_input(pool, &s, eve, x, STAYS).await;
+        x
+    } else {
+        claim_with_more(pool, &s, eve, "x").await
+    };
+    let y = own_claim(pool, &s, dora, "y").await;
+    let z = own_claim(pool, &s, dora, "z").await;
+    wire(pool, x, eve, z, "supports").await;
+    wire(pool, y, dora, z, "supports").await;
+    refold(pool, &s, dora, z).await;
+
+    if beside {
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION pause_act() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS \
+               $$ BEGIN PERFORM pg_advisory_xact_lock({PAUSE}); RETURN NEW; END $$; \
+             CREATE TRIGGER pause_act AFTER UPDATE OF pignistic_prob ON claims FOR EACH ROW \
+               WHEN (NEW.id = '{y}') EXECUTE FUNCTION pause_act()"
+        ))
+        .execute(pool)
+        .await
+        .expect("pause the act at `y`");
+        let mut hold = pool.acquire().await.expect("acquire").detach();
+        hold.execute(format!("SELECT pg_advisory_lock({PAUSE})").as_str())
+            .await
+            .expect("hold");
+        let meanwhile = async {
+            let mut held = false;
+            for _ in 0..1_200 {
+                held = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                      WHERE l.locktype = 'advisory' AND l.objid::bigint = $1 AND NOT l.granted \
+                        AND d.datname = current_database())",
+                )
+                .bind(PAUSE)
+                .fetch_one(pool)
+                .await
+                .expect("pg_locks");
+                if held {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(held, "PREMISE: dora's act reached the pause");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                publicize(pool, &s, eve, &[x]),
+            )
+            .await
+            .expect("PREMISE: eve's act does not wait for dora's")
+            .expect("public");
+            assert_eq!(
+                tenancy(pool, "claims", x).await.0,
+                "public",
+                "PREMISE: eve's act committed while dora's was held"
+            );
+            assert_ne!(
+                tenancy(pool, "claims", y).await.1,
+                third,
+                "PREMISE: dora's act is still open"
+            );
+            hold.execute(format!("SELECT pg_advisory_unlock({PAUSE})").as_str())
+                .await
+                .expect("let go");
+        };
+        let ids = [y];
+        let (shared, ()) = tokio::join!(share(pool, &s, dora, &ids, third), meanwhile);
+        shared.expect("shared");
+    } else {
+        publicize(pool, &s, eve, &[x]).await.expect("public");
+        share(pool, &s, dora, &[y], third).await.expect("shared");
+    }
+    let want = supported_by(&[OWN]);
+    for when in ["at once", "after the replay"] {
+        if when != "at once" {
+            replay(pool).await;
+        }
+        let shows = betp(pool, &s, dora, z).await;
+        assert!((shows - want).abs() < 1e-9, "{when}: {shows}, not {want}");
+    }
+}
+
+/// The other act commits after this one asked which feeding claims are still to
+/// be followed: it asks again after its walk.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_does_not_count_what_one_that_commits_beside_it_has_yet_to_follow(pool: PgPool) {
+    an_act_beside(&pool, false, true).await;
+}
+
+/// The same, where the claim that becomes public was a team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_does_not_count_what_a_teams_claim_showed_before_one_beside_it(pool: PgPool) {
+    an_act_beside(&pool, true, true).await;
+}
+
+/// One act after the other: the question names the claims downstream too, not
+/// only the moved ones.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_asks_for_the_claims_downstream_of_it_too(pool: PgPool) {
+    an_act_beside(&pool, false, false).await;
 }

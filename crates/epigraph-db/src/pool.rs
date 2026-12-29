@@ -1219,9 +1219,9 @@ impl ScopedPool {
     }
 
     /// The ONE builder every `ScopedPool` constructor connects through: the
-    /// after-connect hooks (downgrade, statement timeout, operator-binding
-    /// valve, recorder declaration) and the release scrub. Shared so a
-    /// constructor cannot get the pool without the scrub.
+    /// after-connect hooks (downgrade, statement timeout, JIT off,
+    /// operator-binding valve, recorder declaration) and the release scrub.
+    /// Shared so a constructor cannot get the pool without the scrub.
     fn pool_options(
         options: ScopedPoolOptions,
         downgrade_to: Option<&'static str>,
@@ -1244,6 +1244,12 @@ impl ScopedPool {
                     if let Some(t) = statement_timeout {
                         apply_statement_timeout(conn, t).await?;
                     }
+                    // The planner prices a per-row subquery (the checks on an
+                    // edge's two ends) by adding up every arm of its `CASE`,
+                    // of which one runs. A page of edges then costs more than
+                    // `jit_above_cost` on paper, and compiling the plan takes
+                    // up to a second where running it takes milliseconds.
+                    sqlx::query("SET jit = off").execute(&mut *conn).await?;
                     // The valve's transport (`crate::operator_binding`): a
                     // session setting, stamped once per physical connection
                     // and untouched by the release scrub, which resets only

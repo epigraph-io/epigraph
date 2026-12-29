@@ -7908,8 +7908,16 @@ impl ClaimRepository {
     /// 4. The bulk slots, ascending ("Bulk slots", below).
     /// 5. The agents' locks, in key order ("Two levels", below).
     /// 6. The pairs and the texts together, in key order.
-    /// 7. A workflow's plan lock (`WorkflowRepository::lock_for_plan_edit`).
-    /// 8. Claim rows, in id order, and what is written about them.
+    /// 7. `workflows` rows, in id order: a plan edit's
+    ///    (`WorkflowRepository::lock_for_plan_edit`), or `FOR KEY SHARE` those a
+    ///    link names. The two do not wait for each other (migration 544), so a
+    ///    writer of an `executes` link may hold its step's lineage key before the
+    ///    row, while a plan edit takes the row before the key. An act that changes
+    ///    who reads a plan waits for both (545), and takes no key.
+    /// 8. The advisory locks of links: a step's lineage, the ends' in id order,
+    ///    then the link's own.
+    /// 9. Claim rows, in id order; the other rows a link names; the links; and
+    ///    what is written about them.
     ///
     /// A merge of two public authors takes 1, the two rows of 3, and then the
     /// edges of the record it closes. An ingest that holds one of those edges
@@ -12439,6 +12447,8 @@ async fn migrate_consolidated_edges(
 ) -> Result<ConsolidateEdgeMigration, DbError> {
     // The survivors' re-point below can move a workflow's `executes` edge onto
     // the merged claim's step lineage: serialize with an `evolve_step` of it.
+    // The workflows of the links it moves come before any claim row.
+    crate::repos::edge::EdgeRepository::lock_plans_of_links_conn(&mut *tx, source_ids).await?;
     lock_repoint_destination(&mut *tx, merged_id).await?;
     let unique: std::collections::HashSet<Uuid> = source_ids.iter().copied().collect();
     // Collect every LIVE non-supersedes edge (either spelling: a legacy

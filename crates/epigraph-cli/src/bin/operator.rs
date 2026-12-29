@@ -2324,6 +2324,9 @@ enum Command {
         act: ReownSeedAct,
     },
     /// Restore every row a manifest's run moved to the owner it recorded.
+    /// Belief follows a `restrict-claims` or `regroup-claims` manifest back,
+    /// but two values stay cleared: a compound's number that counted a moved
+    /// claim (0.5 until it is folded again), and a regrouped claim's VOI score.
     ReownReverse {
         /// A manifest to reverse. Repeatable: several are applied newest-first
         /// by their header `created_at`, whatever order they are given in.
@@ -6137,7 +6140,12 @@ async fn main_inner() -> anyhow::Result<i32> {
             if ids.is_empty() {
                 anyhow::bail!("no claim ids in {}", claims_file.display());
             }
-            let report = restrict::run(&mut conn, &opts, &ids, &mut stdout).await?;
+            // It refolds belief through the session's viewer.
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::TenancyBackfill)
+                .await?;
+            let (conn, viewer) = session.split();
+            let report = restrict::run(conn, viewer, &opts, &ids, &mut stdout).await?;
             Ok(restrict::exit_code(&report, &opts))
         }
         Command::RegroupClaims { claims_file, .. } => {
@@ -6146,7 +6154,12 @@ async fn main_inner() -> anyhow::Result<i32> {
             if ids.is_empty() {
                 anyhow::bail!("no claim ids in {}", claims_file.display());
             }
-            let report = regroup::run(&mut conn, &opts, &ids, &mut stdout).await?;
+            // It refolds belief through the session's viewer.
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::TenancyBackfill)
+                .await?;
+            let (conn, viewer) = session.split();
+            let report = regroup::run(conn, viewer, &opts, &ids, &mut stdout).await?;
             Ok(regroup::exit_code(&report, &opts))
         }
         Command::HideEvidence {

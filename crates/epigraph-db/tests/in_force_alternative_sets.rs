@@ -2,6 +2,10 @@
 //! scan may let explain a shortfall: committed `alternative_of` edges in force,
 //! between current claims the viewer reads. One set per way of falling out, beside a
 //! three-member set that must come back whole.
+//!
+//! `FactorRepository::bp_alternative_sets`, the same relation as belief
+//! propagation reads it, answers by the same rule: a claim that is retired,
+//! or that waits for a decision or was refused one, is nobody's rival.
 
 use epigraph_db::repos::factor::FactorRepository;
 use sqlx::PgPool;
@@ -158,5 +162,116 @@ async fn only_in_force_links_between_current_readable_claims_make_a_set(pool: Pg
     rest.sort();
     let mut want = vec![(whole[0], rest), (lapsing[0], vec![lapsing[1]])];
     want.sort();
+    assert_eq!(got, want);
+}
+
+/// Insert a claim that waits for a decision.
+async fn waiting_claim(pool: &PgPool, agent: Uuid, tag: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claims (id, content, content_hash, agent_id, visibility, owner_group_id, \
+                             candidate_state) \
+         VALUES (gen_random_uuid(), $1, sha256(convert_to($1, 'UTF8')), $2, 'public', \
+                 '00000000-0000-0000-0000-000000000000', 'candidate') RETURNING id",
+    )
+    .bind(tag)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("a claim that waits for a decision")
+}
+
+/// Decide a waiting row of `table` against it.
+async fn reject(pool: &PgPool, table: &str, id: Uuid, by: Uuid) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+        .bind(by.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("who decides");
+    sqlx::query(&format!(
+        "UPDATE {table} SET candidate_state = 'rejected', candidate_reason = 'r' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("reject");
+    tx.commit().await.expect("commit");
+}
+
+/// Belief propagation's reader: each claim that is not in force is asked for
+/// beside its rival (so both ends of the pair are seeds), and once more as the
+/// middle of a chain (so that it joins two claims in force).
+#[sqlx::test(migrations = "../../migrations")]
+async fn propagation_counts_only_claims_and_links_in_force_as_rivals(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "bp-alt-sets").await;
+
+    let whole: [Uuid; 3] = public_claims(&pool, agent, "bp whole").await;
+    chain(&pool, &whole).await;
+
+    let mut ids = whole.to_vec();
+    for state in ["retired", "waiting", "rejected"] {
+        let [a, left, right]: [Uuid; 3] = public_claims(&pool, agent, &format!("bp {state}")).await;
+        for (claims, tag) in [(vec![a], "rival"), (vec![left, right], "middle")] {
+            let tag = format!("bp {state} {tag}");
+            let out = if state == "retired" {
+                fixture::seed_public_claim(&pool, agent, &tag).await
+            } else {
+                waiting_claim(&pool, agent, &tag).await
+            };
+            for claim in &claims {
+                chain(&pool, &[*claim, out]).await;
+            }
+            match state {
+                "retired" => {
+                    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+                        .bind(out)
+                        .execute(&pool)
+                        .await
+                        .expect("retire");
+                }
+                "rejected" => reject(&pool, "claims", out, agent).await,
+                _ => {}
+            }
+            ids.push(out);
+            ids.extend(claims);
+        }
+    }
+
+    // A link between two claims in force that waits, or that was rejected.
+    for refused in [false, true] {
+        let pair: [Uuid; 2] = public_claims(&pool, agent, &format!("bp link {refused}")).await;
+        let link: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, candidate_state) \
+             VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', 'alternative_of', 'candidate') \
+             RETURNING id",
+        )
+        .bind(pair[0])
+        .bind(pair[1])
+        .fetch_one(&pool)
+        .await
+        .expect("a link that waits");
+        if refused {
+            reject(&pool, "edges", link, agent).await;
+        }
+        ids.extend(pair);
+    }
+
+    let viewer = fixture::public_viewer(&pool).await;
+    let mut conn = pool.acquire().await.expect("connection");
+    let got: std::collections::BTreeMap<Uuid, Vec<Uuid>> =
+        FactorRepository::bp_alternative_sets(&mut conn, &viewer, &ids)
+            .await
+            .expect("alternative sets")
+            .into_iter()
+            .collect();
+    let want: std::collections::BTreeMap<Uuid, Vec<Uuid>> = whole
+        .iter()
+        .map(|claim| {
+            let mut rest: Vec<Uuid> = whole.iter().copied().filter(|c| c != claim).collect();
+            rest.sort();
+            (*claim, rest)
+        })
+        .collect();
     assert_eq!(got, want);
 }

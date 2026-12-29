@@ -1449,11 +1449,16 @@ pub async fn delete_edge(
     let mut tx = state.write_as(&viewer, "delete_edge").await?;
     let deleted = match EdgeRepository::retract_by_id(&mut tx, id).await {
         Ok(deleted) => deleted,
-        Err(e @ epigraph_db::DbError::WriteRefused { .. }) => {
+        Err(epigraph_db::DbError::WriteRefused { .. }) => {
             return Err(
                 match EdgeRepository::refusal_for(&mut *tx, &viewer, id).await? {
                     Some(refusal) => ApiError::edge_not_owned(refusal, id, "delete"),
-                    None => ApiError::from(e),
+                    // Nothing this caller reads carries the id: the answer an
+                    // unknown one gets.
+                    None => ApiError::NotFound {
+                        entity: "Edge".to_string(),
+                        id: id.to_string(),
+                    },
                 },
             );
         }
@@ -1792,11 +1797,16 @@ pub async fn patch_edge(
     .await
     {
         Ok(updated) => updated,
-        Err(e @ epigraph_db::DbError::WriteRefused { .. }) => {
+        Err(epigraph_db::DbError::WriteRefused { .. }) => {
             return Err(
                 match EdgeRepository::refusal_for(&mut *tx, &viewer, id).await? {
                     Some(refusal) => ApiError::edge_not_owned(refusal, id, "patch"),
-                    None => ApiError::from(e),
+                    // Nothing this caller reads carries the id: the answer an
+                    // unknown one gets.
+                    None => ApiError::NotFound {
+                        entity: "edge".to_string(),
+                        id: id.to_string(),
+                    },
                 },
             );
         }
@@ -2209,7 +2219,7 @@ pub async fn list_edges(
     // cascade. Per #65: source_type defaults to None (not "claim") so
     // callers querying non-claim sources don't get silently filtered.
     let mut rows = EdgeRepository::list_filtered(
-        &mut *read,
+        &mut read,
         &viewer,
         params.source_id,
         params.target_id,
@@ -2225,10 +2235,8 @@ pub async fn list_edges(
     // agent (on this stamped connection; spec 7 rows E2 / E3, review 2).
     epigraph_db::AgentDisclosureRepository::redact_authored_edges(&mut read, &mut rows).await?;
 
-    // No endpoint re-check. `list_filtered` is spliced with `&viewer`, and
-    // PR-13 made an edge's own tenancy the MEET of its two endpoints, so an
-    // edge touching a claim this viewer cannot read is already absent from
-    // `rows` — enforced by the database rather than re-derived per row here.
+    // No endpoint re-check here: `list_filtered` returns an edge only when the
+    // viewer can read the edge and both of its ends.
     let edge_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
         &mut read,
@@ -2270,7 +2278,7 @@ pub async fn get_edge(
     Path(edge_id): Path<Uuid>,
 ) -> Result<Json<EdgeResponse>, ApiError> {
     let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_edge").await?;
-    let mut row: Vec<_> = EdgeRepository::get_visible(&mut *read, &viewer, edge_id)
+    let mut row: Vec<_> = EdgeRepository::get_visible(&mut read, &viewer, edge_id)
         .await?
         .into_iter()
         .collect();
@@ -2307,6 +2315,11 @@ pub async fn get_edge(
 /// Returns all edges where the claim is either source or target (1-hop),
 /// plus edges connected to those neighbors (2-hop).
 ///
+/// Only edges in force are returned and walked, as MCP `get_neighborhood`
+/// does; `include_retired=true` adds the retired ones (`valid_to` in the
+/// past). A retired edge then neither crowds a live one out of the cap nor
+/// leads the walk to a node that nothing in force connects.
+///
 /// Requires a Bearer token (PR-03: registered on the `protected` router).
 #[cfg(feature = "db")]
 pub async fn claim_neighborhood(
@@ -2338,6 +2351,13 @@ pub async fn claim_neighborhood(
 
     let max_depth = params.depth.unwrap_or(2).min(3); // Cap at 3 hops
 
+    // Judged on the database clock, once for the whole walk.
+    let in_force_at = if params.include_retired.unwrap_or(false) {
+        None
+    } else {
+        Some(EdgeRepository::db_now(&mut *read).await?)
+    };
+
     // Breadth-first, both directions, one hop per pass (the first always runs).
     // Each read asks SQL for one row more than the answer may hold and the walk
     // stops at the first edge past the cap, so neither a hub nor a wide
@@ -2361,10 +2381,10 @@ pub async fn claim_neighborhood(
                     relationship: None,
                 };
                 let page = EdgeRepository::incident_page(
-                    &mut *read,
+                    &mut read,
                     &viewer,
                     &of,
-                    None,
+                    in_force_at,
                     MAX_NEIGHBORHOOD_EDGES as i64 + 1,
                 )
                 .await?;
@@ -2400,9 +2420,9 @@ pub async fn claim_neighborhood(
     // As in `list_edges`: no `authored` edge keeps a spelling of a name.
     epigraph_db::AgentDisclosureRepository::redact_authored_edges(&mut read, &mut unique).await?;
 
-    // Every `incident_page` above was spliced with `&viewer`, so an edge onto
-    // an unreadable claim never entered `unique`
-    // and there is no second population to subtract.
+    // `incident_page` returns an edge only when the viewer can read the edge
+    // and both of its ends, so an edge onto an unreadable node never entered
+    // `unique` and there is no second population to subtract.
     let edge_ids: Vec<Uuid> = unique.iter().map(|row| row.id).collect();
     let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
         &mut read,
@@ -2445,6 +2465,9 @@ pub async fn claim_neighborhood(
 #[derive(Debug, Deserialize)]
 pub struct NeighborhoodParams {
     pub depth: Option<u32>,
+    /// Also return edges that are no longer in force. Default false.
+    #[serde(default)]
+    pub include_retired: Option<bool>,
     /// Optional requester agent ID for partition-aware content filtering
     #[serde(default)]
     pub agent_id: Option<Uuid>,
@@ -2513,7 +2536,7 @@ pub async fn graph_edges(
         }
     })?;
 
-    let rows = EdgeRepository::list_all(&mut *read, &viewer, 5000).await?;
+    let rows = EdgeRepository::list_all(&mut read, &viewer, 5000).await?;
 
     // Filter to claim-to-claim edges. `list_all` is spliced with `&viewer`, so
     // the endpoint-visibility half of this loop is now the database's job.
@@ -2662,7 +2685,7 @@ pub async fn graph_full(
     })?;
 
     // 1. Fetch all edges (capped)
-    let edge_rows = EdgeRepository::list_all(&mut *read, &viewer, 2000).await?;
+    let edge_rows = EdgeRepository::list_all(&mut read, &viewer, 2000).await?;
 
     // 2. Collect unique entity IDs by type
     let mut claim_ids = std::collections::HashSet::new();

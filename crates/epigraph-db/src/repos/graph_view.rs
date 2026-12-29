@@ -33,6 +33,11 @@
 //!    *which* claims a private cluster or neighborhood contains even where the
 //!    claim rows themselves were withheld.
 //!
+//!    `claim_frames` and `frames` are filtered the same way: a projection that
+//!    returns a frame's id joins the frame with its own marker, because a
+//!    public claim can sit in a frame the viewer cannot read. The claim is
+//!    still served, under the lowest frame the viewer can read or under none.
+//!
 //! 3. **Cluster/run/neighborhood metadata — no column to filter on, so its
 //!    aggregates are NOT served.** `graph_cluster_runs`, `graph_clusters`,
 //!    `graph_neighborhoods`, `cluster_edges` and `neighborhood_edges` are
@@ -121,6 +126,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::edge::other_end_readable;
 use crate::visibility::Viewer;
 
 /// A graph node as the visualisation endpoints render it.
@@ -471,13 +477,15 @@ impl GraphViewRepository {
     /// `degraded` is the run's flag; it only picks the frameless label.
     ///
     /// With a `limit`, counting the readable members chooses the page, and only
-    /// the page's members are then read for `mean_betp` and
-    /// `dominant_frame_id`; without one, a single pass aggregates everything.
-    /// Both give the same rows. The stored `graph_clusters.size` does not
-    /// preselect candidates: `total` needs the count over every readable
-    /// member anyway, and a stored size below the readable one would drop a
-    /// cluster that belongs on the page. The LEFT JOIN from a one-row relation
-    /// keeps `total` when `min_size` selects nothing.
+    /// the page's members are then given a frame: by one probe each while they
+    /// are at most an eighth of the run's readable members, by one pass over
+    /// `claim_frames` when they are more (a probe costs several times a pass's
+    /// share). Without a `limit`, a single pass aggregates everything. All give
+    /// the same rows. The stored `graph_clusters.size` does not preselect
+    /// candidates: `total` needs the count over every readable member anyway,
+    /// and a stored size below the readable one would drop a cluster that
+    /// belongs on the page. The LEFT JOIN from a one-row relation keeps `total`
+    /// when `min_size` selects nothing.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -492,12 +500,16 @@ impl GraphViewRepository {
     ) -> Result<ClusterOverviewPage, DbError> {
         let sql = if limit.is_some() {
             viewer.splice(
-                "WITH sizes AS MATERIALIZED (
-                    SELECT m.cluster_id, COUNT(*)::int4 AS size
+                "WITH members AS MATERIALIZED (
+                    SELECT m.cluster_id, m.claim_id, c.pignistic_prob
                     FROM claim_cluster_membership m
                     JOIN claims c ON c.id = m.claim_id
                     WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
-                    GROUP BY m.cluster_id
+                ),
+                sizes AS MATERIALIZED (
+                    SELECT cluster_id, COUNT(*)::int4 AS size
+                    FROM members
+                    GROUP BY cluster_id
                 ),
                 page AS MATERIALIZED (
                     SELECT cluster_id, size,
@@ -509,22 +521,47 @@ impl GraphViewRepository {
                         LIMIT $4::int8
                     ) top
                 ),
+                gate AS MATERIALIZED (
+                    -- Does the page hold more than an eighth of the members?
+                    SELECT COALESCE((SELECT SUM(size) FROM page), 0) * 8
+                             > (SELECT COUNT(*) FROM members) AS wide
+                ),
+                readable_frames AS MATERIALIZED (
+                    SELECT fr.id FROM frames fr WHERE true /* {VISIBILITY:fr} */
+                ),
                 by_frame AS (
+                    -- A narrow page: one index probe per member for its frame.
                     SELECT p.cluster_id, p.size, p.pos, f.frame_id,
                            COUNT(*) AS members,
-                           SUM(c.pignistic_prob) AS betp_sum,
-                           COUNT(c.pignistic_prob) AS betp_count
+                           SUM(m.pignistic_prob) AS betp_sum,
+                           COUNT(m.pignistic_prob) AS betp_count
                     FROM page p
-                    JOIN claim_cluster_membership m ON m.cluster_id = p.cluster_id
-                    JOIN claims c ON c.id = m.claim_id
+                    JOIN members m ON m.cluster_id = p.cluster_id
                     LEFT JOIN LATERAL (
                         SELECT cf.frame_id
                         FROM claim_frames cf
-                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                        WHERE cf.claim_id = m.claim_id
+                          AND cf.frame_id IN (SELECT id FROM readable_frames)
+                          /* {VISIBILITY:cf} */
                         ORDER BY cf.frame_id
                         LIMIT 1
                     ) f ON true
-                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    WHERE NOT (SELECT wide FROM gate)
+                    GROUP BY p.cluster_id, p.size, p.pos, f.frame_id
+                    UNION ALL
+                    -- A wide page: every claim's frame in one pass, then a join.
+                    SELECT p.cluster_id, p.size, p.pos, f.frame_id,
+                           COUNT(*), SUM(m.pignistic_prob), COUNT(m.pignistic_prob)
+                    FROM page p
+                    JOIN members m ON m.cluster_id = p.cluster_id
+                    LEFT JOIN (
+                        SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
+                        FROM claim_frames cf
+                        WHERE cf.frame_id IN (SELECT id FROM readable_frames)
+                          /* {VISIBILITY:cf} */
+                        ORDER BY cf.claim_id, cf.frame_id
+                    ) f ON f.claim_id = m.claim_id
+                    WHERE (SELECT wide FROM gate)
                     GROUP BY p.cluster_id, p.size, p.pos, f.frame_id
                 ),
                 agg AS (
@@ -562,7 +599,8 @@ impl GraphViewRepository {
                     LEFT JOIN (
                         SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
                         FROM claim_frames cf
-                        WHERE true /* {VISIBILITY:cf} */
+                        JOIN frames fr ON fr.id = cf.frame_id
+                        WHERE true /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                         ORDER BY cf.claim_id, cf.frame_id
                     ) f ON f.claim_id = c.id
                     WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
@@ -724,9 +762,11 @@ impl GraphViewRepository {
     /// Backs `GET /api/v1/graph/clusters/:id/expand`. `degree_relationships`
     /// is the relationship allowlist used for the degree ordering.
     ///
-    /// The degree counts only in-force edges the viewer can read. Both checks
-    /// are in the `LEFT JOIN`'s `ON`, not in `WHERE`: a member whose every edge
-    /// is hidden or retired keeps a degree of 0 instead of being dropped.
+    /// The degree counts only in-force edges the viewer can read, onto a node
+    /// the viewer can read: the order is served, and it must not follow a link
+    /// that is not. The checks are in the `LEFT JOIN`'s `ON`, not in `WHERE`: a
+    /// member whose every edge is left out keeps a degree of 0 instead of being
+    /// dropped.
     ///
     /// The degree counts FACTS, not rows: one `(source, target, relationship)`
     /// counts once however many rows store it. The default allowlist includes
@@ -747,8 +787,10 @@ impl GraphViewRepository {
         degree_relationships: &[String],
         budget: i64,
     ) -> Result<Vec<GraphNodeRow>, DbError> {
+        let far_end = other_end_readable(viewer, "m.claim_id");
         let sql = viewer.splice(
-            "WITH degree AS (
+            &format!(
+                "WITH degree AS (
                 SELECT m.claim_id,
                        COUNT(DISTINCT (e.source_id, e.target_id, e.relationship))
                            FILTER (WHERE e.id IS NOT NULL) AS deg
@@ -756,8 +798,8 @@ impl GraphViewRepository {
                 LEFT JOIN edges e ON (e.source_id = m.claim_id OR e.target_id = m.claim_id)
                                   AND e.relationship = ANY($3)
                                   AND (e.valid_to IS NULL OR e.valid_to > now())
-                                  /* {EDGE_VISIBILITY:e} */
-                WHERE m.cluster_id = $1 AND m.run_id = $2 /* {VISIBILITY:m} */
+                                  /* {{EDGE_VISIBILITY:e}} */{far_end}
+                WHERE m.cluster_id = $1 AND m.run_id = $2 /* {{VISIBILITY:m}} */
                 GROUP BY m.claim_id
             )
             SELECT c.id,
@@ -765,15 +807,17 @@ impl GraphViewRepository {
                    'claim'::text AS entity_type,
                    c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {{VISIBILITY:cf}} */ /* {{VISIBILITY:fr}} */
                     ORDER BY cf.frame_id LIMIT 1) AS frame_id,
                    $1::uuid AS cluster_id,
                    NULL::float8 AS conflict_k
             FROM degree d
             JOIN claims c ON c.id = d.claim_id
-            WHERE true /* {VISIBILITY:c} */
+            WHERE true /* {{VISIBILITY:c}} */
             ORDER BY d.deg DESC NULLS LAST, c.pignistic_prob DESC NULLS LAST
-            LIMIT $4",
+            LIMIT $4"
+            ),
             5,
         );
         let mut q = sqlx::query_as::<_, GraphNodeRow>(&sql)
@@ -862,8 +906,8 @@ impl GraphViewRepository {
     /// stored `size`, `mean_betp` and `dominant_frame_id` are computed by the
     /// clustering job over ALL members, so returning them would tell a viewer
     /// how many private members a neighbourhood has and leak their mean
-    /// pignistic probability. The membership row, the claim and the
-    /// `claim_frames` row all carry a marker (all three are tier-A).
+    /// pignistic probability. The membership row, the claim, the
+    /// `claim_frames` row and the frame all carry a marker (all are tier-A).
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -880,7 +924,8 @@ impl GraphViewRepository {
                 SELECT m.neighborhood_id,
                        c.pignistic_prob,
                        (SELECT cf.frame_id FROM claim_frames cf
-                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                        JOIN frames fr ON fr.id = cf.frame_id
+                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                         ORDER BY cf.frame_id LIMIT 1) AS frame_id
                 FROM graph_neighborhoods n
                 JOIN claim_neighborhood_membership m
@@ -1046,8 +1091,9 @@ impl GraphViewRepository {
     /// readable: a compound the viewer cannot read is not served, so its atom
     /// is served as standalone rather than not at all.
     ///
-    /// `frame_id` is the lowest of the claim's frames whose `claim_frames` row
-    /// the viewer can read, as in [`Self::theme_neighborhoods`].
+    /// `frame_id` is the lowest of the claim's frames the viewer can read, by
+    /// the `claim_frames` row and by the frame itself, as in
+    /// [`Self::theme_neighborhoods`].
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1099,14 +1145,16 @@ impl GraphViewRepository {
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                     ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM compound_nodes cn JOIN claims c ON c.id = cn.id
             WHERE true /* {VISIBILITY:c} */
             UNION ALL
             SELECT c.id, COALESCE(c.content, c.id::text), 'standalone'::text, 0, c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                     ORDER BY cf.frame_id LIMIT 1)
             FROM standalone_nodes s JOIN claims c ON c.id = s.id
             WHERE true /* {VISIBILITY:c} */
@@ -1146,7 +1194,8 @@ impl GraphViewRepository {
                     ORDER BY e.source_id LIMIT 1) AS compound_id,
                    c.pignistic_prob,
                    (SELECT cf.frame_id FROM claim_frames cf
-                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    JOIN frames fr ON fr.id = cf.frame_id
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
                     ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM claim_neighborhood_membership m
             JOIN claims c ON c.id = m.claim_id
@@ -1360,11 +1409,13 @@ impl GraphViewRepository {
     /// viewer cannot read is a cardinality oracle (`F-atom-count-cardinality`'s
     /// shape).
     ///
-    /// The compound endpoints are NOT claims-filtered here, and the predicates
-    /// on the member arm of `nbhd_compounds` are not observable through the
-    /// handler: it keeps only edges whose endpoints survived the node
-    /// projection. They are kept so this classification matches that
-    /// projection's without leaning on that filter.
+    /// The compounds are the readable ones of that projection's nodes, so every
+    /// link joins two served nodes.
+    ///
+    /// The links grow with the square of the compounds under one parent, so at
+    /// most `limit` are returned, those with the highest count first. Ask for
+    /// one more than the answer may hold to learn whether it was cut: only
+    /// readable compounds, atoms and ancestors enter the order and the cut.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1373,6 +1424,7 @@ impl GraphViewRepository {
         executor: E,
         viewer: &Viewer,
         neighborhood_id: Uuid,
+        limit: i64,
     ) -> Result<Vec<StructuralEdgeRow>, DbError> {
         let sql = viewer.splice(
             r#"
@@ -1383,13 +1435,14 @@ impl GraphViewRepository {
                 WHERE m.neighborhood_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:ac} */
             ),
             parent_of_atom AS (
-                -- For each atom in the neighborhood: its parent compounds
+                -- For each atom in the neighborhood: its readable parent compounds
                 SELECT d.source_id AS parent_id, d.target_id AS atom_id
                 FROM edges d
                 JOIN atoms a ON a.claim_id = d.target_id
+                JOIN claims pc ON pc.id = d.source_id
                 WHERE d.relationship = 'decomposes_to'
                   AND (d.valid_to IS NULL OR d.valid_to > now())
-                  /* {EDGE_VISIBILITY:d} */
+                  /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:pc} */
             ),
             nbhd_compounds AS (
                 SELECT parent_id AS id FROM parent_of_atom
@@ -1414,31 +1467,41 @@ impl GraphViewRepository {
                   ON p1.atom_id = p2.atom_id AND p1.parent_id < p2.parent_id
                 GROUP BY 1, 2, 3
             ),
+            ancestor_of AS MATERIALIZED (
+                -- Each compound's decomposes_to ancestors. Pairs are formed
+                -- within one ancestor, never over all compounds.
+                SELECT DISTINCT nc.id, pa.source_id AS ancestor_id
+                FROM nbhd_compounds nc
+                JOIN edges pa ON pa.target_id = nc.id AND pa.relationship = 'decomposes_to'
+                JOIN claims anc ON anc.id = pa.source_id
+                WHERE (pa.valid_to IS NULL OR pa.valid_to > now())
+                  /* {EDGE_VISIBILITY:pa} */ /* {VISIBILITY:anc} */
+            ),
             shared_ancestor_pairs AS (
-                -- Compounds A,B in the neighborhood with a common decomposes_to ancestor
+                -- Compounds A,B in the neighborhood with a common ancestor
                 SELECT
-                    LEAST(c1.id, c2.id)    AS source,
-                    GREATEST(c1.id, c2.id) AS target,
+                    a1.id                   AS source,
+                    a2.id                   AS target,
                     'shared_ancestor'::text AS kind,
-                    COUNT(DISTINCT pa1.source_id)::bigint AS atom_count
-                FROM nbhd_compounds c1
-                JOIN nbhd_compounds c2 ON c1.id < c2.id
-                JOIN edges pa1 ON pa1.target_id = c1.id AND pa1.relationship = 'decomposes_to'
-                JOIN edges pa2 ON pa2.target_id = c2.id AND pa2.relationship = 'decomposes_to'
-                              AND pa1.source_id = pa2.source_id
-                JOIN claims anc ON anc.id = pa1.source_id
-                WHERE (pa1.valid_to IS NULL OR pa1.valid_to > now())
-                  AND (pa2.valid_to IS NULL OR pa2.valid_to > now())
-                  /* {EDGE_VISIBILITY:pa1} */ /* {EDGE_VISIBILITY:pa2} */ /* {VISIBILITY:anc} */
+                    COUNT(*)::bigint        AS atom_count
+                FROM ancestor_of a1
+                JOIN ancestor_of a2
+                  ON a2.ancestor_id = a1.ancestor_id AND a1.id < a2.id
                 GROUP BY 1, 2, 3
             )
-            SELECT * FROM shared_atom_pairs
-            UNION ALL
-            SELECT * FROM shared_ancestor_pairs
+            SELECT * FROM (
+                SELECT * FROM shared_atom_pairs
+                UNION ALL
+                SELECT * FROM shared_ancestor_pairs
+            ) links
+            ORDER BY atom_count DESC, kind DESC, source, target
+            LIMIT $2
             "#,
-            2,
+            3,
         );
-        let mut q = sqlx::query_as::<_, StructuralEdgeRow>(&sql).bind(neighborhood_id);
+        let mut q = sqlx::query_as::<_, StructuralEdgeRow>(&sql)
+            .bind(neighborhood_id)
+            .bind(limit);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

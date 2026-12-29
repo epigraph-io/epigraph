@@ -602,7 +602,8 @@ async fn graph_query_walk_does_not_cross_a_retired_edge(pool: PgPool) {
 async fn whole_graph_edges_skip_a_retired_edge(pool: PgPool) {
     let star = Star::seed(&pool, "supports", true).await;
     let viewer = public_viewer(&pool).await;
-    let rows = EdgeRepository::list_all(&pool, &viewer, 1000)
+    let mut conn = pool.acquire().await.expect("acquire");
+    let rows = EdgeRepository::list_all(&mut conn, &viewer, 1000)
         .await
         .expect("list_all");
     let got: BTreeSet<Uuid> = rows
@@ -988,9 +989,10 @@ async fn a_member_whose_own_decomposition_was_retired_is_not_a_compound(pool: Pg
         let direct = GraphViewRepository::neighborhood_direct_edges(&pool, &viewer, views.near)
             .await
             .expect("neighborhood_direct_edges");
-        let links = GraphViewRepository::neighborhood_structural_edges(&pool, &viewer, views.near)
-            .await
-            .expect("neighborhood_structural_edges");
+        let links =
+            GraphViewRepository::neighborhood_structural_edges(&pool, &viewer, views.near, 100)
+                .await
+                .expect("neighborhood_structural_edges");
         let node = |id: Uuid| nodes.iter().any(|n| n.id == id);
         let linked = |id: Uuid| direct.iter().any(|e| e.target_id == id);
         let ancestor = |a: Uuid, b: Uuid| {
@@ -1086,7 +1088,7 @@ async fn compound_links_skip_a_retired_decomposition(pool: PgPool) {
         for offset in [LIVE, SCHEDULED, RETIRED] {
             set_valid_to(&pool, id, offset).await;
             let links =
-                GraphViewRepository::neighborhood_structural_edges(&pool, &viewer, views.near)
+                GraphViewRepository::neighborhood_structural_edges(&pool, &viewer, views.near, 100)
                     .await
                     .expect("neighborhood_structural_edges");
             let induced =

@@ -358,9 +358,10 @@ async fn list_filtered_matches_every_spelling_of_a_folded_relationship(pool: PgP
     legacy_edge(&pool, c[0], c[2], "elaborates", serde_json::json!({})).await;
     let (_scoped, viewer) = fixture::bypass(&pool).await;
 
+    let mut conn = pool.acquire().await.unwrap();
     for asked in ["supports", "SUPPORTS"] {
         let mut got: Vec<Uuid> = EdgeRepository::list_filtered(
-            &pool,
+            &mut conn,
             &viewer,
             None,
             None,
@@ -474,15 +475,19 @@ async fn casefold_runbook_folds_legacy_rows_and_its_undo_restores_them(pool: PgP
         .unwrap();
     // A row whose target no longer exists: planted with the reference check
     // off, the state `edges_validate_refs` aborted any UPDATE on before 530.
-    sqlx::query("ALTER TABLE edges DISABLE TRIGGER edges_validate_refs")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "ALTER TABLE edges DISABLE TRIGGER edges_validate_refs, DISABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let dangling = legacy_edge(&pool, c[0], Uuid::new_v4(), "SUPPORTS", none.clone()).await;
-    sqlx::query("ALTER TABLE edges ENABLE TRIGGER edges_validate_refs")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "ALTER TABLE edges ENABLE TRIGGER edges_validate_refs, ENABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let all = [
         supports, matcher, mixed, refutes, already, refines, signed, dangling,

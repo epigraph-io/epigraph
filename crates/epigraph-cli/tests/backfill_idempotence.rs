@@ -1792,8 +1792,8 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// so its runbook goes before both; 430 re-states 406's share (whose body 406's undo
 /// checks), so its runbook goes before 426's; 455 re-states 430's share and
 /// 413's publicize, so its runbook goes before those; 456 re-states
-/// 455's share, 479 re-states 456's and 484 re-states 479's attach trigger, so
-/// theirs go first of all: 484's, 479's, 456's. 457's INSERT trigger
+/// 455's share, 479 re-states 456's, 484 re-states 479's attach trigger and 554
+/// 484's, so theirs go first of all: 554's, 484's, 479's, 456's. 457's INSERT trigger
 /// reads a column 421's undo drops, so its runbook goes before 421's. 449
 /// re-states none of them, but its vector store references 420's
 /// `embedding_spaces`, so its runbook goes before 420's.
@@ -1805,11 +1805,15 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// 476 re-states 406's paper step and asks 475's principal rule, so its
 /// runbook goes before those. 503 re-states 476's merge functions, so its
 /// runbook goes before that, and 517 re-states functions of 503, 476 and 406,
-/// so its runbook goes first of all.
+/// so its runbook goes before theirs.
+/// 545 edits 516's, 482's and 479's bodies and 544 re-states 482's edge
+/// tenancy, so their runbooks go first of all.
 /// 516 re-states 455's narrowing and calls 476's functions, so its runbook goes
 /// before both.
 /// 482 re-states 413's edge tenancy and 455's publicize, so its runbook goes
 /// before both.
+/// 546 re-states 491's propagation and reads columns of 472 and 426, so its
+/// runbook goes before theirs.
 /// 491 re-states 420's propagation (`public.` written out), so its runbook goes
 /// before 420's.
 /// 519's INSERT trigger runs 421's append-only function, so its runbook goes
@@ -1820,10 +1824,14 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/546-undo.sql",
+        "../../docs/runbooks/545-undo.sql",
+        "../../docs/runbooks/544-undo.sql",
         "../../docs/runbooks/517-undo.sql",
         "../../docs/runbooks/516-undo.sql",
         "../../docs/runbooks/503-undo.sql",
         "../../docs/runbooks/491-undo.sql",
+        "../../docs/runbooks/554-undo.sql",
         "../../docs/runbooks/484-undo.sql",
         "../../docs/runbooks/482-undo.sql",
         "../../docs/runbooks/479-undo.sql",
@@ -1922,13 +1930,13 @@ async fn verify_skips_the_registry_edge_check_before_migration_258(pool: PgPool)
     );
 }
 
-/// Turn `edges_validate_refs` off or on inside `tx` (harness superuser): the
+/// Turn `edges_validate_refs` and `edges_ends_exist` (544) off or on inside `tx` (harness superuser): the
 /// only way to write or re-stamp an edge whose endpoint no longer exists, the
 /// shape a deleted endpoint leaves behind.
 async fn set_ref_check(tx: &mut sqlx::PgConnection, on: bool) {
     let verb = if on { "ENABLE" } else { "DISABLE" };
     sqlx::query(&format!(
-        "ALTER TABLE edges {verb} TRIGGER edges_validate_refs"
+        "ALTER TABLE edges {verb} TRIGGER edges_validate_refs, {verb} TRIGGER edges_ends_exist"
     ))
     .execute(tx)
     .await

@@ -2098,7 +2098,8 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              restrictive policy is AND-ed with the permissive `security_events_read` and \
              `security_events_elevated_read`, so every other row still needs one of their session \
              arms; those two also need the session arm beside it (`epigraph_bypass()`), i.e. the \
-             maintenance session.",
+             maintenance session, or, for `cascade.widening_continued` alone (555), a definer \
+             running as `epigraph_maintenance` (`epigraph_definer_bypass()`).",
         ),
         (
             "security_events_widening_repair_read",
@@ -2538,6 +2539,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "agent_kept_distinct",
         "migration 476 (backlog 34864fb5): the pairs of author records that are two people, so \
          no act merges them again; REVOKE ALL from epigraph_app, written by the merge revert",
+    ),
+    (
+        "plan_kept_links",
+        "migration 546: what a privatization plan's job found a private link to be before it moved \
+         an end of it, for the revert; it names the groups of links their readers alone may know \
+         of. REVOKE ALL from epigraph_app, read and written by the job's maintenance session",
     ),
     (
         "paper_key_unresolved",

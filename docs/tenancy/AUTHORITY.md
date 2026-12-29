@@ -7,7 +7,7 @@ migrated from empty, pinned by
 `crates/epigraph-db/tests/authority_snapshot.rs`); section headings name the
 snapshot rows each summarises by their first field. History and reasoning are
 in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
-(migrations through 389; the counts re-measured through 538).
+(migrations through 389; the counts re-measured through 545).
 
 ## 1. Database roles (`role |`, `member |`)
 
@@ -19,7 +19,7 @@ privileged role's reach comes from policy ARMS (section 3), not an attribute.
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 403 of the 409 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 409 of the 415 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -61,11 +61,12 @@ three through three invoker helpers that return whatever is set:
 Every tenancy policy starts with these two arms; for example `claims_tenancy` reads
 `epigraph_bypass() OR epigraph_definer_bypass() OR visibility = 'public' OR owner_group_id = ANY
 (epigraph_session_groups())`, and its WITH CHECK replaces the last two terms with
-`epigraph_writable_groups()`. The exceptions: the per-table elevation arms (section 6); 14 policies
+`epigraph_writable_groups()`. The exceptions: the per-table elevation arms (section 6); 13 policies
 that admit a maintenance SESSION only, not even a definer an application session calls (registry
 writes: `role_assignments_maintenance_insert`, `role_assignments_maintenance_update`,
-`platform_roles_maintenance_insert`, `privatization_audit_append`, ...; two reads of named event
-types: `security_events_seal_themes_read`, 445, and `security_events_widening_repair_read`, 514);
+`platform_roles_maintenance_insert`, `privatization_audit_append`, ...; one read of a named event
+type: `security_events_seal_themes_read`, 445); `security_events_widening_repair_read` (514), which
+does so for one event type and admits a definer to the other, `cascade.widening_continued` (555);
 the world-readable catalogues (`agents_identity`, `platform_roles_read`); and the caller-only
 `submit_idempotency_records_read`, `submit_idempotency_records_insert`, `workflow_runs_read`, `workflow_runs_insert`.
 `epigraph_lockdown_privileged()` and `epigraph_session_is_privileged_writer()` widen the same idea
@@ -123,9 +124,9 @@ A claim INSERT passes every one of these; none widens another.
 
 `claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
 `epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
-Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end (413) or
-claim -> claim (482, `LNK01`) edge is its SOURCE end's group's, an evidence-end one its writer's. 435:
-`epigraph_add_plan_member` (482: `_plan_claim_link`, `epigraph_remove_plan_step_link`) needs an owner-group writer, `epigraph_retire_plan_members` an admin.
+Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end (413) or claim -> claim (482, `LNK01`)
+edge is its SOURCE end's group's, an evidence-end one its writer's. 544: a link locks its ends, once it sees them (`edges_ends_exist`), and a change of their audience waits (`zz_waits_for_links`);
+the application role never makes a private edge public (`TEN11`) nor states one without its group (`TEN12`). 435: `epigraph_add_plan_member` (482: `_plan_claim_link`, `epigraph_remove_plan_step_link`) needs an owner-group writer, `epigraph_retire_plan_members` an admin.
 
 ## 6. Instance admin, the custodian role, and elevation
 

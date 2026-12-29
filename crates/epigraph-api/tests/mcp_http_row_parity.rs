@@ -530,8 +530,11 @@ impl Read {
                     json!({"node_id": id, "include_retired": true, "limit": 200}),
                 )
                 .await,
-                s.get(token, &format!("/api/v1/claims/{id}/neighborhood?depth=1"))
-                    .await,
+                s.get(
+                    token,
+                    &format!("/api/v1/claims/{id}/neighborhood?depth=1&include_retired=true"),
+                )
+                .await,
             ),
             Self::Traverse => (
                 s.read_tool(
@@ -540,8 +543,11 @@ impl Read {
                     json!({"start_id": id, "max_depth": 3, "limit": 100}),
                 )
                 .await,
-                s.get(token, &format!("/api/v1/claims/{id}/neighborhood?depth=3"))
-                    .await,
+                s.get(
+                    token,
+                    &format!("/api/v1/claims/{id}/neighborhood?depth=3&include_retired=true"),
+                )
+                .await,
             ),
             Self::Chain => (
                 s.read_tool(

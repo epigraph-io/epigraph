@@ -940,7 +940,18 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// that after the undos of the later re-statements, newest first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
-    // 517 re-states functions of 503, 476 and 406, so its undo runs first of all.
+    // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's, so their undos run
+    // before those.
+    for undo in [
+        include_str!("../../../docs/runbooks/545-undo.sql"),
+        include_str!("../../../docs/runbooks/544-undo.sql"),
+    ] {
+        sqlx::raw_sql(undo)
+            .execute(&pool)
+            .await
+            .expect("the undos of 545 and 544 apply at head");
+    }
+    // 517 re-states functions of 503, 476 and 406, so its undo runs next.
     let undo_517 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/517-undo.sql"),
     )
@@ -968,6 +979,15 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 503 undo applies at head");
+    // 554 re-states 484's attach trigger, so its undo runs next.
+    let undo_554 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/554-undo.sql"),
+    )
+    .expect("554-undo.sql");
+    sqlx::raw_sql(&undo_554)
+        .execute(&pool)
+        .await
+        .expect("the 554 undo applies at head");
     // 484 re-states 479's attach trigger, so its undo runs next.
     let undo_484 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/484-undo.sql"),
@@ -1004,6 +1024,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 456 undo applies next");
+    // 546 re-states 491's propagation, reads columns of 472 and 426, and reads
+    // the hold 482's undo removes, so its undo runs before theirs.
+    let undo_546 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/546-undo.sql"),
+    )
+    .expect("546-undo.sql");
+    sqlx::raw_sql(&undo_546)
+        .execute(&pool)
+        .await
+        .expect("the 546 undo applies at head");
     // 482 re-states 413's edge tenancy and 455's publicize, so its undo runs
     // before theirs (its runbook's ORDER note).
     let undo_482 = std::fs::read_to_string(

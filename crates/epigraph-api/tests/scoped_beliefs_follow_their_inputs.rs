@@ -31,7 +31,7 @@ use epigraph_db::{
     ScopedPool, SessionGucMode,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -62,10 +62,13 @@ async fn app_role_scoped(pool: &PgPool) -> ScopedPool {
 async fn world(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) -> World {
     let pool = pool_opts
         .max_connections(12)
+        // The tests of this binary share their connections, and one that finds none
+        // free waits until another test ends.
+        .acquire_timeout(Duration::from_secs(180))
         .connect_with(conn_opts)
         .await
         .expect("test pool");
-    let (stays, stays_group) = fixture::seed_agent_with_group(&pool, "scope-stays").await;
+    let (stays, stays_group) = fixture::seed_human_operator(&pool, "scope-stays").await;
     let (leaves, _) = fixture::seed_agent_with_group(&pool, "scope-leaves").await;
     let community = common::seed_community_with_member(&pool, stays).await;
     let stays_view: Uuid =
@@ -206,30 +209,50 @@ async fn finish<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
         .unwrap_or_else(|e| panic!("{what} failed: {e}"))
 }
 
-/// Wait until `n` backends of this database wait on a lock (`true`), or `task`
-/// ends first (`false`).
-async fn blocked_or_done<T>(pool: &PgPool, n: i64, task: &tokio::task::JoinHandle<T>) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if task.is_finished() {
-            return false;
-        }
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                AND pid <> pg_backend_pid()",
-        )
-        .fetch_one(pool)
+/// The database's process id of the session behind `conn`.
+async fn session(conn: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
         .await
-        .expect("read pg_stat_activity");
-        if waiting >= n {
-            return true;
+        .expect("the session's id")
+}
+
+/// Sees who waits for whom, on a connection of its own. The pools of one test
+/// binary share their connections, so a poll on `World::pool` may itself wait
+/// longer than a session under test does. Open it before those sessions start.
+struct Watcher(PgConnection);
+
+impl Watcher {
+    async fn open(w: &World) -> Self {
+        let url = fixture::database_url_for(&w.pool).await;
+        Self(PgConnection::connect(&url).await.expect("the watcher"))
+    }
+
+    /// Wait until a session waits for a lock that one of `holders` has, and return
+    /// that session; or until `task` ends without one (`None`).
+    async fn waits_for<T>(
+        &mut self,
+        holders: &[i32],
+        task: &tokio::task::JoinHandle<T>,
+    ) -> Option<i32> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !task.is_finished() {
+            let waiting: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                    AND pid <> ALL($1) AND pg_blocking_pids(pid) && $1 LIMIT 1",
+            )
+            .bind(holders)
+            .fetch_optional(&mut self.0)
+            .await
+            .expect("who waits");
+            if waiting.is_some() {
+                return waiting;
+            }
+            assert!(Instant::now() < deadline, "nobody waits for {holders:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(
-            Instant::now() < deadline,
-            "neither {n} lock waits nor an end within the deadline"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        None
     }
 }
 
@@ -275,18 +298,29 @@ async fn hold_the_community_write(
 
 /// The leaving member removes its own perspective, on the open transaction.
 async fn leave(w: &World) -> epigraph_db::ScopedTx<'_> {
-    leave_on(&w.scoped, &w.pool, w.leaves, w.community, w.leaves_view).await
+    let viewer = Viewer::resolve(&w.pool, w.leaves).await.expect("resolve");
+    leave_on(&w.scoped, &viewer, w.community, w.leaves_view).await
+}
+
+/// The same, whole, to be run in a task. What it needs of the shared pool it has
+/// before it runs.
+async fn leaving(w: &World) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let viewer = Viewer::resolve(&w.pool, w.leaves).await.expect("resolve");
+    let scoped = app_role_scoped(&w.pool).await;
+    let (community, view) = (w.community, w.leaves_view);
+    async move {
+        let removal = leave_on(&scoped, &viewer, community, view).await;
+        removal.commit().await.expect("commit the removal");
+    }
 }
 
 async fn leave_on<'a>(
     scoped: &'a ScopedPool,
-    pool: &PgPool,
-    agent: Uuid,
+    viewer: &Viewer,
     community: Uuid,
     view: Uuid,
 ) -> epigraph_db::ScopedTx<'a> {
-    let viewer = Viewer::resolve(pool, agent).await.expect("resolve");
-    let mut tx = scoped.begin_as(&viewer).await.expect("begin the removal");
+    let mut tx = scoped.begin_as(viewer).await.expect("begin the removal");
     let outcome = CommunityRepository::remove_member(&mut *tx, viewer.principal(), community, view)
         .await
         .expect("remove the member");
@@ -326,12 +360,12 @@ async fn a_retraction_during_the_write_leaves_no_row_that_folds_the_retracted_bb
 ) {
     let w = world(pool_opts, conn_opts).await;
     let claim = claim_with_the_leavers_bba(&w, "retracted").await;
-    let gate = hold_the_community_write(&w, claim).await;
+    let mut watcher = Watcher::open(&w).await;
+    let mut gate = hold_the_community_write(&w, claim).await;
+    let holder = session(&mut gate).await;
     let route = submit(&w, claim);
-    assert!(
-        blocked_or_done(&w.pool, 1, &route).await,
-        "the route never reached the community's row"
-    );
+    let writer = (watcher.waits_for(&[holder], &route).await)
+        .expect("the route never reached the community's row");
 
     let bba: Uuid = sqlx::query_scalar(
         "SELECT id FROM mass_functions WHERE claim_id = $1 AND perspective_id = $2",
@@ -353,7 +387,7 @@ async fn a_retraction_during_the_write_leaves_no_row_that_folds_the_retracted_bb
             .expect("retract");
         tx.commit().await.expect("commit the retraction");
     });
-    blocked_or_done(&w.pool, 2, &retraction).await;
+    watcher.waits_for(&[holder, writer], &retraction).await;
     gate.rollback().await.expect("open the gate");
     finish(route, "the submission").await;
     finish(retraction, "the retraction").await;
@@ -379,23 +413,15 @@ async fn a_removal_during_the_write_leaves_no_row_that_counts_the_removed_member
 ) {
     let w = world(pool_opts, conn_opts).await;
     let claim = claim_with_the_leavers_bba(&w, "left").await;
-    let gate = hold_the_community_write(&w, claim).await;
+    let mut watcher = Watcher::open(&w).await;
+    let mut gate = hold_the_community_write(&w, claim).await;
+    let holder = session(&mut gate).await;
     let route = submit(&w, claim);
-    assert!(
-        blocked_or_done(&w.pool, 1, &route).await,
-        "the route never reached the community's row"
-    );
+    let writer = (watcher.waits_for(&[holder], &route).await)
+        .expect("the route never reached the community's row");
 
-    let (scoped, pool) = (app_role_scoped(&w.pool).await, w.pool.clone());
-    let (agent, community, view) = (w.leaves, w.community, w.leaves_view);
-    let removal = tokio::spawn(async move {
-        leave_on(&scoped, &pool, agent, community, view)
-            .await
-            .commit()
-            .await
-            .expect("commit the removal");
-    });
-    blocked_or_done(&w.pool, 2, &removal).await;
+    let removal = tokio::spawn(leaving(&w).await);
+    watcher.waits_for(&[holder, writer], &removal).await;
     gate.rollback().await.expect("open the gate");
     finish(route, "the submission").await;
     finish(removal, "the removal").await;
@@ -422,9 +448,11 @@ async fn a_submission_during_a_removal_folds_the_members_that_remain(
 ) {
     let w = world(pool_opts, conn_opts).await;
     let claim = claim_with_the_leavers_bba(&w, "during").await;
-    let removal = leave(&w).await;
+    let mut watcher = Watcher::open(&w).await;
+    let mut removal = leave(&w).await;
+    let holder = session(&mut removal).await;
     let route = submit(&w, claim);
-    blocked_or_done(&w.pool, 1, &route).await;
+    watcher.waits_for(&[holder], &route).await;
     removal.commit().await.expect("commit the removal");
     finish(route, "the submission").await;
 
@@ -453,11 +481,11 @@ async fn the_route_holds_no_membership_row_while_it_waits_for_the_community(
         .execute(&mut *a)
         .await
         .expect("A locks the group row");
+    let mut watcher = Watcher::open(&w).await;
+    let holder = session(&mut a).await;
     let route = submit(&w, claim);
-    assert!(
-        blocked_or_done(&w.pool, 1, &route).await,
-        "the route never waited for the community"
-    );
+    let waits = watcher.waits_for(&[holder], &route).await;
+    assert!(waits.is_some(), "the route never waited for the community");
     let committed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND perspective_id = $2",
     )
@@ -486,12 +514,13 @@ async fn a_submission_that_waited_for_its_own_removal_writes_no_community_row(
 ) {
     let w = world(pool_opts, conn_opts).await;
     let claim = claim_with_the_leavers_bba(&w, "own").await;
-    let removal = leave_on(&w.scoped, &w.pool, w.stays, w.community, w.stays_view).await;
+    let viewer = Viewer::resolve(&w.pool, w.stays).await.expect("resolve");
+    let mut removal = leave_on(&w.scoped, &viewer, w.community, w.stays_view).await;
+    let holder = session(&mut removal).await;
+    let mut watcher = Watcher::open(&w).await;
     let route = submit(&w, claim);
-    assert!(
-        blocked_or_done(&w.pool, 1, &route).await,
-        "the route never waited for the removal"
-    );
+    let waits = watcher.waits_for(&[holder], &route).await;
+    assert!(waits.is_some(), "the route never waited for the removal");
     removal.commit().await.expect("commit the removal");
     finish(route, "the submission").await;
 
@@ -528,23 +557,15 @@ async fn a_removal_waits_for_a_submitter_outside_the_communitys_group(
     .rows_affected();
     assert_eq!(revoked, 1, "CALIBRATION: it was in the group");
     let claim = claim_with_the_leavers_bba(&w, "outside").await;
-    let gate = hold_the_community_write(&w, claim).await;
+    let mut watcher = Watcher::open(&w).await;
+    let mut gate = hold_the_community_write(&w, claim).await;
+    let holder = session(&mut gate).await;
     let route = submit(&w, claim);
-    assert!(
-        blocked_or_done(&w.pool, 1, &route).await,
-        "the route never reached the community's row"
-    );
+    let writer = (watcher.waits_for(&[holder], &route).await)
+        .expect("the route never reached the community's row");
 
-    let (scoped, pool) = (app_role_scoped(&w.pool).await, w.pool.clone());
-    let (agent, community, view) = (w.leaves, w.community, w.leaves_view);
-    let removal = tokio::spawn(async move {
-        leave_on(&scoped, &pool, agent, community, view)
-            .await
-            .commit()
-            .await
-            .expect("commit the removal");
-    });
-    blocked_or_done(&w.pool, 2, &removal).await;
+    let removal = tokio::spawn(leaving(&w).await);
+    watcher.waits_for(&[holder, writer], &removal).await;
     gate.rollback().await.expect("open the gate");
     finish(route, "the submission").await;
     finish(removal, "the removal").await;
@@ -629,4 +650,322 @@ async fn a_submission_whose_scopes_have_nothing_to_fold_clears_their_rows(
         Some(0.8),
         "an override is no fold and stays"
     );
+}
+
+/// The two widening acts, on the caller's own stamped transaction.
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    Publicize,
+    Share,
+}
+
+impl Act {
+    /// The team a share goes to: the submitter writes it, whoever else
+    /// belongs to it. `None` for a publicize.
+    async fn target(self, w: &World) -> Option<Uuid> {
+        if matches!(self, Self::Publicize) {
+            return None;
+        }
+        let team = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+             VALUES ($1, 'scope team', 'did:epigraph:test-team:' || $1::text, $2, 'team')",
+        )
+        .bind(team)
+        .bind(team.as_bytes().repeat(2))
+        .execute(&w.pool)
+        .await
+        .expect("seed team");
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'writer')",
+        )
+        .bind(team)
+        .bind(w.stays)
+        .execute(&w.pool)
+        .await
+        .expect("join the team");
+        Some(team)
+    }
+}
+
+/// The act on `claim` as the submitter, in a transaction left open.
+async fn act_on<'a>(
+    scoped: &'a ScopedPool,
+    pool: &PgPool,
+    agent: Uuid,
+    claim: Uuid,
+    team: Option<Uuid>,
+) -> epigraph_db::ScopedTx<'a> {
+    use epigraph_engine::visibility_act::{publicize_claims, share_claims_with_team};
+    let viewer = Viewer::resolve(pool, agent).await.expect("resolve");
+    let mut tx = scoped.begin_as(&viewer).await.expect("begin the act");
+    match team {
+        None => {
+            let done = publicize_claims(&mut tx, &viewer, &[claim], "open it up")
+                .await
+                .expect("publicize");
+            assert_eq!(done[0].outcome, "publicized");
+        }
+        Some(team) => {
+            let done =
+                share_claims_with_team(&mut tx, &viewer, &[claim], team, "share", false, None)
+                    .await
+                    .expect("share");
+            assert_eq!(done.results[0].outcome, "shared");
+        }
+    }
+    tx
+}
+
+/// A claim private to the submitter's group with a BBA of each member (0.5 and
+/// 0.6 for h0) and the community's stored row that folds both.
+async fn private_claim_both_members_fed(w: &World, tag: &str) -> Uuid {
+    let claim = claim_with_the_leavers_bba(w, tag).await;
+    MassFunctionRepository::store_with_perspective(
+        &w.pool,
+        claim,
+        w.frame,
+        Some(w.stays),
+        Some(w.stays_view),
+        &serde_json::json!({"0": 0.5, "0,1": 0.5}),
+        None,
+        Some("discount"),
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the submitter's BBA");
+    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+        .bind(claim)
+        .execute(&w.pool)
+        .await
+        .expect("make it private");
+    let gate = hold_the_community_write(w, claim).await;
+    gate.commit().await.expect("store the community's row");
+    claim
+}
+
+/// The stored BetP of the community's row for `claim`, if any.
+async fn community_betp<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    w: &World,
+    claim: Uuid,
+) -> Option<f64> {
+    sqlx::query_scalar(
+        "SELECT pignistic_prob FROM ds_combined_beliefs \
+          WHERE claim_id = $1 AND scope_type = 'community' AND scope_id = $2",
+    )
+    .bind(claim)
+    .bind(w.community)
+    .fetch_optional(executor)
+    .await
+    .expect("read the community's row")
+}
+
+/// A member leaves while a publicize or a share that folded it is still open:
+/// the community's row does not outlive the membership.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_during_a_widening_act_leaves_no_row_that_counts_the_removed_member(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    for act in [Act::Publicize, Act::Share] {
+        // The second round needs the member back.
+        sqlx::query(
+            "INSERT INTO community_members (community_id, perspective_id) VALUES ($1, $2) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(w.community)
+        .bind(w.leaves_view)
+        .execute(&w.pool)
+        .await
+        .expect("the member is there");
+        let claim = private_claim_both_members_fed(&w, "act first").await;
+        let team = act.target(&w).await;
+        let mut watcher = Watcher::open(&w).await;
+        let mut open = act_on(&w.scoped, &w.pool, w.stays, claim, team).await;
+        let holder = session(&mut open).await;
+        // h0 has 1 - 0.5 * 0.4 = 0.8, the frame 0.2: BetP 0.8 + 0.2 / 2.
+        let folded = community_betp(&mut *open, &w, claim)
+            .await
+            .expect("CALIBRATION: the act writes the community's row afresh");
+        assert!((folded - 0.9).abs() < 1e-9, "{act:?}: {folded}");
+
+        let removal = tokio::spawn(leaving(&w).await);
+        watcher.waits_for(&[holder], &removal).await;
+        open.commit().await.expect("commit the act");
+        finish(removal, "the removal").await;
+        assert_eq!(
+            community_betp(&w.pool, &w, claim).await,
+            None,
+            "{act:?}: the community's row counts a member that left"
+        );
+        sqlx::query(
+            "UPDATE group_memberships SET revoked_at = NULL WHERE group_id = $1 AND agent_id = $2",
+        )
+        .bind(w.community)
+        .bind(w.leaves)
+        .execute(&w.pool)
+        .await
+        .expect("let the member come back");
+    }
+}
+
+/// The other order: the act finds a removal open, waits for it, and folds the
+/// members that remain. It ends, so the two take their locks in one order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_widening_act_during_a_removal_folds_the_members_that_remain(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let claim = private_claim_both_members_fed(&w, "removal first").await;
+    let mut watcher = Watcher::open(&w).await;
+    let mut removal = leave(&w).await;
+    let holder = session(&mut removal).await;
+    let (scoped, pool, agent) = (app_role_scoped(&w.pool).await, w.pool.clone(), w.stays);
+    let act = tokio::spawn(async move {
+        act_on(&scoped, &pool, agent, claim, None)
+            .await
+            .commit()
+            .await
+            .expect("commit the act");
+    });
+    let waits = watcher.waits_for(&[holder], &act).await;
+    assert!(waits.is_some(), "the act waits for the removal");
+    removal.commit().await.expect("commit the removal");
+    finish(act, "the act").await;
+    // One BBA of 0.5: BetP 0.5 + 0.5 / 2.
+    let left = community_betp(&w.pool, &w, claim)
+        .await
+        .expect("the remaining member's row");
+    assert!((left - 0.75).abs() < 1e-9, "{left}");
+}
+
+/// A claim with a stored community fold, fed by a claim whose move the replay is
+/// to follow up. Returns the moved one and the fed one.
+async fn fed_by_a_moved_claim(w: &World, tag: &str) -> (Uuid, Uuid) {
+    use epigraph_engine::edge_factor::{
+        auto_wire_ds_for_edge, ensure_binary_frame, recompute_claim_cached_belief,
+        EdgeFactorOutcome,
+    };
+    let claim = claim_with_the_leavers_bba(w, tag).await;
+    MassFunctionRepository::store_with_perspective(
+        &w.pool,
+        claim,
+        w.frame,
+        Some(w.stays),
+        Some(w.stays_view),
+        &serde_json::json!({"0": 0.5, "0,1": 0.5}),
+        None,
+        Some("discount"),
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the submitter's BBA");
+    let source = fixture::seed_public_claim(&w.pool, w.stays, tag).await;
+    sqlx::query(
+        "UPDATE claims SET belief = 0.8, plausibility = 0.95, pignistic_prob = 0.875 WHERE id = $1",
+    )
+    .bind(source)
+    .execute(&w.pool)
+    .await
+    .expect("the source's cache");
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let mut conn = w.pool.acquire().await.expect("acquire");
+    ensure_binary_frame(&mut conn, &bypass)
+        .await
+        .expect("binary_truth");
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(source)
+    .bind(claim)
+    .fetch_one(&w.pool)
+    .await
+    .expect("supports");
+    let wired = auto_wire_ds_for_edge(&mut conn, &bypass, edge, w.stays, source, claim, "supports")
+        .await
+        .expect("wire");
+    assert_eq!(wired, EdgeFactorOutcome::Wired, "PREMISE");
+    recompute_claim_cached_belief(&mut conn, &bypass, claim)
+        .await
+        .expect("refold");
+    hold_the_community_write(w, claim)
+        .await
+        .commit()
+        .await
+        .expect("the community fold");
+    (source, claim)
+}
+
+/// The replay has written the community fold of one claim and waits for that of
+/// another when a member leaves. The removal waits for the replay's transaction
+/// and drops both folds, which count the member; a later pass of the replay may
+/// have stored one without them, 1 - 0.5 / 2 = 0.75 from the submitter's 0.5.
+/// Without the replay's lock on the membership each waits for the other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_during_a_replay_waits_for_it(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let (s1, c1) = fed_by_a_moved_claim(&w, "race a").await;
+    let (s2, c2) = fed_by_a_moved_claim(&w, "race b").await;
+    epigraph_db::repos::admin_cascade::record_operator_move(
+        &mut w.pool.acquire().await.expect("acquire"),
+        "test",
+        &[s1, s2],
+        &[],
+    )
+    .await
+    .expect("record");
+    // The replay gives up after 15 seconds at the gate, so all that the sessions
+    // need of the shared pool is there before it starts.
+    let mut watcher = Watcher::open(&w).await;
+    let removal = leaving(&w).await;
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let mut conn = w.pool.acquire().await.expect("acquire");
+    let replaying = session(&mut conn).await;
+    // It writes the folds in claim order: it waits at the second.
+    let mut gate = w.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM ds_combined_beliefs WHERE claim_id = $1 FOR UPDATE")
+        .bind(c1.max(c2))
+        .execute(&mut *gate)
+        .await
+        .expect("hold the second fold");
+    let holder = session(&mut gate).await;
+    let replay = tokio::spawn(async move {
+        epigraph_engine::admin_cascade::replay_deferred(&mut conn, &bypass, "test", 1_000, 5)
+            .await
+            .expect("replay")
+    });
+    let waits = watcher.waits_for(&[holder], &replay).await;
+    if waits.is_none() {
+        let report = finish(replay, "replay").await;
+        panic!("PREMISE: the replay waits at the gate: {report:?}");
+    }
+    assert_eq!(waits, Some(replaying), "PREMISE: it is the replay");
+    let removal = tokio::spawn(removal);
+    let waits = watcher.waits_for(&[replaying], &removal).await;
+    assert!(waits.is_some(), "the removal waits for the replay");
+    gate.rollback().await.expect("open the gate");
+    let report = finish(replay, "replay").await;
+    finish(removal, "removal").await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    for c in [c1, c2] {
+        let left = community_betp(&w.pool, &w, c).await;
+        assert!(
+            !left.is_some_and(|l| (l - 0.75).abs() > 1e-9),
+            "it counts the one who left: {left:?}"
+        );
+    }
 }

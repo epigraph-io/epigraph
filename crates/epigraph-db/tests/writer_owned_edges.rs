@@ -1520,6 +1520,17 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
         "447's path; the undo files state the older one"
     );
 
+    // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's, so their undos run
+    // before those.
+    for undo in [
+        include_str!("../../../docs/runbooks/545-undo.sql"),
+        include_str!("../../../docs/runbooks/544-undo.sql"),
+    ] {
+        sqlx::raw_sql(undo)
+            .execute(&pool)
+            .await
+            .expect("the undos of 545 and 544 apply at head");
+    }
     let undo_516 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/516-undo.sql"
@@ -1528,7 +1539,16 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     sqlx::raw_sql(&undo_516)
         .execute(&pool)
         .await
-        .expect("516's undo applies first");
+        .expect("516's undo applies next");
+    let undo_554 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/554-undo.sql"
+    ))
+    .expect("read 554's undo");
+    sqlx::raw_sql(&undo_554)
+        .execute(&pool)
+        .await
+        .expect("554's undo applies next");
     let undo_484 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/484-undo.sql"
@@ -1556,6 +1576,15 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("456's undo applies next");
+    let undo_546 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/546-undo.sql"
+    ))
+    .expect("read 546's undo");
+    sqlx::raw_sql(&undo_546)
+        .execute(&pool)
+        .await
+        .expect("546's undo applies next (482's refuses while 546 stands)");
     let undo_482 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/482-undo.sql"
@@ -1997,14 +2026,14 @@ async fn the_trigger_and_the_reown_carry_the_writer_rule_and_the_one_scope(pool:
 
 /// The privatization revert is Rust, so its half of "one scope, read in every
 /// recompute site" is a source ratchet: the body of
-/// `recompute_boundary_meet_conn` must consult the scope predicate AND the
+/// `remeet_conn` (the statement of the re-meet and of the revert) must consult the scope predicate AND the
 /// author record for the both-public owner.
 #[test]
 fn the_privatization_revert_reads_the_scope_and_the_author_record() {
     let src = include_str!("../src/repos/privatization.rs");
     let start = src
-        .find("pub async fn recompute_boundary_meet_conn(")
-        .expect("recompute_boundary_meet_conn exists");
+        .find("async fn remeet_conn(")
+        .expect("remeet_conn exists");
     let end = start
         + src[start..]
             .find("\n    }\n")

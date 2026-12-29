@@ -113,6 +113,7 @@ pub use repos::declared_edge::{DeclaredEdge, EdgeOrigin, UNSETTLED_EDGE_REFUSAL}
 pub use repos::person_team_group::{
     AcceptedInvitation, MyGroup, MyInvitation, PersonTeamGroupRepository, INVITATION_ROLES,
 };
+pub use repos::plan_kept_link::PlanKeptLink;
 pub use repos::system_agent::is_reserved_author_key;
 pub use repos::write_record::{
     CallRecord, WriteActor, WriteCredential, WriteRecord, REST_TRANSPORT,

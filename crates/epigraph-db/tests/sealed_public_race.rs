@@ -299,8 +299,8 @@ async fn race(
             break;
         }
         let blocked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE pid = $1 AND wait_event_type = 'Lock')",
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 \
+                             AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep'))",
         )
         .bind(b_pid)
         .fetch_one(pool)
@@ -817,16 +817,17 @@ async fn the_227_undo_returns_the_catalog_below_227(pool: PgPool) {
 // Lock order of the multi-claim privatization writes (backlog d1818fd0)
 // ===========================================================================
 
-/// Poll `pg_stat_activity` until backend `pid` waits on a lock, or `task`
-/// has finished, bounded at ten seconds. `true` when the wait was seen.
+/// Poll `pg_stat_activity` until backend `pid` waits on a lock, or sleeps between
+/// two looks at a claim (an act since migration 545), or `task` has finished,
+/// bounded at ten seconds. `true` when the wait was seen.
 async fn seen_waiting<T>(pool: &PgPool, pid: i32, task: &tokio::task::JoinHandle<T>) -> bool {
     for _ in 0..500 {
         if task.is_finished() {
             return false;
         }
         let blocked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE pid = $1 AND wait_event_type = 'Lock')",
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 \
+                             AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep'))",
         )
         .bind(pid)
         .fetch_one(pool)
@@ -945,6 +946,15 @@ struct Race {
     publicize: Result<Vec<(Uuid, String)>, String>,
 }
 
+impl Race {
+    /// Whether the publicize had both claims first and made both public.
+    fn publicized(&self) -> bool {
+        self.publicize
+            .as_ref()
+            .is_ok_and(|o| o.len() == 2 && o.iter().all(|(_, said)| said == "publicized"))
+    }
+}
+
 /// Force the interleaving in which a caller-order lock deadlocks against
 /// 206's id-order publicize, and return what both sides did.
 ///
@@ -961,6 +971,11 @@ struct Race {
 /// publicize queued behind it and runs after it commits. `lock_timeout` is
 /// 30 s on both sides, far above `deadlock_timeout`, so a 55P03 cannot stand
 /// in for the deadlock.
+///
+/// Since migration 545 both sides ask for their claims in turns and give up what
+/// they hold between two turns, so once the holder is gone either may have both
+/// claims first ([`Race::publicized`]). Each test names what the other side then
+/// answers; no mixture of the two orders is accepted.
 async fn opposite_order_race(
     pool: &PgPool,
     act: Act,
@@ -1086,23 +1101,28 @@ async fn opposite_order_race(
 }
 
 /// Backlog d1818fd0: the real `seal_claims_conn`, handed `[hi, lo]`, beside
-/// 206's publicize of `[lo, hi]`. Both commit; the publicize, serialized
-/// after the seal, refuses both sealed claims.
+/// 206's publicize of `[lo, hi]`. The publicize after the seal refuses both
+/// sealed claims; the seal after the publicize is refused by 227 (PRV01).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_multi_claim_seal_and_publicize_in_opposite_orders_do_not_deadlock(pool: PgPool) {
     let (author, group) = seal_group(&pool).await;
     let pair = descending_pair(&pool, author, group).await;
     let (lo, hi) = pair;
     let race = opposite_order_race(&pool, Act::Seal { group }, pair, author, group).await;
-    assert_eq!(race.act, Ok(vec![lo, hi]), "the seal seals both claims");
-    assert_eq!(
-        race.publicize,
-        Ok(vec![
-            (lo, "refused_sealed".to_string()),
-            (hi, "refused_sealed".to_string())
-        ]),
-        "the publicize, serialized after the seal, refuses both sealed claims"
-    );
+    if race.publicized() {
+        let refused = race.act.expect_err("the seal of two public claims");
+        assert!(refused.contains("PRV01:"), "refused by PRV01: {refused}");
+    } else {
+        assert_eq!(race.act, Ok(vec![lo, hi]), "the seal seals both claims");
+        assert_eq!(
+            race.publicize,
+            Ok(vec![
+                (lo, "refused_sealed".to_string()),
+                (hi, "refused_sealed".to_string())
+            ]),
+            "the publicize, serialized after the seal, refuses both sealed claims"
+        );
+    }
     let public_and_sealed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM claims c \
           WHERE c.id = ANY($1) AND c.visibility = 'public' \
@@ -1118,8 +1138,8 @@ async fn a_multi_claim_seal_and_publicize_in_opposite_orders_do_not_deadlock(poo
 /// The unseal path: `unseal_claims_conn`, handed `[hi, lo]`, beside 206's
 /// publicize of the same (sealed) claims `[lo, hi]`. 206 locks a sealed group
 /// claim before classifying it, so the two contend. Both commit; the
-/// publicize, serialized after the unseal, finds plain group claims and
-/// publicizes them.
+/// publicize after the unseal finds plain group claims and publicizes them, and
+/// before it refuses two sealed ones.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_multi_claim_unseal_and_publicize_in_opposite_orders_do_not_deadlock(pool: PgPool) {
     use epigraph_db::repos::privatization::PrivatizationRepository;
@@ -1146,13 +1166,14 @@ async fn a_multi_claim_unseal_and_publicize_in_opposite_orders_do_not_deadlock(p
         Ok(vec![lo, hi]),
         "the unseal restores both claims"
     );
-    assert_eq!(
-        race.publicize,
-        Ok(vec![
-            (lo, "publicized".to_string()),
-            (hi, "publicized".to_string())
-        ]),
-        "the publicize, serialized after the unseal, publicizes both restored claims"
+    let refused = Ok(vec![
+        (lo, "refused_sealed".to_string()),
+        (hi, "refused_sealed".to_string()),
+    ]);
+    assert!(
+        race.publicized() || race.publicize == refused,
+        "the publicize meets both claims restored or both sealed: {:?}",
+        race.publicize
     );
 }
 
@@ -1184,7 +1205,7 @@ async fn a_multi_claim_restrict_and_publicize_in_opposite_orders_do_not_deadlock
 /// The revert path: `restore_claims_conn`, handed `[hi, lo]`, moving two
 /// claims of the publicizer's group back to the group a plan recorded,
 /// beside 206's publicize of `[lo, hi]` by the current group's admin. Both
-/// commit; the restore moves both claims.
+/// commit; the restore moves both claims, or neither once they are public.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_multi_claim_restore_and_publicize_in_opposite_orders_do_not_deadlock(pool: PgPool) {
     let (author, target) = seal_group(&pool).await;
@@ -1224,10 +1245,11 @@ async fn a_multi_claim_restore_and_publicize_in_opposite_orders_do_not_deadlock(
 
     let race =
         opposite_order_race(&pool, Act::Restore { plan, target }, pair, author, target).await;
+    let moves = if race.publicized() { 0 } else { 2 };
     assert_eq!(
         race.act.as_ref().map(Vec::len),
-        Ok(2),
-        "the restore moves both claims: {:?}",
+        Ok(moves),
+        "the restore moves both claims, or none that is public: {:?}",
         race.act
     );
     assert!(race.publicize.is_ok(), "{:?}", race.publicize);
@@ -1240,5 +1262,9 @@ async fn a_multi_claim_restore_and_publicize_in_opposite_orders_do_not_deadlock(
     .fetch_one(&pool)
     .await
     .expect("read the end state");
-    assert_eq!(restored, 2, "both claims end in the recorded group");
+    assert_eq!(
+        restored,
+        i64::try_from(moves).expect("a count"),
+        "both claims end in the recorded group, or both stay public"
+    );
 }

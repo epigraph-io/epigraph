@@ -251,11 +251,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // stamped: every agent's `authored` edges lose the spelling of its name
     // unless the handler's `read_as(viewer)` session is privileged (review 2,
     // leaks#2: per-agent redaction was itself a marker); the edges themselves
-    // were read under the viewer's splice.
+    // were read under the viewer's splice. no table: `EdgeRepository::db_now`
+    // (`SELECT now()`, the clock a retired edge is judged by).
     (
         "edges.rs",
         "claim_neighborhood",
-        &["AgentDisclosureRepository::redact_authored_edges"],
+        &[
+            "AgentDisclosureRepository::redact_authored_edges",
+            "EdgeRepository::db_now",
+        ],
     ),
     (
         "edges.rs",

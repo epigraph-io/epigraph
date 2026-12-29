@@ -83,6 +83,17 @@ impl EvidenceToEmbed {
     }
 }
 
+/// What a written evidence row is a repeat of
+/// ([`EvidenceRepository::same_tenancy_duplicate`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepeatScope {
+    /// A row in its own tenancy: a derivation record, which is provenance and
+    /// feeds no belief.
+    Tenancy,
+    /// That, and a public row the same person filed under another owner.
+    Person,
+}
+
 /// Repository for Evidence operations
 pub struct EvidenceRepository;
 
@@ -473,6 +484,70 @@ impl EvidenceRepository {
         source_url: Option<&str>,
         edge: EvidenceEdge<'_>,
     ) -> Result<Evidence, DbError> {
+        Self::insert_with_edge(conn, evidence, source_url, None, edge).await
+    }
+
+    /// [`Self::create_with_source_url`] for evidence recorded on behalf of
+    /// `owner_group_id`, which the row is then owned by (migration 554).
+    ///
+    /// Without a named owner the row takes the claim's group, or the writer's
+    /// own on another party's public claim. A caller that records evidence for
+    /// a team, about something the team owns, names the team here: the claim it
+    /// reuses can be anybody's. The writer stays the row's author.
+    ///
+    /// The database decides (`epigraph_attach_writer_owner`): the session must
+    /// be able to add evidence for the group, and the claim must be public or
+    /// the group's own. On another group's public claim the row is public and
+    /// stays the named group's while the claim is public. Evidence on a team's
+    /// claim is that team's: a session that can add evidence for the claim's
+    /// team cannot name another group there.
+    ///
+    /// When an operator's or an admin's move narrows the claim, the row goes to
+    /// the claim's group, and it stays that group's when the claim is published
+    /// again: the name is not kept. After `epigraph-operator restrict-claims`,
+    /// `reown-reverse` on its manifest gives the row its named owner back.
+    ///
+    /// One text on one claim is one row per named group. Two people who file
+    /// the same text for the same team are one observation of the team, and the
+    /// second is a duplicate; without a name, on another party's claim, they
+    /// are two observers. A body that says who observed keeps them apart.
+    ///
+    /// # Errors
+    /// As [`Self::create`], and:
+    /// * `DbError::DuplicateKey` also when the writer filed the text before
+    ///   under another owner, its own group included. The stored row keeps the
+    ///   owner it has: the text is then NOT the named group's, and calling again
+    ///   does not make it so;
+    /// * `DbError::QueryFailed` with SQLSTATE `42501` when the database refuses
+    ///   the name. The text is one for every reason, a group or a claim that
+    ///   does not exist included. Other guards on the table keep their own
+    ///   answers;
+    /// * `DbError::InvalidData` when the stored row does not have the named
+    ///   owner: the database is below migration 554, or the session is a
+    ///   maintenance one, whose rows inherit from the claim.
+    ///
+    /// Nothing is written then.
+    #[instrument(skip(conn, evidence, edge))]
+    pub async fn create_for_owner<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
+        evidence: &Evidence,
+        source_url: Option<&str>,
+        owner_group_id: Uuid,
+        edge: EvidenceEdge<'_>,
+    ) -> Result<Evidence, DbError> {
+        Self::insert_with_edge(conn, evidence, source_url, Some(owner_group_id), edge).await
+    }
+
+    /// The insert of [`Self::create_with_source_url`] and
+    /// [`Self::create_for_owner`]. An owner is given without a visibility: that
+    /// is how a row names it (554). A NULL one names nothing.
+    async fn insert_with_edge<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
+        evidence: &Evidence,
+        source_url: Option<&str>,
+        named_owner: Option<Uuid>,
+        edge: EvidenceEdge<'_>,
+    ) -> Result<Evidence, DbError> {
         let id: Uuid = evidence.id.into();
         let agent_id: Uuid = evidence.agent_id.into();
         let claim_id: Uuid = evidence.claim_id.into();
@@ -493,9 +568,10 @@ impl EvidenceRepository {
             r#"
             INSERT INTO evidence (
                 id, content_hash, evidence_type, source_url, raw_content,
-                claim_id, signature, signer_id, properties, created_at
+                claim_id, signature, signer_id, properties, created_at,
+                owner_group_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             RETURNING id, content_hash, evidence_type, raw_content, claim_id,
                       signature, signer_id, properties, created_at
             "#,
@@ -508,10 +584,28 @@ impl EvidenceRepository {
             signature,
             signer_id,
             evidence_type_json,
-            created_at
+            created_at,
+            named_owner
         )
         .fetch_one(&mut *tx)
         .await?;
+
+        if let Some(owner) = named_owner {
+            // After the statement: its AFTER trigger can re-stamp the row.
+            let stored: Option<Uuid> =
+                sqlx::query_scalar("SELECT owner_group_id FROM evidence WHERE id = $1")
+                    .bind(row.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if stored != Some(owner) {
+                tx.rollback().await?;
+                return Err(DbError::InvalidData {
+                    reason: "the database did not store the evidence under the owner group it \
+                             names; nothing was written"
+                        .to_string(),
+                });
+            }
+        }
 
         if Self::same_tenancy_duplicate(
             &mut tx,
@@ -519,6 +613,7 @@ impl EvidenceRepository {
             &row.content_hash,
             row.claim_id,
             edge.claim_is_uncommitted,
+            RepeatScope::Person,
         )
         .await?
         {
@@ -695,8 +790,15 @@ impl EvidenceRepository {
             Err(e) => return Err(e),
         };
 
-        if Self::same_tenancy_duplicate(&mut tx, id, content_hash.as_slice(), claim_id, false)
-            .await?
+        if Self::same_tenancy_duplicate(
+            &mut tx,
+            id,
+            content_hash.as_slice(),
+            claim_id,
+            false,
+            RepeatScope::Tenancy,
+        )
+        .await?
         {
             tx.rollback().await?;
             return Ok(DerivationEvidence::AlreadyPresent);
@@ -822,12 +924,44 @@ impl EvidenceRepository {
     /// duplicates (the long-lived database holds them) stay valid; a third copy
     /// is simply refused.
     ///
-    /// # A public row in a group the session does not write
+    /// # What the same person filed under another owner
     ///
-    /// Such a row (an operated agent's on a public claim of its operator's team,
-    /// migration 469) is compared with two sets: the rows of its own tenancy,
-    /// and the public `writer_owned` rows of the session's writer group (114).
-    /// The caller could write a row in either, so the paragraph above holds.
+    /// Who owns a public row depends on what its writer may write at that
+    /// moment: a non-owner's row on a public claim is its own (`writer_owned`,
+    /// 114), a team writer's is the team's, an operated agent's on its
+    /// operator's team claim is the team's (469), and a row filed for a named
+    /// group is that group's (554). So the same person's second filing of a
+    /// body can have another owner than the first: an outside writer
+    /// that joined the team or left it, an agent and its human operator. Counted
+    /// apart, the two would raise the belief as two observations. With
+    /// [`RepeatScope::Person`] a PUBLIC row is therefore compared with three
+    /// sets more:
+    ///
+    /// * the public `writer_owned` rows of the session's writer group, which
+    ///   for an operated agent is its operator's;
+    /// * the public rows whose edge to the claim that same group wrote
+    ///   (`edges.writer_group_id`). A row filed for a named group is that
+    ///   group's, and this edge is what says who filed it. The oldest edge
+    ///   counts, the one the filing itself wrote: somebody else can add an edge
+    ///   between the same two later. Limit: a row stored without its edge
+    ///   (before 2d60f619) has the edge of whoever links it first, and that
+    ///   person's own filing of the same body is then refused as a repeat.
+    ///   `epigraph-operator backfill-evidence-edges` gives such rows an edge. The arm
+    ///   does not look at the kind of the row's group: `groups` has row
+    ///   security, and a writer who has left the team would not be recognised;
+    /// * the public rows a belief entry of the same person cites: the
+    ///   session's principal, or an agent with the same human
+    ///   (`epigraph_human_of`). `evidence.signer_id` does not say who filed a
+    ///   row: it can be the key a server signs with.
+    ///
+    /// Only public rows are looked at, for a write that is public itself, so
+    /// the paragraph above holds. Two people that file one body are two
+    /// observers, and both rows land. Two inserts on one public claim meet on its
+    /// row (479); a rewrite of a stored body takes no claim lock, so the writer
+    /// group's key is locked in every case, and the two meet on that.
+    ///
+    /// A privileged session has no such person; it compares its row's tenancy
+    /// only.
     ///
     /// `claim_is_uncommitted` ([`EvidenceEdge::on_claim_inserted_here`]) skips
     /// the lock, not the lookup.
@@ -840,34 +974,38 @@ impl EvidenceRepository {
         content_hash: &[u8],
         claim_id: Uuid,
         claim_is_uncommitted: bool,
+        scope: RepeatScope,
     ) -> Result<bool, DbError> {
-        let tenancy: Option<(Uuid, String, bool)> = sqlx::query_as(
+        let tenancy: Option<(Uuid, String, bool, bool)> = sqlx::query_as(
             "SELECT owner_group_id, visibility::text, \
-                    visibility = 'public' AND NOT writer_owned \
-                    AND NOT epigraph_session_is_privileged_writer() \
-                    AND owner_group_id <> ALL (epigraph_writable_groups()) \
+                    visibility = 'public' AND NOT epigraph_session_is_privileged_writer(), \
+                    writer_owned OR owner_group_id = ANY (epigraph_writable_groups()) \
                FROM evidence WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
-        let Some((owner, visibility, unwritable_public)) = tenancy else {
+        let Some((owner, visibility, public_by_a_writer, writable)) = tenancy else {
             return Ok(false);
         };
+        let by_person = public_by_a_writer && scope == RepeatScope::Person;
         // The group this session's non-owner attaches are owned by. A separate
         // statement: only the roles that attach may EXECUTE the function, and
         // only a session of one of them gets such a row.
-        let attacher: Option<Uuid> = if unwritable_public {
+        let attacher: Option<Uuid> = if by_person || (public_by_a_writer && !writable) {
             sqlx::query_scalar("SELECT epigraph_writer_group()")
                 .fetch_one(&mut *conn)
                 .await?
         } else {
             None
         };
-        for group in std::iter::once(owner)
-            .chain(attacher)
-            .filter(|_| !claim_is_uncommitted)
-        {
+        // In id order, so that two filings that share both keys do not wait for
+        // each other.
+        let mut owners = vec![owner];
+        owners.extend(attacher);
+        owners.sort_unstable();
+        owners.dedup();
+        for group in owners.into_iter().filter(|_| !claim_is_uncommitted) {
             sqlx::query(
                 "SELECT pg_advisory_xact_lock(hashtext('epigraph.evidence_dedup'), \
                         hashtext(encode($1, 'hex') || $2::text || $3::text))",
@@ -878,7 +1016,7 @@ impl EvidenceRepository {
             .execute(&mut *conn)
             .await?;
         }
-        Ok(sqlx::query_scalar(
+        let same_tenancy: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM evidence \
                              WHERE content_hash = $1 AND claim_id = $2 AND id <> $5 \
                                AND ((owner_group_id = $3 AND visibility::text = $4) \
@@ -889,6 +1027,32 @@ impl EvidenceRepository {
         .bind(claim_id)
         .bind(owner)
         .bind(&visibility)
+        .bind(id)
+        .bind(attacher)
+        .fetch_one(&mut *conn)
+        .await?;
+        if same_tenancy || !by_person {
+            return Ok(same_tenancy);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM evidence ev \
+                             WHERE ev.content_hash = $1 AND ev.claim_id = $2 AND ev.id <> $3 \
+                               AND ev.visibility = 'public' \
+                               AND $4 = (SELECT x.writer_group_id FROM edges x \
+                                          WHERE x.source_id = ev.id AND x.source_type = 'evidence' \
+                                            AND x.target_id = ev.claim_id \
+                                            AND x.target_type = 'claim' \
+                                          ORDER BY x.created_at, x.id LIMIT 1)) \
+                 OR EXISTS (SELECT 1 FROM evidence ev \
+                              JOIN mass_functions mf ON mf.evidence_id = ev.id \
+                             WHERE ev.content_hash = $1 AND ev.claim_id = $2 AND ev.id <> $3 \
+                               AND ev.visibility = 'public' \
+                               AND (mf.source_agent_id = epigraph_principal_id() \
+                                    OR epigraph_human_of(mf.source_agent_id, false) \
+                                       = epigraph_human_of(epigraph_principal_id(), false)))",
+        )
+        .bind(content_hash)
+        .bind(claim_id)
         .bind(id)
         .bind(attacher)
         .fetch_one(&mut *conn)
@@ -1662,8 +1826,9 @@ impl EvidenceRepository {
     /// the other. A new body equal to a sibling row's on the same claim, in
     /// the same tenancy, is refused as `DbError::DuplicateKey`, writing nothing
     /// (the de-duplication every evidence write takes,
-    /// [`Self::same_tenancy_duplicate`]); a body only another owner holds is
-    /// not consulted, so the rewrite lands. A rewrite to the body the row
+    /// [`Self::same_tenancy_duplicate`]), and so is one the same person filed
+    /// under another owner; a body only another person's row holds is not
+    /// consulted, so the rewrite lands. A rewrite to the body the row
     /// already holds creates no new duplicate and is never refused, so a
     /// member of a same-owner duplicate pair stored before migration 171 stays
     /// writable. Backfilling a body onto
@@ -1729,7 +1894,15 @@ impl EvidenceRepository {
         };
         let digest = content_hash.as_bytes().as_slice();
         if previous.as_deref() != Some(digest)
-            && Self::same_tenancy_duplicate(&mut tx, uuid, digest, claim_id, false).await?
+            && Self::same_tenancy_duplicate(
+                &mut tx,
+                uuid,
+                digest,
+                claim_id,
+                false,
+                RepeatScope::Person,
+            )
+            .await?
         {
             tx.rollback().await?;
             return Err(Self::duplicate());
@@ -2604,8 +2777,15 @@ impl EvidenceRepository {
             (&a.content_hash, a.claim_id, a.id).cmp(&(&b.content_hash, b.claim_id, b.id))
         });
         for row in in_key_order {
-            if Self::same_tenancy_duplicate(&mut tx, row.id, &row.content_hash, row.claim_id, false)
-                .await?
+            if Self::same_tenancy_duplicate(
+                &mut tx,
+                row.id,
+                &row.content_hash,
+                row.claim_id,
+                false,
+                RepeatScope::Person,
+            )
+            .await?
             {
                 return Err(Self::duplicate());
             }

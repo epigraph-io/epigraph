@@ -725,6 +725,16 @@ async fn the_undo_runbook_takes_420_back_out(pool: PgPool) {
         .await
         .expect("the 449 undo applies at head");
 
+    // 546 re-states 491's propagation and reads columns of 472 and 426, so its
+    // undo runs before theirs.
+    let undo_546 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/546-undo.sql"),
+    )
+    .expect("546-undo.sql");
+    sqlx::raw_sql(&undo_546)
+        .execute(&pool)
+        .await
+        .expect("the 546 undo applies at head");
     // 491 re-states 420's propagation, whose body 420's undo checks, so its
     // undo runs first.
     let undo_491 = std::fs::read_to_string(

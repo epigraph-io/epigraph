@@ -464,10 +464,141 @@ pub fn is_clustering_table(table: &str) -> bool {
 /// there by something else, and the caller holds it like every other
 /// unrecorded row.
 #[must_use]
-pub fn follows_its_claim(row: &Attached, (owner, visibility): (Uuid, &str)) -> bool {
-    is_clustering_table(&row.table)
-        && row.tenancy.owner == owner
-        && row.tenancy.visibility == visibility
+pub fn follows_its_claim(row: &Attached, claim: (Uuid, &str)) -> bool {
+    is_clustering_table(&row.table) && stands_with_its_claim(row, claim)
+}
+
+/// Whether `row` stands exactly where its claim (`owner`, `visibility`) stands
+/// now.
+#[must_use]
+pub fn stands_with_its_claim(row: &Attached, (owner, visibility): (Uuid, &str)) -> bool {
+    row.tenancy.owner == owner && row.tenancy.visibility == visibility
+}
+
+/// The rows of a reversal's claims that belief wrote ([`belief_rows`]).
+#[derive(Debug, Default)]
+pub struct BeliefRows {
+    /// Those no manifest names and a recompute writes anew: they may go back with
+    /// their claim.
+    pub refolded: BTreeSet<RowKey>,
+    /// Those that hold a community's own masses (`strategy_used = 'override'`),
+    /// with the community. Such a row is no fold of what the claim holds, so it is
+    /// held like every other row nobody recorded.
+    overrides: BTreeMap<RowKey, Uuid>,
+    /// Those the manifest does record and whose community set its masses since the
+    /// act: the store keeps the row, so its key says nothing of that.
+    set_since: BTreeMap<RowKey, Uuid>,
+}
+
+impl BeliefRows {
+    /// Why the recorded `row` may not go back, if it may not: it holds masses a
+    /// community set for the readers the claim has had since the act.
+    #[must_use]
+    pub fn set_since(&self, row: &RowKey) -> Option<String> {
+        self.set_since.get(row).map(|community| {
+            format!(
+                "{} {} was recorded, and has been set since the run; not reversing{}",
+                row.0,
+                row.1,
+                masses_of(*community)
+            )
+        })
+    }
+
+    /// What the refusal of an unrecorded row says besides: of an override, whose
+    /// it is and what to do about it.
+    #[must_use]
+    pub fn note(&self, row: &RowKey) -> String {
+        (self.overrides.get(row)).map_or_else(String::new, |community| masses_of(*community))
+    }
+}
+
+fn masses_of(community: Uuid) -> String {
+    format!(
+        " (it holds the masses community {community} set for this frame, no fold of the claim's \
+         evidence; to reverse, delete this row first: the next submission in that community \
+         stores it again, for the claim's readers then)"
+    )
+}
+
+/// Of the `attached` rows that are not `recorded`, those a belief recompute
+/// writes anew under another key, from what the claim holds anyway: a stored
+/// scoped fold, and the BBA of an edge that IS recorded. A move of claims
+/// refolds them itself (`epigraph_engine::visibility_act`, "The operator
+/// commands"), and so does its replay. A reversal lets one that stands with its
+/// claim ([`stands_with_its_claim`]) go back with it, then refolds it for the
+/// readers the claim has again. Evidence filed since is none of them, and neither
+/// is a community's mass override, which is listed apart. So is a recorded row
+/// whose community has set its masses since `ran_after`, the database's time of
+/// the act: an override stored before and not touched since goes back.
+///
+/// # Errors
+/// A failed query.
+pub async fn belief_rows(
+    conn: &mut PgConnection,
+    attached: &Snapshot,
+    recorded: impl Fn(&RowKey) -> bool,
+    ran_after: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<BeliefRows> {
+    let ids_in = |table: &str, in_manifest: bool| -> Vec<Uuid> {
+        (attached
+            .keys()
+            .filter(|k| k.0 == table && recorded(k) == in_manifest))
+        .filter_map(|k| Uuid::parse_str(&k.1).ok())
+        .collect()
+    };
+    let mut found = BeliefRows::default();
+    let known = ids_in("ds_combined_beliefs", true);
+    if !known.is_empty() {
+        let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, scope_id FROM ds_combined_beliefs \
+              WHERE id = ANY($1) AND strategy_used = 'override' AND computed_at >= $2",
+        )
+        .bind(&known)
+        .bind(ran_after)
+        .fetch_all(&mut *conn)
+        .await?;
+        found.set_since.extend(rows.into_iter().map(|(id, scope)| {
+            let key = ("ds_combined_beliefs".to_string(), id.to_string());
+            (key, scope.unwrap_or_default())
+        }));
+    }
+    let stored = ids_in("ds_combined_beliefs", false);
+    if !stored.is_empty() {
+        // As every reader of the column does it, NULL is a fold.
+        let rows: Vec<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, COALESCE(strategy_used, '') = 'override', scope_id \
+               FROM ds_combined_beliefs WHERE id = ANY($1)",
+        )
+        .bind(&stored)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (id, is_override, scope) in rows {
+            let key = ("ds_combined_beliefs".to_string(), id.to_string());
+            if is_override {
+                found.overrides.insert(key, scope.unwrap_or_default());
+            } else {
+                found.refolded.insert(key);
+            }
+        }
+    }
+    let bbas = ids_in("mass_functions", false);
+    if bbas.is_empty() {
+        return Ok(found);
+    }
+    let of_edges: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, slot_id FROM mass_functions \
+          WHERE id = ANY($1) AND slot_kind = 'edge' AND slot_id IS NOT NULL",
+    )
+    .bind(&bbas)
+    .fetch_all(&mut *conn)
+    .await?;
+    found.refolded.extend(
+        (of_edges.into_iter())
+            .filter(|(_, edge)| recorded(&("edges".to_string(), edge.to_string())))
+            .map(|(id, _)| ("mass_functions".to_string(), id.to_string())),
+    );
+    Ok(found)
 }
 
 /// Map key: `(table, canonical pk)`.

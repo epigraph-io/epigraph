@@ -266,7 +266,7 @@ over restating, because restating invites an accidental downgrade.
 | `claims` | `supersedes` | 074 arm 1 |
 | `claims` | `step_lineage_id` | 074 arm 2 |
 | the 17 claim-derived tables (`evidence`, `triples`, `claim_versions`, …) | `claim_id` | 074's `epigraph_derived_require_tenancy` |
-| `edges` | `source_id` / `target_id` | `epigraph_edges_tenancy` (120, last re-stated by 482: the endpoint meet, or between two public claims the source claim's group) |
+| `edges` | `source_id` / `target_id` | `epigraph_edges_tenancy` (120, last re-stated by 544, which locks both ends first: the endpoint meet, or between two public claims the source claim's group) |
 
 **Inheritance is checked even when you also declare.** The parent arms run
 *before* the "fully declared" arm, so binding `supersedes` to a group-private
@@ -2507,8 +2507,10 @@ own advisory lock (a concurrent run does nothing), and
 `--report-only` prints
 `{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s","waiting","oldest_waiting_age_s"}`
 read-only for the staleness alert. `unwalked` counts the publicize and share
-acts, and the batches of a privatization plan's revert
-(`cascade.plan_reverted`), that the replay has not finished following up
+acts, the batches of a privatization plan's revert
+(`cascade.plan_reverted`), and those of `restrict-claims`, `regroup-claims` and
+their reversal that change what a belief may count (`cascade.operator_moved`), that the replay
+has not finished following up
 (`share-with-team.md`, section 4.6); they are not among `pending`. The replay repairs up to 2,000 claims of an
 act per run. An act that reaches more goes on in the next run from where the
 last one stopped (a `cascade.widening_continued` row, `continued` in the run's

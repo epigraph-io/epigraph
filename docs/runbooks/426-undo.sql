@@ -32,7 +32,9 @@
 --   * both tables in `docs/runbooks/079-undo.sql`'s list: `NO FORCE` on a
 --     table that is not FORCEd is a no-op.
 --
--- ORDER: run it before 405's undo (this file restores 405's oracle body).
+-- ORDER: run it before 405's undo (this file restores 405's oracle body), and
+-- after `546-undo.sql`, whose propagation reads the columns this file drops
+-- (`472-undo.sql`, which goes before this one, refuses until that has run).
 -- Run 470's undo before it: 470's `_declared_edges_follow` triggers on both
 -- tables name the columns this file drops, and while they stand it REFUSES
 -- (55000, nothing changed).

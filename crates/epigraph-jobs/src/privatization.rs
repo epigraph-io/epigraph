@@ -143,7 +143,7 @@ use epigraph_db::repos::privatization::{
 };
 use epigraph_db::repos::security_event::SecurityEventRepository;
 use epigraph_db::visibility::SystemReason;
-use epigraph_db::ScopedPool;
+use epigraph_db::{PlanKeptLink, ScopedPool};
 use epigraph_engine::visibility_act::{self, VisibilityActError};
 
 use crate::{EpiGraphJob, Job, JobError, JobHandler, JobResult, JobResultMetadata};
@@ -1180,6 +1180,10 @@ async fn run_batch(
                 .map_err(refold_failed)?,
         ),
     };
+    // The private links with a group neither end was private to, as they were before
+    // the batch's first write.
+    let kept: Vec<PlanKeptLink>;
+    let mut kept_since = Vec::new();
     let (changed, passed_over, moved_workflows) = match direction {
         Direction::Apply => {
             let moves = PrivatizationRepository::restrict_plan_items_conn(
@@ -1190,6 +1194,7 @@ async fn run_batch(
                 ConflictPolicy::of(&plan.on_conflict, dispatched_by),
             )
             .await?;
+            kept = moves.kept;
             let moved = moves.moved;
             let reassigned: Vec<Uuid> = moves.reassigned.iter().map(|c| c.claim_id).collect();
             let passed_over = vec![
@@ -1248,6 +1253,16 @@ async fn run_batch(
             )
             .await?;
             let moved_workflows: Vec<Uuid> = workflows.iter().map(|w| w.workflow_id).collect();
+            // What this plan's revert may make public again.
+            PrivatizationRepository::record_public_links_conn(
+                &mut tx,
+                plan.id,
+                dispatched_by,
+                Some(correlation_id),
+                &moves.links,
+                &[changed.as_slice(), &moved_workflows].concat(),
+            )
+            .await?;
             (changed, passed_over, moved_workflows)
         }
         Direction::Revert => {
@@ -1274,6 +1289,8 @@ async fn run_batch(
                 audit(&found.revertible, "item.revert", ItemAuditDirection::Revert),
             )
             .await?;
+            kept_since = PlanKeptLink::standing(&mut tx, &found.revertible).await?;
+            kept = PlanKeptLink::others(&mut tx, &found.revertible, &kept_since).await?;
             PrivatizationRepository::restore_claims_conn(
                 &mut tx,
                 plan.id,
@@ -1291,9 +1308,24 @@ async fn run_batch(
     // `restrict_plan_workflows_conn`; the re-run is idempotent), so every
     // DECLARED edge the batch kept off its meet (migration 260) is recorded in
     // the plan's audit trail on this transaction.
-    let mut touched = ids.clone();
-    touched.extend(moved_workflows);
-    let meet = PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &touched).await?;
+    //
+    // Only what the batch MOVED: a claim it passed over stands by another
+    // decision, and so do its links.
+    let touched = [changed.as_slice(), &moved_workflows].concat();
+    let meet = match direction {
+        Direction::Apply => {
+            PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &touched).await?
+        }
+        Direction::Revert => {
+            PrivatizationRepository::give_back_boundary_meet_conn(
+                &mut tx,
+                &touched,
+                &[plan.id],
+                plan.target_group_id,
+            )
+            .await?
+        }
+    };
     PrivatizationRepository::record_edge_holds_conn(
         &mut tx,
         plan.id,
@@ -1302,6 +1334,8 @@ async fn run_batch(
         &meet.held,
     )
     .await?;
+    PlanKeptLink::settle(&mut tx, &kept, &meet.given).await?;
+    PlanKeptLink::give_back(&mut tx, &kept_since, &meet.given).await?;
 
     if let Some(before) = &reverting {
         visibility_act::after_plan_revert(&mut tx, bypass, plan.id, &changed, before)

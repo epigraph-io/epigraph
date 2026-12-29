@@ -2381,6 +2381,284 @@ async fn an_analysis_follows_its_conclusion_with_its_edges(pool: PgPool) {
     assert_eq!(row(&pool, "analyses", a).await, grp(fx.src));
 }
 
+/// A link from each row that follows `claim` (an experiment, its result, an
+/// analysis) to `far` and to `evidence`, and one back from `far`, stamped by the
+/// triggers; with `pair`, then set to that private tuple with no declaration.
+async fn follower_links(
+    pool: &PgPool,
+    author: Uuid,
+    claim: Uuid,
+    (far, evidence): (Uuid, Uuid),
+    pair: Option<Uuid>,
+) -> Vec<Uuid> {
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'p') RETURNING id",
+    )
+    .bind(claim)
+    .bind(author)
+    .fetch_one(pool)
+    .await
+    .expect("seed the experiment");
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(pool)
+    .await
+    .expect("seed the result");
+    let a: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, \
+                               concluded_claim_ids) \
+         VALUES ('statistical', 'm', 'a -> b', $1, ARRAY[$2]) RETURNING id",
+    )
+    .bind(author)
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("seed the analysis");
+    let mut out = Vec::new();
+    for near in [(x, "experiment"), (r, "experiment_result"), (a, "analysis")] {
+        for (s, t) in [
+            (near, (far, "claim")),
+            ((far, "claim"), near),
+            (near, (evidence, "evidence")),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+                 VALUES ($1, $2, $3, $4, 'supports') RETURNING id",
+            )
+            .bind(s.0)
+            .bind(s.1)
+            .bind(t.0)
+            .bind(t.1)
+            .fetch_one(pool)
+            .await
+            .expect("seed the link");
+            if let Some(group) = pair {
+                sqlx::query(
+                    "UPDATE edges SET visibility = 'group', owner_group_id = $2, \
+                                      co_owner_group_id = NULL WHERE id = $1",
+                )
+                .bind(id)
+                .bind(group)
+                .execute(pool)
+                .await
+                .expect("the older tuple");
+            }
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// The links of what follows a regrouped claim go with it, and a third group's
+/// private one, with no declaration, holds the claim. The run counts every link
+/// it moves, and its reversal puts every row back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_links_of_what_follows_a_regrouped_claim_are_counted_or_hold_it(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let far = fixture::seed_public_claim(&pool, fx.operator, "FAR: public").await;
+    for third in [None, Some(fx.h_group)] {
+        let c = fixture::seed_group_claim(&pool, fx.operator, fx.src, "C: SRC, followed").await;
+        let ends = (far, evidence(&pool, c, "evidence of C").await);
+        let links = follower_links(&pool, fx.operator, c, ends, third).await;
+        for e in &links {
+            let want = third.unwrap_or(fx.src);
+            assert_eq!(edge(&pool, *e).await, (want, "group".to_string(), None));
+        }
+        let dir = scratch_dir();
+        let ids = ids_file(&dir, "ids.txt", &[c]);
+        let mf = dir.join("m.jsonl");
+        let before = snapshot(&pool, true).await;
+        let r = regroup(
+            &pool,
+            Regroup {
+                ids: &ids,
+                src: fx.src,
+                dst: fx.dst,
+                operator: fx.operator,
+                manifest: &mf,
+                apply_count: third.is_none().then_some(1),
+                extra: &[],
+            },
+        )
+        .await;
+        if third.is_some() {
+            assert_eq!(r.code, 0, "{}", r.show());
+            assert!(r.stdout.contains("edge-would-widen"), "{}", r.show());
+            assert_same(&before, &snapshot(&pool, true).await, "held claim");
+            continue;
+        }
+        assert_eq!(r.code, 0, "{}", r.show());
+        for e in &links {
+            assert_eq!(edge(&pool, *e).await, (fx.dst, "group".to_string(), None));
+        }
+        assert!(!r.stdout.contains("IRREVERSIBLE-EDGE\t"), "{}", r.show());
+        let rv = reverse(&pool, &[&mf], &[], true).await;
+        assert_eq!(rv.code, 0, "{}", rv.show());
+        assert_same(&before, &snapshot(&pool, true).await, "follower links");
+    }
+}
+
+/// An experiment on `claim`, its result, and an analysis that concludes on `concluded`.
+async fn followers_of(
+    pool: &PgPool,
+    author: Uuid,
+    claim: Uuid,
+    concluded: &[Uuid],
+) -> [(Uuid, &'static str); 3] {
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'p') RETURNING id",
+    )
+    .bind(claim)
+    .bind(author)
+    .fetch_one(pool)
+    .await
+    .expect("seed the experiment");
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(pool)
+    .await
+    .expect("seed the result");
+    let a: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, \
+                               concluded_claim_ids) \
+         VALUES ('statistical', 'm', 'a -> b', $1, $2) RETURNING id",
+    )
+    .bind(author)
+    .bind(concluded)
+    .fetch_one(pool)
+    .await
+    .expect("seed the analysis");
+    [(x, "experiment"), (r, "experiment_result"), (a, "analysis")]
+}
+
+/// A link between `near` and `far` in each direction, stamped by the triggers.
+async fn both_ways(pool: &PgPool, near: (Uuid, &str), far: (Uuid, &str)) -> [Uuid; 2] {
+    let mut out = [Uuid::nil(); 2];
+    for (slot, (s, t)) in out.iter_mut().zip([(near, far), (far, near)]) {
+        *slot = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, $2, $3, $4, 'supports') RETURNING id",
+        )
+        .bind(s.0)
+        .bind(s.1)
+        .bind(t.0)
+        .bind(t.1)
+        .fetch_one(pool)
+        .await
+        .expect("seed the link");
+    }
+    out
+}
+
+/// An analysis that concludes on several claims of the source moves with them
+/// when all of them move. When one of them stays, the analysis would leave the
+/// source group for its author's own: a link of it holds the claim that moves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_analysis_of_several_claims_moves_with_all_of_them_or_holds(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let far = fixture::seed_public_claim(&pool, fx.operator, "FAR: public").await;
+    let mut pair = [Uuid::nil(); 2];
+    for c in &mut pair {
+        *c = fixture::seed_group_claim(&pool, fx.operator, fx.src, "one of two").await;
+    }
+    pair.sort();
+    let near = followers_of(&pool, fx.operator, pair[0], &pair).await;
+    let links = both_ways(&pool, near[2], (far, "claim")).await;
+    for listed in [&pair[..1], &pair[1..], &pair[..]] {
+        let dir = scratch_dir();
+        let ids = ids_file(&dir, "ids.txt", listed);
+        let mf = dir.join("m.jsonl");
+        let before = snapshot(&pool, true).await;
+        let run = |apply_count| Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count,
+            extra: &[],
+        };
+        if listed.len() == 1 {
+            let r = regroup(&pool, run(None)).await;
+            assert_eq!(r.code, 0, "{}", r.show());
+            assert!(r.stdout.contains("edge-would-widen"), "{}", r.show());
+            assert_same(
+                &before,
+                &snapshot(&pool, true).await,
+                "one conclusion stays",
+            );
+            continue;
+        }
+        let r = regroup(&pool, run(Some(2))).await;
+        assert_eq!(r.code, 0, "{}", r.show());
+        for e in &links {
+            assert_eq!(edge(&pool, *e).await, (fx.dst, "group".to_string(), None));
+        }
+        assert!(!r.stdout.contains("IRREVERSIBLE-EDGE\t"), "{}", r.show());
+        let rv = reverse(&pool, &[&mf], &[], true).await;
+        assert_eq!(rv.code, 0, "{}", rv.show());
+        assert_same(&before, &snapshot(&pool, true).await, "a shared analysis");
+    }
+}
+
+/// One claim is held and another moves. A link between the held claim and what
+/// follows the moving one asks for both groups then; the batch accounts for it,
+/// and the reversal puts it back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_between_a_held_claim_and_a_moving_ones_followers_is_counted(pool: PgPool) {
+    let fx = seed(&pool).await;
+    // E is held: it carries a link that H co-owns.
+    let free = fixture::seed_group_claim(&pool, fx.operator, fx.src, "FREE: moves").await;
+    let mut links = Vec::new();
+    for near in followers_of(&pool, fx.operator, free, &[free]).await {
+        links.extend(both_ways(&pool, near, (fx.e, "claim")).await);
+    }
+    for e in &links {
+        assert_eq!(edge(&pool, *e).await, (fx.src, "group".to_string(), None));
+    }
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.e, free]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let r = regroup(
+        &pool,
+        Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert!(r.stdout.contains("claims moved: 1"), "{}", r.show());
+    for e in &links {
+        let (owner, visibility, co) = edge(&pool, *e).await;
+        let mut both = [Some(owner), co];
+        both.sort();
+        let mut want = [Some(fx.src), Some(fx.dst)];
+        want.sort();
+        assert_eq!((visibility.as_str(), both), ("group", want), "{}", r.show());
+    }
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(
+        &before,
+        &snapshot(&pool, true).await,
+        "links to a held claim",
+    );
+}
+
 /// The recorded revision of a run (migration 494) FOLLOWS the run, which
 /// follows its hypothesis; the reversal puts both back. A batch over a database
 /// whose ledger no longer follows is refused and names the row it would leave.
