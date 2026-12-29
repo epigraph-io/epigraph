@@ -1094,3 +1094,77 @@ async fn an_apply_batch_and_an_evolve_of_its_plan_wait_for_each_other(pool: PgPo
         );
     }
 }
+
+/// `reown-workflows` locks `workflows` against writers first, then its claims and the links
+/// it moves. A plan's job that moves a row, or puts one back, takes those in the same order,
+/// so beside that command over a claim or a link of the row it waits its turn and neither is
+/// ended.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_beside_a_command_that_locks_the_workflows_table_waits_its_turn(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (_, owner) = viewer_fixture::seed_agent_with_group(&pool, "wf-row-owner").await;
+    for (reverting, over) in [
+        (false, "claims"),
+        (false, "edges"),
+        (true, "claims"),
+        (true, "edges"),
+    ] {
+        let name = format!("beside-a-reown-{reverting}-{over}");
+        let step = structural_claim(&pool, &world, &format!("{name} step"), 2).await;
+        let far = structural_claim(&pool, &world, &format!("{name} far end"), 3).await;
+        let wf = workflow_row(&pool, &name, "public", owner).await;
+        executes(&pool, wf, step, 2).await;
+        let link: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'workflow', $2, 'claim', 'supports') RETURNING id",
+        )
+        .bind(wf)
+        .bind(far)
+        .fetch_one(&pool)
+        .await
+        .expect("a link of the row");
+        sqlx::query("UPDATE edges SET visibility = 'group' WHERE id = $1")
+            .bind(link)
+            .execute(&pool)
+            .await
+            .expect("its owner keeps it private");
+        let (plan, to) = if reverting {
+            (apply(&pool, &world, &scoped, &[step]).await, "reverting")
+        } else {
+            (fx::create_plan(&pool, &world, &[step]).await.0, "applying")
+        };
+        let correlation = fx::dispatch(&pool, &world, plan, to).await;
+
+        let mut command = pool.begin().await.expect("the command's transaction");
+        sqlx::query("LOCK TABLE workflows IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *command)
+            .await
+            .expect("no writer of workflows beside the command");
+        let (on, actor) = (Arc::clone(&scoped), world.actor);
+        let job = tokio::spawn(async move {
+            if reverting {
+                let job = fx::revert_job(plan, actor, &correlation);
+                fx::run_revert(&on, &job, 50).await.map(|_| ())
+            } else {
+                let job = fx::apply_job(plan, actor, &correlation);
+                fx::run_apply(&on, &job, 50).await.map(|_| ())
+            }
+        });
+        // Whatever it waits in: nothing else here waits for a lock.
+        let waited = waits_in(&pool, "", &job).await;
+        let shared = if over == "claims" { step } else { link };
+        let locked = sqlx::query(&format!("SELECT id FROM {over} WHERE id = $1 FOR UPDATE"))
+            .bind(shared)
+            .execute(&mut *command)
+            .await;
+        command.rollback().await.expect("the command ends");
+        let ran = job.await.expect("the job's task");
+
+        assert!(waited, "{name}: the job never waited");
+        locked.unwrap_or_else(|e| panic!("{name}: the command: {e:?}"));
+        ran.unwrap_or_else(|e| panic!("{name}: the job: {e:?}"));
+        let want = if reverting { "public" } else { "group" };
+        assert_eq!(row(&pool, wf).await.0, want, "{name}");
+    }
+}
