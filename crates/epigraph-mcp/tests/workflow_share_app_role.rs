@@ -3017,24 +3017,13 @@ async fn a_workflow_that_may_not_be_published_changes_nothing(pool: PgPool) {
         .expect_err("a writer");
     assert!(err.message.contains("live admin"), "{err:?}");
 
-    sqlx::query(
-        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
-         ON CONFLICT DO NOTHING",
+    seal(
+        &pool,
+        &c,
+        wf,
+        "e.id = (SELECT id FROM edges WHERE source_id = $1 AND relationship = 'executes' LIMIT 1)",
     )
-    .bind(c.home)
-    .execute(&pool)
-    .await
-    .expect("key epoch");
-    sqlx::query(
-        "INSERT INTO edge_encryption (edge_id, group_id, epoch, privacy_tier, encrypted_labels) \
-         SELECT id, $2, 0, 'fully_private', ''::bytea FROM edges \
-          WHERE source_id = $1 AND relationship = 'executes' LIMIT 1",
-    )
-    .bind(wf)
-    .bind(c.home)
-    .execute(&pool)
-    .await
-    .expect("seal");
+    .await;
     assert_eq!(asked(c.alice).await, ["refused_sealed_edge"]);
     assert_eq!(image(&pool).await, before, "nothing was changed");
 }
@@ -3131,5 +3120,335 @@ async fn a_preview_with_a_refused_root_does_not_say_go_ahead(pool: PgPool) {
     let next = good["next_step"].as_str().expect("next step");
     assert!(next.contains("dry_run: false"), "{next}");
     let done = ask(plan[0], false).await.expect("the act");
+    assert_eq!(outcome_of(&done, wf), "publicized", "{done}");
+}
+
+/// Seal the links `picked` names (SQL over `edges e`, `$1` the workflow).
+async fn seal(pool: &PgPool, c: &Cast, workflow: Uuid, picked: &str) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(c.home)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    let sealed = sqlx::query(&format!(
+        "INSERT INTO edge_encryption (edge_id, group_id, epoch, privacy_tier, encrypted_labels) \
+         SELECT e.id, $2, 0, 'fully_private', ''::bytea FROM edges e WHERE {picked}"
+    ))
+    .bind(workflow)
+    .bind(c.home)
+    .execute(pool)
+    .await
+    .expect("seal");
+    assert_eq!(sealed.rows_affected(), 1, "PRECONDITION: {picked}");
+}
+
+/// `(generation, outcome)` of what the definer alone answers `agent` for `wf`.
+async fn publish_outcomes(
+    pool: &PgPool,
+    c: &Cast,
+    agent: Uuid,
+    wf: Uuid,
+) -> Vec<(Option<i32>, String)> {
+    let v = viewer(pool, agent).await;
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    WorkflowRepository::publicize_rows_conn(&mut conn, &[wf], "row")
+        .await
+        .expect("an outcome")
+        .into_iter()
+        .map(|r| (r.generation, r.outcome))
+        .collect()
+}
+
+/// A sealed link INTO a generation holds it back as one out of it does, and a
+/// generation the caller does not administer holds the others back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_generation_that_may_not_go_holds_the_lineage_back(pool: PgPool) {
+    let c = cast(&pool, "wfb").await;
+    let mut lineages = Vec::new();
+    for name in ["wfb-sealed", "wfb-mixed"] {
+        let first = ingest(&pool, &c.s, c.alice, c.home, name, 0).await;
+        let second = ingest(&pool, &c.s, c.alice, c.home, name, 1).await;
+        let plan = plan_claims(&pool, &[first, second], false).await;
+        publicize(&pool, &c.s, c.alice, &plan, &[], false)
+            .await
+            .expect("the claims");
+        lineages.push((first, second));
+    }
+    let answer = |first: &str, second: &str| {
+        vec![(Some(0), first.to_string()), (Some(1), second.to_string())]
+    };
+
+    // The one link between the two generations: it leaves one, and enters the
+    // other.
+    let (first, _) = lineages[0];
+    seal(
+        &pool,
+        &c,
+        first,
+        "e.relationship = 'variant_of' AND $1 IN (e.source_id, e.target_id)",
+    )
+    .await;
+    let before = image(&pool).await;
+    assert_eq!(
+        publish_outcomes(&pool, &c, c.alice, first).await,
+        answer("refused_sealed_edge", "refused_sealed_edge")
+    );
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+
+    // Alice only writes in the team that owns the second generation.
+    let (first, second) = lineages[1];
+    past_the_triggers(
+        &pool,
+        "UPDATE workflows SET owner_group_id = $1 WHERE id = $2",
+        c.team,
+        second,
+    )
+    .await;
+    let before = image(&pool).await;
+    assert_eq!(
+        publish_outcomes(&pool, &c, c.alice, first).await,
+        answer("refused_generation_behind", "refused_row_not_admin")
+    );
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+}
+
+/// A step the caller cannot read does not hold the workflow back. It stays, it
+/// is named nowhere, and both the preview and the act say that something was
+/// left out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_the_publisher_cannot_read_stays_unnamed(pool: PgPool) {
+    let c = cast(&pool, "wfn").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfn-hidden-step", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    let (hidden, readable) = plan.split_first().expect("a plan");
+    let (_, other) = fixture::seed_agent_with_group(&pool, "wfn-other").await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(hidden)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("another group's step");
+    let preview = publicize(&pool, &c.s, c.alice, readable, &[wf], true)
+        .await
+        .expect("preview");
+    let next = preview["next_step"].as_str().expect("next step");
+    assert!(next.contains("that you cannot read are left out"), "{next}");
+    let done = publicize(&pool, &c.s, c.alice, readable, &[wf], false)
+        .await
+        .expect("publish");
+    for said in [&preview["plan"]["effects"], &done] {
+        assert_eq!(outcome_of(said, wf), "publicized", "{said}");
+        assert_eq!(said["unreadable_parts_left_out"], true, "{said}");
+    }
+    for said in [&preview, &done] {
+        assert!(!said.to_string().contains(&hidden.to_string()), "{said}");
+    }
+    assert_eq!(
+        tenancy(&pool, "claims", *hidden).await,
+        ("group".to_string(), other)
+    );
+}
+
+/// The id of a generation the caller cannot read answers as an id that is not
+/// there, though the caller reads another generation of the lineage: that one
+/// is neither named nor published.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unreadable_generations_id_reaches_no_other_generation(pool: PgPool) {
+    let c = cast(&pool, "wfg").await;
+    let name = "wfg-by-id";
+    let hers = ingest(&pool, &c.s, c.alice, c.home, name, 0).await;
+    let hidden = ingest(&pool, &c.s, c.alice, c.home, name, 1).await;
+    let plan = plan_claims(&pool, &[hers, hidden], false).await;
+    publicize(&pool, &c.s, c.alice, &plan, &[], false)
+        .await
+        .expect("the claims");
+    let (_, other) = fixture::seed_agent_with_group(&pool, "wfg-other").await;
+    past_the_triggers(
+        &pool,
+        "UPDATE workflows SET owner_group_id = $1 WHERE id = $2",
+        other,
+        hidden,
+    )
+    .await;
+    let before = image(&pool).await;
+    assert_eq!(
+        publish_outcomes(&pool, &c, c.alice, hidden).await,
+        vec![(None, "not_found".to_string())]
+    );
+    for dry_run in [true, false] {
+        let err = publicize(&pool, &c.s, c.alice, &[], &[hidden], dry_run)
+            .await
+            .expect_err("not hers to name");
+        assert!(err.message.contains("not found"), "{err:?}");
+        assert!(!err.message.contains(&hers.to_string()), "{err:?}");
+    }
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+}
+
+/// A link of the workflow that a group it does not come from owns, declared or
+/// not, stays that group's, and the preview lists it as kept.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_another_group_owns_is_not_published_with_the_workflow(pool: PgPool) {
+    let c = cast(&pool, "wfk").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfk-link", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    publicize(&pool, &c.s, c.alice, &plan, &[], false)
+        .await
+        .expect("the claims");
+    let link: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'executes'",
+    )
+    .bind(wf)
+    .bind(plan[0])
+    .fetch_one(&pool)
+    .await
+    .expect("a link to a step");
+    past_the_triggers(
+        &pool,
+        "UPDATE edges SET owner_group_id = $1 WHERE id = $2",
+        c.team,
+        link,
+    )
+    .await;
+    let preview = publicize(&pool, &c.s, c.alice, &[], &[wf], true)
+        .await
+        .expect("preview");
+    let listed = |list: &str| {
+        let list = preview["plan"]["effects"][list].as_array();
+        list.expect("a list")
+            .iter()
+            .any(|e| e["edge_id"] == link.to_string())
+    };
+    assert!(
+        listed("edges_kept") && !listed("edges_widened"),
+        "{preview}"
+    );
+    publicize(&pool, &c.s, c.alice, &[], &[wf], false)
+        .await
+        .expect("publish");
+    assert_eq!(tenancy(&pool, "workflows", wf).await.0, "public");
+    assert_eq!(
+        tenancy(&pool, "edges", link).await,
+        ("group".to_string(), c.team)
+    );
+}
+
+/// The reports of others are counted for the caller who reads them, by the
+/// query itself: on a connection that row security does not filter, a stranger
+/// is told of none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reports_are_named_only_to_who_reads_them(pool: PgPool) {
+    let c = cast(&pool, "wfv").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfv-reports", 0).await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let report = outcome_report(&mut conn, wf, Some(c.bob), false).await;
+    let moved = {
+        let v = viewer(&pool, c.alice).await;
+        let mut hers = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let plan = plan_claims(&pool, &[wf], false).await;
+        publicize(&pool, &c.s, c.alice, &plan, &[], false)
+            .await
+            .expect("the claims");
+        sqlx::query("BEGIN")
+            .execute(&mut *hers)
+            .await
+            .expect("begin");
+        let rows = WorkflowRepository::publicize_rows_conn(&mut hers, &[wf], "row")
+            .await
+            .expect("moved");
+        sqlx::query("ROLLBACK")
+            .execute(&mut *hers)
+            .await
+            .expect("rollback");
+        rows
+    };
+    assert!(moved[0].moved() && moved[0].records_moved == 1, "{moved:?}");
+    assert_eq!(
+        tenancy(&pool, "workflow_outcome_reports", report).await,
+        ("group".to_string(), c.home),
+        "PRECONDITION: the report is the group's"
+    );
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "wfv-stranger").await;
+    for (agent, count) in [(c.alice, 1), (stranger, 0)] {
+        let mut rows = moved.clone();
+        let v = viewer(&pool, agent).await;
+        WorkflowRepository::name_reports_by_others(&mut conn, &v, &mut rows)
+            .await
+            .expect("the reports");
+        assert_eq!(rows[0].reports_by_others, count, "{rows:?}");
+        assert_eq!(rows[0].reports_by_others_named.len() as i64, count);
+    }
+}
+
+/// More reports by others than an answer names: all are counted, 100 named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_long_list_of_reports_is_counted_whole_and_named_in_part(pool: PgPool) {
+    let c = cast(&pool, "wfm").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfm-reports", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    {
+        let mut conn = pool.acquire().await.expect("conn");
+        for _ in 0..101 {
+            outcome_report(&mut conn, wf, Some(c.bob), false).await;
+        }
+    }
+    let shared = share_workflow(&pool, &c.s, c.alice, wf, c.team, true)
+        .await
+        .expect("a share's preview");
+    let published = publicize(&pool, &c.s, c.alice, &plan, &[wf], true)
+        .await
+        .expect("a publish's preview");
+    for said in [shared, published] {
+        let row = &said["plan"]["effects"]["workflows"][0];
+        assert_eq!(row["reports_by_others"], 101);
+        let named = row["reports_by_others_named"].as_array().map(Vec::len);
+        assert_eq!(named, Some(100));
+    }
+}
+
+/// `workflow_ids` takes at most 500 ids, and more are refused before any is
+/// looked up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn more_than_500_workflow_ids_are_refused(pool: PgPool) {
+    let c = cast(&pool, "wfx").await;
+    let ids: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
+    let err = publicize(&pool, &c.s, c.alice, &[], &ids, true)
+        .await
+        .expect_err("too many");
+    assert!(err.message.contains("at most 500 UUIDs"), "{err:?}");
+    let err = publicize(&pool, &c.s, c.alice, &[], &ids[..500], true)
+        .await
+        .expect_err("none of them exists");
+    assert!(err.message.contains("not found"), "{err:?}");
+}
+
+/// A plan edit holds the row, then takes the claims. A publicize that starts
+/// meanwhile waits for the row before it holds any claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_waits_for_the_row_before_it_holds_a_claim(pool: PgPool) {
+    let c = cast(&pool, "wfw").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfw-order", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    let mut edit = pool.begin().await.expect("edit");
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+        .bind(wf)
+        .execute(&mut *edit)
+        .await
+        .expect("the row");
+    let named = [wf];
+    let publishing = publicize(&pool, &c.s, c.alice, &plan, &named, false);
+    tokio::pin!(publishing);
+    until_it_waits(&pool, &mut publishing).await;
+    sqlx::query("SELECT id FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
+        .bind(&plan)
+        .execute(&mut *edit)
+        .await
+        .expect("no claim is held by the waiting call");
+    edit.rollback().await.expect("rollback");
+    let done = publishing.await.expect("then it goes on");
     assert_eq!(outcome_of(&done, wf), "publicized", "{done}");
 }

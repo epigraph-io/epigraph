@@ -848,6 +848,96 @@ async fn a_plan_that_restores_a_rejected_link_says_so(pool: PgPool) {
     }
 }
 
+/// A rejected link the caller cannot read is not in the answer, and no audit
+/// row tells of it. The lookup itself leaves it out: row security, which does
+/// not filter the connection asked last, is not the only guard.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rejected_link_the_caller_cannot_read_is_not_named(pool: PgPool) {
+    let c = cast(pool).await;
+    let steps = ["The first step", "The second step"];
+    let (first, second) = (c.claim(steps[0]).await, c.claim(steps[1]).await);
+    let viewer = Viewer::resolve(&c.pool, c.writer).await.expect("viewer");
+    let (stranger, elsewhere) = fixture::seed_agent_with_group(&c.pool, "m482-stranger").await;
+    let rejected: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', 'contradicts', 'candidate') RETURNING id",
+    )
+    .bind(first)
+    .bind(second)
+    .fetch_one(&c.pool)
+    .await
+    .expect("staged");
+    let mut tx = c.pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica");
+    sqlx::query(
+        "UPDATE edges SET candidate_state = 'rejected', candidate_decided_by = $2, \
+                          candidate_reason = 'a test', valid_to = now(), \
+                          visibility = 'group', owner_group_id = $3 WHERE id = $1",
+    )
+    .bind(rejected)
+    .bind(stranger)
+    .bind(elsewhere)
+    .execute(&mut *tx)
+    .await
+    .expect("rejected elsewhere");
+    tx.commit().await.expect("commit");
+
+    let answer = tools::workflow_ingest::ingest_workflow(
+        &c.server,
+        &viewer,
+        IngestWorkflowParams {
+            extraction: cross_reference(extraction(&steps, 1), 0, 1, "contradicts"),
+            tenancy: None,
+            embed: None,
+            force_new: None,
+        },
+        Some(&token(c.writer)),
+    )
+    .await
+    .expect("the plan");
+    let answer = common::first_text(&answer);
+    assert_eq!(answer.get("restores_rejected_links"), None, "{answer}");
+    assert!(
+        !answer.to_string().contains(&rejected.to_string()),
+        "{answer}"
+    );
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events \
+          WHERE event_type = 'workflows.rejected_link_restated'",
+    )
+    .fetch_one(&c.pool)
+    .await
+    .expect("the record");
+    assert_eq!(recorded, 0);
+
+    let live: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'contradicts' AND candidate_state = 'committed'",
+    )
+    .bind(first)
+    .bind(second)
+    .fetch_one(&c.pool)
+    .await
+    .expect("the live link");
+    let theirs = Viewer::resolve(&c.pool, stranger).await.expect("viewer");
+    let mut unfiltered = c.pool.acquire().await.expect("conn");
+    for (reader, seen) in [(&viewer, vec![]), (&theirs, vec![rejected])] {
+        let found = epigraph_db::CandidateStateRepository::rejected_beside(
+            &mut unfiltered,
+            reader,
+            &[live],
+        )
+        .await
+        .expect("the lookup");
+        let found: Vec<Uuid> = found.iter().map(|l| l.rejected_edge_id).collect();
+        assert_eq!(found, seen);
+    }
+}
+
 /// An admin's new generation states an alternative and a succession between two
 /// of the team's reused steps: each link is the team's. The next generation
 /// states the alternative the other way round and finds the same link; the

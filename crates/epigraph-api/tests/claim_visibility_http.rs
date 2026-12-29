@@ -1238,6 +1238,14 @@ async fn publish_a_workflow_over_http_only_by_naming_it(pool: PgPool) {
     let path = "/api/v1/claims/publicize";
     let post = |body: serde_json::Value| send(addr, reqwest::Method::POST, path, alice, body);
 
+    let many: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
+    let (status, body) = post(json!({"workflow_ids": many, "reason": "too many"})).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("at most 500 workflow ids"),
+        "{body}"
+    );
+
     let (status, body) =
         post(json!({"workflow_ids": [wf], "dry_run": false, "reason": "too early"})).await;
     assert_eq!(status, 409, "{body}");
