@@ -5,7 +5,9 @@
 --
 -- ORDER: roll the binaries back first (a share, a take-back and a privatization batch
 -- call them), then this, BEFORE 544-undo.sql, 524-undo.sql,
--- 516-undo.sql, 482-undo.sql and 479-undo.sql.
+-- 516-undo.sql, 482-undo.sql and 479-undo.sql. 546 is applied in the same run as 545: it
+-- holds the rule for the links of a claim's experiments, results and analyses, and
+-- 546-undo.sql takes that rule away. This file does not need it undone first.
 --
 -- WHAT IT LEAVES: every row, and 545's `_sqlx_migrations` row (re-introducing the rule
 -- is a NEW migration). While 544 stands, an act and a link writer can then end in a
