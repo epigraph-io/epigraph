@@ -283,7 +283,7 @@ async fn a_consolidation_waits_for_a_linked_claim_before_it_holds_a_source(pool:
         .expect("hold");
     let moved = tokio::spawn(retired.move_links(pool.clone()));
     until_waiting(&pool, 1).await;
-    let source_is_free = hold(&mut merge, "claims", &[source], "FOR KEY SHARE NOWAIT").await;
+    let source_is_free = hold(&mut merge, "claims", &[source], "FOR UPDATE NOWAIT").await;
     merge.rollback().await.expect("release");
     moved.await.expect("join").expect("the move goes through");
     assert_eq!(source_is_free, Ok(()));
@@ -306,23 +306,16 @@ async fn one_transaction_waits_for_a_linked_claim_before_it_retires(pool: PgPool
         hold(&mut merge, "claims", &[low], "FOR UPDATE")
             .await
             .expect("hold");
-        let (task_pool, agent, actor) = (pool.clone(), w.agent, w.actor());
-        let act = tokio::spawn(async move {
-            let next = format!("in place of {retired}");
-            if what == "supersession" {
-                let (old, truth) = (ClaimId::from_uuid(retired), TruthValue::clamped(0.8));
-                ClaimRepository::supersede(&task_pool, old, &next, truth, "wording", actor)
-                    .await
-                    .map(|_| ())
-            } else {
-                let (sources, mode) = ([retired, second], ConsolidateMode::Merge);
-                ClaimRepository::consolidate(&task_pool, &sources, &next, 0.6, mode, "one", agent)
-                    .await
-                    .map(|_| ())
-            }
-        });
+        let act = tokio::spawn(one_transaction(
+            pool.clone(),
+            what,
+            [retired, second],
+            format!("in place of {retired}"),
+            w.actor(),
+            w.agent,
+        ));
         until_waiting(&pool, 1).await;
-        if let Err(e) = hold(&mut merge, "claims", &[retired], "FOR KEY SHARE NOWAIT").await {
+        if let Err(e) = hold(&mut merge, "claims", &[retired], "FOR UPDATE NOWAIT").await {
             wrong.push(format!("{what}: {e}"));
         }
         merge.rollback().await.expect("release");
@@ -659,5 +652,66 @@ async fn a_supersession_whose_wait_runs_out_moves_nothing(pool: PgPool) {
             .await
             .expect("the move goes through");
         assert_eq!(links_on(&pool, old).await, 0, "{which}");
+    }
+}
+
+/// An act that retires and moves the links in one transaction waits for the lock on its
+/// content before it holds a claim, as every writer of a claim takes the two. Mutation:
+/// `supersede_conn` or `consolidate_conn` without `lock_claim_any_visibility`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_transaction_waits_for_its_content_before_it_holds_a_claim(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let mut wrong = Vec::new();
+    for what in ["supersession", "consolidation"] {
+        let (far, retired, second) = (
+            w.claim(id(1)).await,
+            w.claim(id(5)).await,
+            w.claim(id(6)).await,
+        );
+        w.link(Uuid::new_v4(), far, retired).await;
+        let next = format!("in place of {retired}");
+        let mut writer = pool.begin().await.expect("begin");
+        let hash = epigraph_crypto::ContentHasher::hash(next.as_bytes());
+        ClaimRepository::lock_claim_any_visibility(&mut writer, hash.as_slice(), w.agent)
+            .await
+            .expect("a writer of the same content");
+        let act = tokio::spawn(one_transaction(
+            pool.clone(),
+            what,
+            [retired, second],
+            next,
+            w.actor(),
+            w.agent,
+        ));
+        until_waiting(&pool, 1).await;
+        let rows = [far, retired, second];
+        if let Err(e) = hold(&mut writer, "claims", &rows, "FOR UPDATE NOWAIT").await {
+            wrong.push(format!("{what}: {e}"));
+        }
+        writer.rollback().await.expect("release");
+        act.await.expect("join").expect("the act goes through");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The one-transaction form that `what` names: the act and the move of the links.
+async fn one_transaction(
+    pool: PgPool,
+    what: &'static str,
+    sources: [Uuid; 2],
+    next: String,
+    actor: SupersedeActor,
+    agent: Uuid,
+) -> Result<(), DbError> {
+    if what == "supersession" {
+        let (old, truth) = (ClaimId::from_uuid(sources[0]), TruthValue::clamped(0.8));
+        ClaimRepository::supersede(&pool, old, &next, truth, "wording", actor)
+            .await
+            .map(|_| ())
+    } else {
+        let mode = ConsolidateMode::Merge;
+        ClaimRepository::consolidate(&pool, &sources, &next, 0.6, mode, "one", agent)
+            .await
+            .map(|_| ())
     }
 }
