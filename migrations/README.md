@@ -8631,10 +8631,13 @@ the commit that closes it. No block is open.
   replay work as before 555. **Validated on throwaway databases only.**
 - **564**: `blanked_resolution_labels` (wave F1, item 239). A seal that blanks a resolution (471's
   `epigraph_resolution_scrub()`) blanks its labels with its content and properties, as the labels of
-  the sealed claim itself go. Re-stated from 471 (md5-guarded, 55000), delta one column in one UPDATE.
+  the sealed claim itself go, except the server's own two: `resolution` and `telemetry` are what it
+  keeps, so the marker body stays out of embeddings (so of recall by meaning) and decomposition.
+  Re-stated from 471 (md5-guarded, 55000), delta one column in one UPDATE.
   A resolution with ciphertext of its own is still left to its own seal. No row changes: one that was
   blanked before keeps the labels it has. Pinned by
   `epigraph-service/tests/resolutions_are_claims.rs` (`a_seal_takes_the_labels_of_the_resolutions_it_blanks`,
+  `a_blanked_resolution_is_not_embedded_decomposed_or_recalled`,
   `the_564_undo_restores_471s_body_and_564_re_applies`). **Deploy order:** after 471, none against the
   binaries. Undo: `docs/runbooks/564-undo.sql` (md5-guarded, idempotent), BEFORE `471-undo.sql`, which
   drops the function. **Validated on throwaway databases only.**

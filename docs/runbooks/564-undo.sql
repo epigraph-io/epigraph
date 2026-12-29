@@ -24,7 +24,7 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_scrub FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_resolution_scrub()');
     IF v_scrub IS NULL
-       OR v_scrub NOT IN ('6626a310553116311191d15d80954910', '1f23bc543e4a2919f63ddae7f86054d6') THEN
+       OR v_scrub NOT IN ('3384bbc3e2c4fea2b692a3058abab982', '1f23bc543e4a2919f63ddae7f86054d6') THEN
         RAISE EXCEPTION '564-undo: epigraph_resolution_scrub (prosrc md5 %) is neither 564''s '
                         'body nor the one 564 replaced: 471 was undone already, or a later '
                         'migration re-stated it and is undone first. Nothing was changed',

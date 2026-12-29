@@ -3063,9 +3063,13 @@ async fn labels(w: &World, claim: Uuid) -> Vec<String> {
         .expect("labels")
 }
 
-/// A resolution blanked by a seal keeps no label, at either level (564). One
-/// about another claim keeps its own, and so does one with ciphertext of its
-/// own, which this act does not write.
+/// What a blanked resolution keeps of its labels: the two the server sets.
+const SERVER_LABELS: [&str; 2] = ["resolution", "telemetry"];
+
+/// A resolution blanked by a seal keeps the server's two labels and no other, at
+/// either level (564), also when it had lost one of them. One about another claim
+/// keeps its own, and so does one with ciphertext of its own, which this act does
+/// not write.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seal_takes_the_labels_of_the_resolutions_it_blanks(pool: PgPool) {
     let w = world(pool).await;
@@ -3074,9 +3078,14 @@ async fn a_seal_takes_the_labels_of_the_resolutions_it_blanks(pool: PgPool) {
     let (other, [own, about_own]) = labelled(&w).await;
     let whole = labels(&w, kept[0]).await;
     assert_eq!(whole.len(), 3, "CALIBRATION: {whole:?}");
+    sqlx::query("UPDATE claims SET labels = '{A WORD}' WHERE id = $1")
+        .bind(taken[1])
+        .execute(&w.pool)
+        .await
+        .expect("relabel");
     w.seal(claim, w.team).await;
     for r in taken {
-        assert_eq!(labels(&w, r).await, Vec::<String>::new());
+        assert_eq!(labels(&w, r).await, SERVER_LABELS);
     }
     for r in kept {
         assert_eq!(labels(&w, r).await, whole, "another claim's stay");
@@ -3084,7 +3093,67 @@ async fn a_seal_takes_the_labels_of_the_resolutions_it_blanks(pool: PgPool) {
     w.seal(own, w.team).await;
     w.seal(other, w.team).await;
     assert_eq!(labels(&w, own).await, whole, "sealed for itself");
-    assert_eq!(labels(&w, about_own).await, Vec::<String>::new());
+    assert_eq!(labels(&w, about_own).await, SERVER_LABELS);
+}
+
+/// A blanked resolution is no text to work on: no embedding job is queued for
+/// it, the embedding backfill and the decomposition queue pass it by, and recall
+/// does not return it for a question that is near everything that has a vector.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_blanked_resolution_is_not_embedded_decomposed_or_recalled(pool: PgPool) {
+    use epigraph_db::ClaimRepository;
+
+    let w = world(pool).await;
+    let open = w.private(w.team, "an open claim that is not sealed").await;
+    let (claim, taken) = labelled(&w).await;
+    w.seal(claim, w.team).await;
+
+    let queued: Vec<String> = sqlx::query_scalar(
+        "SELECT payload::text FROM jobs WHERE job_type = 'embedding_generation'",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .expect("jobs");
+    let queued = |id: Uuid| queued.iter().any(|p| p.contains(&id.to_string()));
+    let (_scoped, all) = fixture::bypass(&w.pool).await;
+    let owed = ClaimRepository::find_claims_needing_embeddings(&w.pool, &all, &[], 1000)
+        .await
+        .expect("the backfill's list");
+    let alice = w.viewer(w.alice).await;
+    let whole: Vec<Uuid> = ClaimRepository::list_undecomposed(&w.pool, &alice, 1000, 0)
+        .await
+        .expect("the decomposition queue")
+        .into_iter()
+        .map(|c| c.id.as_uuid())
+        .collect();
+    let vector = format!("[{}]", vec!["0.1"; 1536].join(","));
+    for (id, text) in &owed {
+        ClaimRepository::store_backfilled_embedding(&w.pool, &all, *id, text, &vector)
+            .await
+            .expect("embed what is owed");
+    }
+    let found: Vec<Uuid> = ClaimRepository::search_hybrid_scoped(
+        &w.pool, &alice, &vector, "heron", 1000, 60, 1000, None, None,
+    )
+    .await
+    .expect("recall")
+    .into_iter()
+    .map(|h| h.claim_id)
+    .collect();
+
+    assert!(
+        queued(open)
+            && owed.iter().any(|(id, _)| *id == open)
+            && whole.contains(&open)
+            && found.contains(&open),
+        "CALIBRATION: an open claim is in all four"
+    );
+    for r in taken {
+        assert!(!queued(r), "no embedding job");
+        assert!(!owed.iter().any(|(id, _)| *id == r), "not owed a vector");
+        assert!(!whole.contains(&r), "not to be decomposed");
+        assert!(!found.contains(&r), "not recalled");
+    }
 }
 
 /// 564's undo restores 471's body, under which the labels stay, and refuses

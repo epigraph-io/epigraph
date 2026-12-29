@@ -1,4 +1,4 @@
--- 564: a seal that blanks a resolution blanks its labels too (wave F1, item 239).
+-- 564: a resolution that a seal blanks keeps only the server's two labels (wave F1, item 239).
 --
 -- ===================================================================
 -- 1. THE RULE
@@ -7,9 +7,16 @@
 -- When a claim is sealed, `epigraph_resolution_scrub()` (471) blanks every
 -- resolution about it that has no ciphertext of its own: content, digest,
 -- signature, vectors, properties, versions, evidence and traces. The labels of
--- the resolution stayed. They now go as well, as the labels of the sealed claim
--- itself do. Nothing keeps a copy: a blanked resolution is not brought back by
--- an unseal, and neither are its labels.
+-- the resolution stayed. Of those, the ones its author or anyone else set now go
+-- as well, as the labels of the sealed claim itself do. Nothing keeps a copy: a
+-- blanked resolution is not brought back by an unseal, and neither are they.
+--
+-- `resolution` and `telemetry` stay. The server sets both on every resolution, so
+-- they say nothing of its text, and `telemetry` is what keeps a claim out of the
+-- embedding queue, and so of recall by meaning, and out of the decomposition
+-- queue: without it the body `[sealed:x...]` would be embedded. They are written
+-- whatever the row had, so a blanked resolution that had lost one is kept out as
+-- well.
 --
 -- ===================================================================
 -- 2. NOT CHANGED HERE
@@ -49,7 +56,7 @@ BEGIN
     END IF;
 END $$;
 
--- 471's body; delta = `labels` in the UPDATE of `claims`.
+-- 471's body; delta = `labels` in the UPDATE of `claims` (section 1).
 CREATE OR REPLACE FUNCTION public.epigraph_resolution_scrub() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -111,7 +118,7 @@ BEGIN
            content_hash = sha256(convert_to('[sealed:x' || replace(c.id::text, '-', '') || ']',
                                             'UTF8')),
            signature = NULL, signer_id = NULL, embedding = NULL, embedding_3072 = NULL,
-           labels = '{}', properties = '{}'
+           labels = '{resolution,telemetry}', properties = '{}'
      WHERE c.id = ANY (v_mine);
     -- After the claim rows are locked: whoever writes a vector holds its claim,
     -- so one under way has committed by now and is seen here.
