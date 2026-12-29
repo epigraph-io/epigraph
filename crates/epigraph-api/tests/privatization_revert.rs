@@ -2465,6 +2465,75 @@ async fn plans_in_turn_on_one_claim_give_a_third_groups_undeclared_link_back(poo
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An operator's command locks its claims, then `edges` against writers, then the links
+/// it moves. A plan's job beside it takes those in the same order, so one waits for the
+/// other and neither is ended: where the command is about the claim at a link's other
+/// end, and where it is about the plan's own claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_beside_a_command_that_locks_the_links_table_waits_its_turn(pool: PgPool) {
+    const NO_WRITERS: &str = "LOCK TABLE edges IN SHARE ROW EXCLUSIVE MODE";
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let world = team_beside(&pool, &team).await;
+    let third = fx::World::seed(&pool).await.target_group;
+    for reverting in [false, true] {
+        for on_the_plans_claim in [false, true] {
+            let claim = published_claim(&pool, &team, "moves").await;
+            let far = published_claim(&pool, &team, "stays").await;
+            let links = undeclared_links(&pool, team.actor, claim, far, (third, None)).await;
+            let mut ids: Vec<Uuid> = links.iter().map(|l| l.1).collect();
+            ids.sort();
+            let plan = match reverting {
+                true => Some(hold(&pool, &scoped, &world, claim).await),
+                false => None,
+            };
+            let about = if on_the_plans_claim { claim } else { far };
+            let mut command = pool.begin().await.expect("begin");
+            sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+                .bind(about)
+                .execute(&mut *command)
+                .await
+                .expect("the command's claim");
+            if !on_the_plans_claim {
+                sqlx::query(NO_WRITERS)
+                    .execute(&mut *command)
+                    .await
+                    .expect("no writer of links beside the command");
+            }
+            let job = async {
+                match plan {
+                    Some(plan) => {
+                        fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+                    }
+                    None => {
+                        hold(&pool, &scoped, &world, claim).await;
+                    }
+                }
+            };
+            let rest = async {
+                // The job waits for the plan's claim, or for `edges`.
+                waiting(&pool, 1).await;
+                if on_the_plans_claim {
+                    sqlx::query(NO_WRITERS)
+                        .execute(&mut *command)
+                        .await
+                        .expect("no writer of links beside the command");
+                }
+                sqlx::query("SELECT id FROM edges WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+                    .bind(&ids)
+                    .execute(&mut *command)
+                    .await
+                    .expect("the command's links");
+                command.commit().await.expect("the command ends");
+            };
+            tokio::join!(rest, job);
+            let now = fx::tenancy(&pool, claim).await.0;
+            let want = if reverting { "public" } else { "group" };
+            assert_eq!(now, want, "about the plan's claim: {on_the_plans_claim}");
+        }
+    }
+}
+
 /// An apply moves only the rows that still stand where the preview froze them,
 /// so the pre-image of every row it moved is where the row came from. Whether a
 /// revert may still use that pre-image is a second question, which

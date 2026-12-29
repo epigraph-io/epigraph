@@ -3551,8 +3551,8 @@ impl PrivatizationRepository {
     /// # Lock, then classify, then write
     ///
     /// The plans that execute the claims are locked first, then the claims
-    /// ([`Self::lock_public_plans_of_claims_conn`]). Separate statements on
-    /// purpose. The classification must see the rows as
+    /// ([`Self::lock_public_plans_of_claims_conn`]), then `edges` for the writes to
+    /// come, then links. Separate statements on purpose. The classification must see the rows as
     /// they stand once every one of them is locked, and under READ COMMITTED a
     /// statement's snapshot is taken when it starts: classifying in the
     /// locking statement itself would judge rows by a snapshot older than the
@@ -3593,6 +3593,7 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
 
+        super::plan_kept_link::lock_edges_for_writes_conn(conn).await?;
         let mut out = PlanItemMoves {
             links: Self::plan_links_conn(conn, plan_id, claim_ids).await?,
             kept: PlanKeptLink::record(conn, claim_ids).await?,
@@ -4796,8 +4797,8 @@ impl PrivatizationRepository {
     ///
     /// # Locks
     ///
-    /// The links first, in id order: a publish of a link's other end that is
-    /// under way is waited for, and then read. `FOR SHARE` is enough for that; a
+    /// The caller has locked the claims, then `edges`. Here the links, in id order: a
+    /// publish of a link's other end that is under way is waited for, and then read. `FOR SHARE` is enough for that; a
     /// stronger lock would wait for evidence written for a link this batch leaves,
     /// and one it moves is upgraded by that write (see the `plan_kept_link` module).
     /// (A transaction that publishes with several statements, a high link id first,

@@ -16,6 +16,9 @@
 //! the job does write is upgraded by that write, and only there is evidence waited
 //! for. (One batch runs at a time, `PrivatizationRepository::begin_batch_conn`, so no
 //! other batch shares these locks and waits to upgrade as well.)
+//!
+//! Before its first link the job takes the lock on `edges` that its writes need
+//! ([`lock_edges_for_writes_conn`]), and it takes that after its claims.
 
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -134,6 +137,23 @@ pub struct PlanKeptLink {
     pub first_end: Option<Uuid>,
     /// The second of them, when the ends name two.
     pub second_end: Option<Uuid>,
+}
+
+/// Before a plan's job locks a link: the lock on `edges` that writing one takes
+/// (`ROW EXCLUSIVE`, which every writer of links shares). The operator's commands lock
+/// their claims, then `edges` against writers, then links; without this the job would
+/// hold links and ask for `edges` only at its first write, and the two would wait for
+/// each other. Call it with the claims locked: earlier, it would be held while a claim
+/// that such a command has is waited for, and they would meet the other way round.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub(crate) async fn lock_edges_for_writes_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+    sqlx::query("LOCK TABLE public.edges IN ROW EXCLUSIVE MODE")
+        .execute(&mut *conn)
+        .await
+        .map(|_| ())
+        .map_err(|source| DbError::QueryFailed { source })
 }
 
 impl PlanKeptLink {
@@ -274,7 +294,7 @@ impl PlanKeptLink {
     /// Before a revert's first write: the recorded links at `entity_ids` (claims,
     /// with what follows them, or `workflows` rows) that stand as the job left
     /// them. Any other has been decided about since. Every private link there is
-    /// locked first, in id order.
+    /// locked first, in id order, after `edges` ([`lock_edges_for_writes_conn`]).
     ///
     /// # Errors
     /// `DbError::QueryFailed` on a failed query.
@@ -282,6 +302,7 @@ impl PlanKeptLink {
         conn: &mut PgConnection,
         entity_ids: &[Uuid],
     ) -> Result<Vec<Uuid>, DbError> {
+        lock_edges_for_writes_conn(conn).await?;
         let lock = format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the plan job's maintenance session.
             WITH {LINK}
