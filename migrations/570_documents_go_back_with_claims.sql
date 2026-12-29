@@ -78,6 +78,16 @@ END $$;
 -- ===================================================================
 -- A. WHICH ACT OPENED A DOCUMENT
 -- ===================================================================
+-- `share_settings` before `security_events`: a take-back reads them in that order.
+ALTER TABLE public.share_settings
+    ADD COLUMN paper_events_trusted_from timestamptz NOT NULL DEFAULT pg_catalog.now(),
+    ADD COLUMN paper_events_untrusted uuid[] NOT NULL DEFAULT ARRAY[]::uuid[];
+COMMENT ON COLUMN public.share_settings.paper_events_trusted_from IS
+    'Migration 570: paper.* audit rows dated before it take no document back.';
+COMMENT ON COLUMN public.share_settings.paper_events_untrusted IS
+    'Migration 570: the paper.* audit rows that were there before it with a later date; they '
+    'take no document back either.';
+
 CREATE POLICY security_events_paper_act_privileged ON public.security_events
     AS RESTRICTIVE FOR INSERT TO PUBLIC
     WITH CHECK (
@@ -87,14 +97,6 @@ CREATE POLICY security_events_paper_act_privileged ON public.security_events
 
 -- What was there before it. The policy's lock is held, so no row is being written now that
 -- this would miss.
-ALTER TABLE public.share_settings
-    ADD COLUMN paper_events_trusted_from timestamptz NOT NULL DEFAULT pg_catalog.now(),
-    ADD COLUMN paper_events_untrusted uuid[] NOT NULL DEFAULT ARRAY[]::uuid[];
-COMMENT ON COLUMN public.share_settings.paper_events_trusted_from IS
-    'Migration 570: paper.* audit rows dated before it take no document back.';
-COMMENT ON COLUMN public.share_settings.paper_events_untrusted IS
-    'Migration 570: the paper.* audit rows that were there before it with a later date; they '
-    'take no document back either.';
 UPDATE public.share_settings SET paper_events_untrusted = ARRAY(
     SELECT s.id FROM public.security_events s
      WHERE s.event_type IN ('paper.widened', 'paper.narrowed')
