@@ -46,7 +46,9 @@
 //!   [`EVENT_RETIRED`] row with outcome [`OUTCOME_OBSOLETE`] instead, which
 //!   closes it ([`CascadeState::Obsolete`]).
 //! * The belief re-derivation that follows is best-effort (per claim) and
-//!   writes its own [`EVENT_BELIEF`] row naming the applied row.
+//!   writes its own [`EVENT_BELIEF`] row naming the applied row. After a
+//!   supersession, one that reports an error is replayed
+//!   ([`audit::BELIEF_STEP_FAILED`]).
 //!
 //! # What the CALLER is told
 //!
@@ -673,7 +675,8 @@ pub async fn retirement_for_caller(
     out
 }
 
-/// The `details.reason_code` of every [`EVENT_FAILED`] row.
+/// The `details.reason_code` of an [`EVENT_FAILED`] row whose repair rolled
+/// back. The other one is [`audit::BELIEF_STEP_FAILED`].
 pub const FAILED_REASON_CODE: &str = "repair_failed";
 
 /// The `epigraph_db::CALLER_REFUSAL_CODES` entry the database's message in
@@ -915,6 +918,46 @@ macro_rules! repair_with_audit {
     }};
 }
 
+/// After an applied supersession whose belief step reported errors: write the
+/// [`EVENT_FAILED`] row that keeps the cascade pending, so a replay runs it
+/// again, and say so on `status`, which stays applied (the edges did move).
+/// The errors themselves are in the belief rows and the server log.
+///
+/// The row is written after the applied row it must outlive
+/// (`audit::pending_replays` reads the two by time).
+async fn keep_belief_step_pending(
+    admin: &mut sqlx::PgConnection,
+    trigger: &CascadeTrigger,
+    applied_event_id: Uuid,
+    report: &CascadeReport,
+    status: &mut CascadeStatus,
+) {
+    if report.errors.is_empty() {
+        return;
+    }
+    let reason = "the edges moved, but the belief step after it did not finish";
+    let mut details = trigger.audit_details();
+    details["outcome"] = serde_json::json!("failed");
+    details["reason_code"] = serde_json::json!(audit::BELIEF_STEP_FAILED);
+    details["reason"] = serde_json::json!(format!("{reason}; the detail is in the server log"));
+    details["applied_event_id"] = serde_json::json!(applied_event_id);
+    status.reason = Some(
+        match audit::record(&mut *admin, EVENT_FAILED, trigger.agent_id, false, &details).await {
+            Ok(_) => format!("{reason}; it is replayable"),
+            Err(e) => {
+                tracing::error!(
+                    target: "tenancy.admin_cascade",
+                    cause = trigger.cause.as_str(),
+                    subject = %trigger.subject_id,
+                    error = %e,
+                    "the belief step failed and could not be recorded for a replay"
+                );
+                format!("{reason}, and that could not be recorded for a replay")
+            }
+        },
+    );
+}
+
 /// The belief audit row's id, or why it could not be written.
 type BeliefAudit = (Option<Uuid>, Option<String>);
 
@@ -1037,6 +1080,9 @@ fn applied(
 /// any owner, and a caller's viewer would hide other groups' rows from it.
 /// `caller` is the triggering caller's viewer; the returned status and report
 /// are filtered to it (see the module docs).
+///
+/// A belief step that reports an error leaves the cascade pending
+/// ([`keep_belief_step_pending`]).
 pub async fn apply_after_supersede(
     admin: &mut sqlx::PgConnection,
     admin_viewer: &Viewer,
@@ -1098,7 +1144,8 @@ pub async fn apply_after_supersede(
     let head = chain.last().copied().unwrap_or(new_id);
     let report = cascade_after_supersede(&mut *admin, admin_viewer, old_id, head).await;
     let belief = record_belief(admin, trigger, applied_id, &report).await;
-    let status = applied(applied_id, &touched, Some((&report, belief)));
+    let mut status = applied(applied_id, &touched, Some((&report, belief)));
+    keep_belief_step_pending(admin, trigger, applied_id, &report, &mut status).await;
     (status, report_for_caller(admin, caller, &report).await)
 }
 
@@ -2204,7 +2251,8 @@ pub struct ReplayReport {
     pub pending: usize,
     /// Cascades applied by this run.
     pub applied: usize,
-    /// Cascades whose repair failed again (still pending).
+    /// Cascades whose repair, or a supersession's belief step, failed again
+    /// (still pending).
     pub failed: usize,
     /// Widening acts this run repaired in part ([`CascadeState::Continued`]);
     /// the next run goes on. Not a failure of the run.
@@ -2314,9 +2362,20 @@ pub async fn replay_deferred(
         let subject = trigger.subject_id;
         let status = match (trigger.cause, trigger.object_id) {
             (CascadeCause::Supersede, Some(new_id)) => {
-                apply_after_supersede(admin, admin_viewer, admin_viewer, &trigger, subject, new_id)
-                    .await
-                    .0
+                let (mut status, belief) = apply_after_supersede(
+                    admin,
+                    admin_viewer,
+                    admin_viewer,
+                    &trigger,
+                    subject,
+                    new_id,
+                )
+                .await;
+                // Still pending, so not an applied one.
+                if !belief.errors.is_empty() {
+                    status.status = CascadeState::Failed;
+                }
+                status
             }
             (CascadeCause::Dedup, Some(canonical)) => {
                 apply_after_dedup(

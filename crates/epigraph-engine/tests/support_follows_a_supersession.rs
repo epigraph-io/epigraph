@@ -26,7 +26,8 @@ mod retracted;
 use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::{ClaimRepository, MassFunctionRepository, PgPool, SupersedeActor, SupersedeTool};
 use epigraph_engine::admin_cascade::{
-    apply_after_supersede, CascadeCause, CascadeState, CascadeStatus, CascadeTrigger,
+    apply_after_supersede, replay_deferred, CascadeCause, CascadeState, CascadeStatus,
+    CascadeTrigger,
 };
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, auto_wire_edge_if_epistemic, ensure_binary_frame,
@@ -932,6 +933,65 @@ async fn the_successor_is_folded_once_for_all_its_supporters(pool: PgPool) {
     assert_eq!(folds, 1);
     let want = 1.0 - (1.0 - PASSED_ON * OWN).powi(5) / 2.0;
     expect(&w, new, want, "five supporters").await;
+}
+
+/// The replay's view: how many it applied, how many failed, how many it holds
+/// back after two failures.
+async fn replay(w: &World) -> (usize, usize, usize) {
+    let mut conn = w.maint.acquire().await.expect("acquire maintenance");
+    let r = replay_deferred(&mut conn, &w.viewer, "test", 10, 2)
+        .await
+        .expect("replay");
+    (r.applied, r.failed, r.stuck.len())
+}
+
+/// A link that could not be counted leaves the cascade pending although its
+/// edges have moved: the replay counts it, and then has nothing left to do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replay_finishes_a_belief_step_that_failed(pool: PgPool) {
+    let w = world(pool).await;
+    install_block(&w).await;
+    for blocked_successor in [true, false] {
+        let (s, x, t) = (
+            believed(&w, "S").await,
+            bare(&w, "X").await,
+            bare(&w, "T").await,
+        );
+        supports(&w, s, x).await;
+        supports(&w, x, t).await;
+        let new = act(&w, x).await;
+        block(&w, if blocked_successor { new } else { t }, "insert").await;
+        let (status, report) = try_cascade(&w, x, new).await;
+        assert_eq!(status.status, CascadeState::Applied, "the edges moved");
+        assert!(!report.errors.is_empty(), "PREMISE: {report:?}");
+
+        exec(&w, "DELETE FROM test_block").await;
+        assert_eq!(replay(&w).await, (1, 0, 0), "{blocked_successor}");
+        expect(&w, new, X_SHOWS, "after the replay").await;
+        expect(&w, t, T_SHOWS, "after the replay").await;
+        assert_eq!(replay(&w).await, (0, 0, 0), "{blocked_successor}");
+    }
+}
+
+/// A belief step that fails every time is held back for an operator like any
+/// other cascade, not retried without end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_belief_step_that_keeps_failing_is_held_back(pool: PgPool) {
+    let w = world(pool).await;
+    install_block(&w).await;
+    let (s, x) = (believed(&w, "S").await, bare(&w, "X").await);
+    supports(&w, s, x).await;
+    let new = act(&w, x).await;
+    block(&w, new, "insert").await;
+    let (status, _) = try_cascade(&w, x, new).await;
+    assert!(
+        status
+            .reason
+            .is_some_and(|r| r.contains("replayable") && !r.contains("blocked")),
+        "the caller is told, without the error's text"
+    );
+    assert_eq!(replay(&w).await, (0, 1, 1), "the second failure");
+    assert_eq!(replay(&w).await, (0, 0, 1), "held back");
 }
 
 /// The successor held the same link already, and it counted nowhere: unwired,

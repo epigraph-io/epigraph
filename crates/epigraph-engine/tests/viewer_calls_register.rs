@@ -166,6 +166,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::regenerate_superseded_edge_factors_conn",
             "failed",
+            "keep_belief_step_pending",
             "record_belief",
         ],
     ),
