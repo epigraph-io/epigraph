@@ -1869,6 +1869,76 @@ async fn a_workflows_family_skips_a_retired_link(pool: PgPool) {
     assert_eq!(got, want_roots.into_iter().collect());
 }
 
+/// The root is the last claim reached over links in force: a retired link
+/// further up neither is followed nor keeps the claim below it from being one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflows_root_is_below_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for offset in STATES {
+        let agent = agent(&pool).await;
+        let top = seed_public_claim(&pool, agent, "top").await;
+        let parent = seed_public_claim(&pool, agent, "parent").await;
+        let variant = seed_public_claim(&pool, agent, "variant").await;
+        let between = seed_public_claim(&pool, agent, "between").await;
+        edge(&pool, variant, between, "variant_of", LIVE).await;
+        edge(&pool, between, parent, "variant_of", LIVE).await;
+        edge(&pool, parent, top, "variant_of", offset).await;
+        // Nearer than the root, over a link that is no longer in force.
+        let left = seed_public_claim(&pool, agent, "left").await;
+        edge(&pool, variant, left, "variant_of", RETIRED).await;
+        let root = WorkflowRepository::find_lineage_root(&pool, &viewer, variant)
+            .await
+            .expect("find_lineage_root");
+        let want = if offset == RETIRED { parent } else { top };
+        assert_eq!(root, want, "{offset:?}");
+    }
+}
+
+/// Both workflow searches show a parent only over a link in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_workflow_searches_show_no_parent_over_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for (n, offset) in STATES.into_iter().enumerate() {
+        let agent = agent(&pool).await;
+        let content = format!("parented workflow {n}");
+        let found = seed_public_claim(&pool, agent, &content).await;
+        let parent = seed_public_claim(&pool, agent, "a parent").await;
+        let mut vector = vec![0.0_f32; 1536];
+        vector[n] = 1.0;
+        let literal = format!(
+            "[{}]",
+            vector
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        sqlx::query(
+            "UPDATE claims SET labels = ARRAY['workflow'], embedding = $2::vector WHERE id = $1",
+        )
+        .bind(found)
+        .bind(literal)
+        .execute(&pool)
+        .await
+        .expect("make it a workflow");
+        edge(&pool, parent, found, "variant_of", offset).await;
+        let want = (offset != RETIRED).then(|| parent.to_string());
+        let by_text = WorkflowRepository::find_by_text(&pool, &viewer, &content, 0.0, 10)
+            .await
+            .expect("find_by_text");
+        let by_embedding = WorkflowRepository::find_by_embedding(&pool, &viewer, &vector, 0.0, 10)
+            .await
+            .expect("find_by_embedding");
+        for (search, rows) in [("text", by_text), ("embedding", by_embedding)] {
+            let row = rows
+                .iter()
+                .find(|r| r.claim_id == found)
+                .unwrap_or_else(|| panic!("{search} finds it"));
+            assert_eq!(row.parent_id, want, "{search} {offset:?}");
+        }
+    }
+}
+
 /// The option that includes retired links follows them and marks each: a link
 /// that a live edge gives as well stays unmarked, and without the option no
 /// mark is returned.
