@@ -1,5 +1,5 @@
--- 565: the matcher's links hold none of its words about a claim sealed before
--- (wave F1, item E-5).
+-- 565: take the matcher's words off the links of claims that are sealed when this
+-- file runs (wave F1, item E-5).
 --
 -- ===================================================================
 -- 1. WHAT THIS FILE DOES
@@ -30,8 +30,8 @@
 -- ===================================================================
 --
 -- ORDER: none against other migrations or the binaries. An older binary's seal
--- leaves the words on the links: run this file again after one. A second run
--- changes no row. It locks only the rows it changes. It refuses (55000, nothing
+-- leaves the words on the links: run this file again after one. It is safe to run
+-- again at any time. It locks only the rows it changes. It refuses (55000, nothing
 -- changed) a login that row security filters, which would miss rows in silence.
 -- Undo: `docs/runbooks/565-undo.sql` changes nothing, since nothing keeps the words.
 -- **Applied to throwaway databases only.**
