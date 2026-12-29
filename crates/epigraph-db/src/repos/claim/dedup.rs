@@ -603,6 +603,12 @@ impl ClaimRepository {
         let dup_uuid: Uuid = dup.into();
         let canon_uuid: Uuid = canonical.into();
         let mut tx = conn.begin().await?;
+        // The act has committed and its locks are gone: take them again in the one
+        // order, the duplicate's row with them, before it is read for the check.
+        crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+            &mut tx, dup_uuid, canon_uuid,
+        )
+        .await?;
         let recorded: Option<(Option<Uuid>, bool)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read verifies the act the mutation follows.
             SELECT supersedes, COALESCE(is_current, true) FROM claims WHERE id = $1 FOR UPDATE"#,

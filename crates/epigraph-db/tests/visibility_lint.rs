@@ -3269,6 +3269,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_claims_of_links_around_once_conn",
+        "WRITE-PATH LOCK (backlog wave e9): one round of `lock_claims_of_links_around_conn`. It \
+         returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "ends_of_links_conn",
+        "WRITE-PATH LOCK (backlog wave e9), private to `lock_claims_of_links_around_conn`: the \
+         ids at the ends of the links about to move, to see whether a round of its locks missed \
+         one. They are compared and dropped.",
+    ),
+    (
+        "edge.rs",
         "lock_claims_of_links_between_conn",
         "WRITE-PATH LOCK (backlog wave e9): the `FOR KEY SHARE` statement of \
          `lock_claims_of_links_conn` and `lock_claims_of_links_around_conn`. It returns nothing.",

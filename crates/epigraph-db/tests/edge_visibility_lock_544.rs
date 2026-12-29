@@ -922,6 +922,12 @@ async fn move_links(
         "mark" => ClaimRepository::mark_duplicate_with_repair_conn(&mut conn, dup, canonical)
             .await
             .map(|r| r.revert),
+        "act" => ClaimRepository::mark_duplicate_act_conn(&mut conn, dup, canonical)
+            .await
+            .map(|_| DedupRevert::default()),
+        "repair" => ClaimRepository::repair_marked_duplicate_conn(&mut conn, dup, canonical)
+            .await
+            .map(|r| r.revert),
         "unmark" => {
             ClaimRepository::unmark_duplicate_with_reversal_conn(&mut conn, &bypass, dup, record)
                 .await
@@ -1839,13 +1845,15 @@ async fn an_act_locks_the_plans_it_reads_and_no_other(pool: PgPool) {
 
 /// Marks of claims that are linked with each other, at once: each takes the claims in
 /// one id order, the retired one included, and none is ended by a deadlock. Mutation:
-/// lock the retired claim before the others.
+/// lock the retired claim before the others, in the act or in the repair.
 #[sqlx::test(migrations = "../../migrations")]
 async fn marks_of_linked_claims_at_once_do_not_deadlock(pool: PgPool) {
     const N: usize = 8;
     let p = person(&pool, "544-marks").await;
     let mut wrong = Vec::new();
-    for _ in 0..4 {
+    for round in 0..8 {
+        // The mark and its repair in one transaction, or the repair later in its own.
+        let what = if round % 2 == 0 { "mark" } else { "repair" };
         let (mut from, mut onto) = (Vec::new(), Vec::new());
         for _ in 0..N {
             from.push(an_end(&pool, &p, "public").await);
@@ -1858,22 +1866,98 @@ async fn marks_of_linked_claims_at_once_do_not_deadlock(pool: PgPool) {
                 }
             }
         }
+        if what == "repair" {
+            for (from, onto) in from.iter().zip(&onto) {
+                move_links(&pool, "act", *from, *onto, &DedupRevert::default())
+                    .await
+                    .expect("the act");
+            }
+        }
         let start = std::sync::Arc::new(tokio::sync::Barrier::new(N));
         let mut tasks = Vec::new();
         for (from, onto) in from.into_iter().zip(onto) {
             let (pool, start) = (pool.clone(), start.clone());
             tasks.push(tokio::spawn(async move {
                 start.wait().await;
-                move_links(&pool, "mark", from, onto, &DedupRevert::default()).await
+                move_links(&pool, what, from, onto, &DedupRevert::default())
+                    .await
+                    .map_err(|e| format!("{what}: {e}"))
             }));
         }
         for t in tasks {
             if let Err(e) = t.await.expect("join") {
-                wrong.push(e.to_string());
+                wrong.push(e);
             }
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// A link brought to the canonical while an un-mark waits for its locks: the un-mark
+/// takes the claim at its far end in its place in the id order, not after the
+/// duplicate, so a session that holds that claim and then asks for the duplicate does
+/// not end one of the two. Mutation: one round of the locks.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_un_mark_that_waited_locks_the_claims_of_the_new_links_in_order(pool: PgPool) {
+    let p = person(&pool, "544-grown").await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(an_end(&pool, &p, "public").await);
+    }
+    ids.sort_unstable();
+    let [far, onto, dup, other] = ids[..] else {
+        unreachable!()
+    };
+    let none = DedupRevert::default();
+    let record = move_links(&pool, "mark", dup, onto, &none)
+        .await
+        .expect("the mark");
+    edge(&pool, (other, "claim"), (far, "claim"), "supports").await;
+
+    // Holds up the un-mark, which wants the duplicate's row whole, and no mark.
+    let mut first = pool.acquire().await.expect("acquire").detach();
+    first.execute("BEGIN").await.expect("begin");
+    lock(&mut first, dup, "SHARE").await.expect("the duplicate");
+    let pid = backend(&mut first).await;
+    let un_mark = {
+        let pool = pool.clone();
+        tokio::spawn(async move { move_links(&pool, "unmark", dup, onto, &record).await })
+    };
+    while !someone_waits_for(&pool, pid).await {
+        assert!(!un_mark.is_finished(), "PREMISE: the un-mark waits");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    move_links(&pool, "mark", other, onto, &none)
+        .await
+        .expect("the mark that brings the link");
+
+    let mut second = pool.acquire().await.expect("acquire").detach();
+    second.execute("BEGIN").await.expect("begin");
+    lock(&mut second, far, "UPDATE").await.expect("the far end");
+    first.execute("COMMIT").await.expect("commit");
+    let pid = backend(&mut second).await;
+    while !someone_waits_for(&pool, pid).await {
+        assert!(
+            !un_mark.is_finished(),
+            "PREMISE: the un-mark wants the far end"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = lock(&mut second, dup, "KEY SHARE").await;
+    let ended = second.execute("COMMIT").await;
+    let un_marked = un_mark.await.expect("join");
+    asked.expect("the duplicate, asked for second");
+    ended.expect("commit");
+    un_marked.expect("the un-mark");
+}
+
+/// Locks one claim's row in the given mode.
+async fn lock(conn: &mut PgConnection, claim: Uuid, mode: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!("SELECT 1 FROM claims WHERE id = $1 FOR {mode}"))
+        .bind(claim)
+        .execute(conn)
+        .await
+        .map(|_| ())
 }
 
 /// Un-marks of one canonical at once, with and without links, and marks onto it beside
