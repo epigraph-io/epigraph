@@ -6,6 +6,11 @@
 -- ORDER: AFTER 545-undo.sql (this refuses while 545's lock functions stand), BEFORE
 -- 482-undo.sql, which refuses 544's body, and 237-undo.sql. None against the binaries.
 --
+-- RUN IT WITH THE SERVERS STOPPED. It takes a lock on every table that had one of 544's
+-- triggers, in one transaction. Beside requests it can wait longer than the 3 s below, or
+-- it or a request can be ended as a deadlock's victim (40P01). A run that is ended changes
+-- nothing: run it again.
+--
 -- WHAT IT LEAVES: every row, and 544's `_sqlx_migrations` row (re-introducing the rule
 -- is a NEW migration). From here a link written while the audience of one of its ends
 -- changes can keep the audience it had before; `epigraph-tenancy-backfill verify`
