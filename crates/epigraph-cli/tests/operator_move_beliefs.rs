@@ -426,6 +426,48 @@ async fn a_feeder_leaves_and_comes_back(w: &World, act: Move) {
     );
 }
 
+
+/// A claim that only derives from the one that moves keeps its number through the
+/// move, the reversal and the replay: 0.8 throughout.
+async fn a_derivation_carries_nothing(w: &World, act: Move) {
+    let public = act == Move::Restrict;
+    let moved = claim(w, "source", public).await;
+    let derived = claim(w, "derived", public).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'derives_from') RETURNING id",
+    )
+    .bind(moved)
+    .bind(derived)
+    .fetch_one(&w.pool)
+    .await
+    .expect("derives_from");
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let mut conn = w.pool.acquire().await.expect("acquire");
+    let (by, rel) = (w.operator, "derives_from");
+    let wired = auto_wire_ds_for_edge(&mut conn, &bypass, edge, by, moved, derived, rel).await;
+    assert_eq!(wired, Ok(EdgeFactorOutcome::NonEpistemic));
+    refold(w, derived).await;
+    expect(w, derived, ALONE, "beside its source").await;
+    let manifest = apply(w, act, &[moved], 500).await;
+    expect(w, derived, ALONE, "its source left").await;
+    replay(w).await;
+    expect(w, derived, ALONE, "after the replay").await;
+    reverse(w, act, &manifest, &[moved]).await;
+    replay(w).await;
+    expect(w, derived, ALONE, "its source is back").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restriction_moves_no_claim_over_a_derivation(pool: PgPool) {
+    a_derivation_carries_nothing(&world(pool).await, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_regroup_moves_no_claim_over_a_derivation(pool: PgPool) {
+    a_derivation_carries_nothing(&world(pool).await, Move::Regroup).await;
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_public_claim_stops_counting_a_restricted_one_until_it_is_back(pool: PgPool) {
     a_feeder_leaves_and_comes_back(&world(pool).await, Move::Restrict).await;

@@ -61,15 +61,15 @@ fn connected_sets(links: &[(Uuid, Uuid)], ids: &[Uuid], max: usize) -> Vec<(Uuid
 /// SQL predicate over an `edges` row aliased `edge`: TRUE when the factor mint
 /// (`epigraph_mint_edge_factor`) does not skip the edge for its relationship.
 /// It skips a decomposition, in any case (migration 262), and the neutral
-/// `refines` and `derived_from`, in those exact spellings (518): `DERIVED_FROM`
-/// is a different relationship. `edge_to_factor_type` still maps all of them,
+/// `refines`, `derived_from` (518) and `derives_from` (572), in those exact
+/// spellings: `DERIVED_FROM` is a different relationship. `edge_to_factor_type` still maps all of them,
 /// for the readers that use it as an edge weight, so a query that asks which
 /// edges can hold a factor needs this as well as the mapping.
 #[must_use]
 pub fn mints_factor_sql(edge: &str) -> String {
     format!(
         "(lower({edge}.relationship) <> 'decomposes_to' \
-          AND {edge}.relationship NOT IN ('refines', 'derived_from'))"
+          AND {edge}.relationship NOT IN ('refines', 'derived_from', 'derives_from'))"
     )
 }
 
