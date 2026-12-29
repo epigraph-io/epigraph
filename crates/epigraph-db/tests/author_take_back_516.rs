@@ -1422,7 +1422,10 @@ async fn somebody_waits(pool: &PgPool, on_edges: bool) {
                              WHERE s.datname = current_database() AND NOT l.granted \
                                AND CASE WHEN $1 THEN l.locktype = 'relation' \
                                              AND l.relation = 'public.edges'::regclass \
-                                        ELSE l.locktype = 'transactionid' END)",
+                                        ELSE l.locktype = 'transactionid' END) \
+                 OR (NOT $1 AND EXISTS (SELECT 1 FROM pg_stat_activity \
+                                         WHERE datname = current_database() \
+                                           AND wait_event = 'PgSleep'))",
         )
         .bind(on_edges)
         .fetch_one(pool)
@@ -1590,48 +1593,97 @@ async fn a_record_in_use_asks_for_a_retry_at_once(pool: PgPool) {
     assert_eq!(told(&r, n), hidden(), "{r}");
 }
 
-/// A credit committed between the first reading and the lock brings in a record
-/// that was not locked: a retry, which hides it too. Mutation: do not compare.
+/// A credit that is being written when the act starts is waited for, and what it
+/// names is in the act's answer (545 locks before 516 first reads). Mutation: leave
+/// the table lock out of 545's turn.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_author_credited_while_the_act_waited_asks_for_a_retry(pool: PgPool) {
-    let (a, ga) = fixture::seed_human_operator(&pool, "tb-new").await;
-    let mut nodes = Vec::new();
-    let mut claims = Vec::new();
+async fn an_author_credited_while_the_act_waited_is_in_its_answer(pool: PgPool) {
+    let (a, nodes, claims) = two_published_authors(&pool, "tb-new").await;
+    let mut tx = pool.begin().await.expect("tx");
+    credit(&mut tx, nodes[1], claims[0]).await;
+    let (p, claim) = (pool.clone(), claims[0]);
+    let back =
+        tokio::spawn(async move { run(&p, a, &[claim], Act::TakeBack("group"), false).await });
+    somebody_waits(&pool, true).await;
+    tx.commit().await.expect("commit");
+    let r = back.await.expect("join").expect("the act goes through");
+    assert_eq!(told(&r, nodes[0]), hidden(), "{r}");
+    assert_eq!(told(&r, nodes[1]), kept("still_named"), "{r}");
+    let r = done(&pool, a, &[claims[1]], Act::TakeBack("group")).await;
+    assert_eq!(told(&r, nodes[1]), hidden(), "{r}");
+}
+
+/// A record that comes into the act between 516's first reading and its lock was
+/// not locked: a retry, whose answer has it. The act finds no record at first,
+/// waits for a credit to its claim, and then for the writer that gives the credited
+/// author an affiliation. Mutation: do not compare.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_affiliation_written_while_the_act_waited_asks_for_a_retry(pool: PgPool) {
+    let (a, nodes, claims) = two_published_authors(&pool, "tb-late").await;
+    sqlx::query("DELETE FROM edges WHERE source_id = $1")
+        .bind(nodes[0])
+        .execute(&pool)
+        .await
+        .expect("credited nowhere");
+
+    let mut credits = pool.begin().await.expect("tx");
+    credit(&mut credits, nodes[0], claims[0]).await;
+    let (p, claim) = (pool.clone(), claims[0]);
+    let back =
+        tokio::spawn(async move { run(&p, a, &[claim], Act::TakeBack("group"), false).await });
+    somebody_waits(&pool, false).await;
+    let mut affiliates = pool.begin().await.expect("tx");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'agent', 'AFFILIATED_WITH')",
+    )
+    .bind(nodes[0])
+    .bind(nodes[1])
+    .execute(&mut *affiliates)
+    .await
+    .expect("an affiliation not committed yet");
+    credits.commit().await.expect("commit");
+    somebody_waits(&pool, true).await;
+    affiliates.commit().await.expect("commit");
+    let e = back.await.expect("join").expect_err("not locked");
+    assert!(e.contains("AGM12") && e.contains("40001"), "{e}");
+    let r = done(&pool, a, &claims[..1], Act::TakeBack("group")).await;
+    for n in nodes {
+        assert_eq!(told(&r, n), kept("still_named"), "{r}");
+    }
+}
+
+/// Two published claims, each with an author record of its own; the person who
+/// published them, the records and the claims.
+async fn two_published_authors(pool: &PgPool, tag: &str) -> (Uuid, Vec<Uuid>, Vec<Uuid>) {
+    let (a, ga) = fixture::seed_human_operator(pool, tag).await;
+    let (mut nodes, mut claims) = (Vec::new(), Vec::new());
     for i in 0..2 {
         let n = node(
-            &pool,
+            pool,
             Some(ga),
             &format!("Ada{i} Invented"),
             &format!("k{i}"),
         )
         .await;
         claims.push(
-            partly(&pool, a, ga, &format!("tb-new-{i}"), n, None)
+            partly(pool, a, ga, &format!("{tag}-{i}"), n, None)
                 .await
                 .claim,
         );
         nodes.push(n);
     }
-    done(&pool, a, &claims, Act::Publicize).await;
+    done(pool, a, &claims, Act::Publicize).await;
+    (a, nodes, claims)
+}
 
-    let mut tx = pool.begin().await.expect("tx");
+async fn credit(conn: &mut sqlx::PgConnection, author: Uuid, claim: Uuid) {
     sqlx::query(WRITE_EDGE.replace("reviewed", "AUTHORED").as_str())
-        .bind(nodes[1])
-        .bind(claims[0])
-        .execute(&mut *tx)
+        .bind(author)
+        .bind(claim)
+        .execute(conn)
         .await
-        .expect("a credit not committed yet");
-    let (p, claim) = (pool.clone(), claims[0]);
-    let back =
-        tokio::spawn(async move { run(&p, a, &[claim], Act::TakeBack("group"), false).await });
-    somebody_waits(&pool, true).await;
-    tx.commit().await.expect("commit");
-    let e = back.await.expect("join").expect_err("not locked");
-    assert!(e.contains("AGM12") && e.contains("40001"), "{e}");
-    let r = done(&pool, a, &claims, Act::TakeBack("group")).await;
-    for n in nodes {
-        assert_eq!(told(&r, n), hidden(), "{r}");
-    }
+        .expect("a credit");
 }
 
 /// A rehearsal neither waits for a writer of edges nor makes one wait. Mutation:
@@ -1762,6 +1814,48 @@ async fn an_edge_being_written_asks_for_a_retry(pool: PgPool) {
 
     let r = done(&pool, a, &[d.claim], Act::TakeBack("group")).await;
     assert_eq!(told(&r, n), kept("still_named"), "{r}");
+}
+
+/// A writer that has the table and then links the very claim is not ended by the
+/// take-back, which has taken nothing it could wait for. Mutation: in 545, lock the
+/// claims before `edges`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_of_links_that_reaches_the_claim_later_goes_first(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-late").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let d = partly(&pool, a, ga, "tb-late-1", n, None).await;
+    done(&pool, a, &[d.claim], Act::Publicize).await;
+    let elsewhere = fixture::seed_public_claim(&pool, a, "elsewhere").await;
+
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query(WRITE_EDGE)
+        .bind(a)
+        .bind(elsewhere)
+        .execute(&mut *tx)
+        .await
+        .expect("an edge");
+    let (p, claim) = (pool.clone(), d.claim);
+    let back =
+        tokio::spawn(async move { run(&p, a, &[claim], Act::TakeBack("group"), false).await });
+    somebody_waits(&pool, true).await;
+    sqlx::query("SET LOCAL lock_timeout = '3s'")
+        .execute(&mut *tx)
+        .await
+        .expect("before the act gives up");
+    sqlx::query(WRITE_EDGE)
+        .bind(a)
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("a link to the claim itself");
+    // Past `deadlock_timeout`.
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    tx.commit().await.expect("commit");
+    let r = back
+        .await
+        .expect("join")
+        .expect("the take-back runs after it");
+    assert_eq!(told(&r, n), hidden(), "{r}");
 }
 
 /// The three audit types are the acts' own: an application session appends none

@@ -815,6 +815,14 @@ async fn declassify(pool: &PgPool, claims: &[Uuid]) {
 #[sqlx::test(migrations = false)]
 async fn the_284_repair_narrows_what_the_old_re_meets_exposed(pool: PgPool) {
     migrate(&pool, &up_to(283)).await.expect("below 284");
+    // What the batches below call since 545.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.epigraph_lock_claims_for_audience_change(uuid[], uuid[]) \
+         RETURNS void LANGUAGE sql AS 'SELECT NULL::void'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the later lock function");
     let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
     let (w, h) = fixture::seed_agent_with_group(&pool, "writer-h").await;
     let (_g_agent, g) = fixture::seed_agent_with_group(&pool, "group-g").await;

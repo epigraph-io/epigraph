@@ -47,6 +47,13 @@ pub const SHARE_LATE_CLAIM_RETRY: &str =
     "VIS04: a claim next to these changed while share_claims_with_team ran; nothing was changed, \
      retry";
 
+/// What migration 545's `epigraph_lock_claims_for_audience_change` raises
+/// (`40001`) when an act that publishes, shares or takes back claims did not get
+/// their locks in the time it waits for links and other writes to them. The words
+/// are the migration's, and must equal them.
+pub const AUDIENCE_CHANGE_BUSY_RETRY: &str =
+    "VIS04: other writes are using these claims or links to them; nothing was changed, retry";
+
 /// Whether `message` is one of the sentences of a lost lock conflict, whole:
 /// a longer text that quotes one is another answer.
 #[must_use]
@@ -56,6 +63,7 @@ pub fn is_answer(message: &str) -> bool {
         DEADLOCK_RETRY,
         BULK_CLAIMS_RETRY,
         SHARE_LATE_CLAIM_RETRY,
+        AUDIENCE_CHANGE_BUSY_RETRY,
     ]
     .contains(&message)
 }
@@ -81,6 +89,7 @@ mod tests {
             DEADLOCK_RETRY,
             BULK_CLAIMS_RETRY,
             SHARE_LATE_CLAIM_RETRY,
+            AUDIENCE_CHANGE_BUSY_RETRY,
         ] {
             let mut details = Map::new();
             details.insert("code".into(), Value::Null);

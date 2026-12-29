@@ -8491,7 +8491,6 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`, which compares the locks both sides take.
   Undo: `docs/runbooks/527-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
   order:** after 272; none against the binaries. **Validated on throwaway databases only.**
-
 - **530**: `edge_update_checks_changed_ends` (backlog 75d6dd3c, a part of it). Re-states 001's
   `trigger_validate_edge_refs()`, the function of `edges_validate_refs`: an UPDATE of an edge looks
   up an end only when its id or type changes, and both ends when it changes the edge's declaration
@@ -8560,6 +8559,50 @@ the commit that closes it. No block is open.
   before the binaries built with it, and replace every older binary in the same window. Policy DDL
   under `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on
   throwaway databases only.**
+- **544**: `link_ends_are_locked` (backlog wave e9). `epigraph_edges_tenancy` (482's body) first locks the
+  rows that decide a link's tenancy (`epigraph_lock_edge_ends`): the workflows among them in id order, then
+  the claims, and the claims of evidence ends, in id order, then the others, all `FOR KEY SHARE`. The BEFORE UPDATE trigger
+  `zz_waits_for_links` on the twelve tables a link's end can be in takes the row `FOR UPDATE` when its owner
+  or visibility changes; it asks again and again, never inside `FOR UPDATE` (which waits for one
+  link writer after another and which no `lock_timeout` ends), for 5 s or the session's `lock_timeout`, and
+  then fails (55P03). An author's
+  record is waited for by 475's guard first, without that limit, as before. So of a link and
+  a change of its end that run at once, the second sees the first. `FOR SHARE` was measured and rejected
+  (two writers that link one claim and then write it deadlock), and so was an advisory lock per end (an
+  entry of the lock table for each). The lock adds about 0.3 ms to a link (2.6 ms without it) and no lock
+  table entry. `edges_tenancy_no_widening` refuses an application session's UPDATE that makes a private link
+  public (`TEN11`, 42501); `epigraph_edges_tenancy` refuses an INSERT of a link stated private between
+  public ends that names no group (`TEN12`, 23514). `edges_ends_exist` runs 530's check before
+  `edges_tenancy`, so a hidden end is answered as a missing one before anything is locked. **Lock order of a
+  link writer:** its advisory locks, then this lock (inside the INSERT: workflows, claims, other ends), then
+  the claim rows it writes. A plan edit holds the plan's row while it waits for a step's lineage key, which
+  a writer of an `executes` link holds when it gets here, so 237's two locks of that row become `FOR NO KEY
+  UPDATE`: no writer of links waits for a plan edit, every other plan edit and every act does. A writer that re-points stored links (a
+  mark, its un-mark, a supersession) locks the plans and the claims at their other ends before the first link
+  row (`EdgeRepository::lock_plans_of_links_conn`, `lock_claims_of_links_conn`), because the trigger would otherwise wait for a claim while
+  the link is held. Refuses (55000) over any body but 482's and 237's. A new type of end needs an arm in
+  `epigraph_node_tenancy` and in `epigraph_lock_edge_ends`, and the trigger. Pinned by
+  `epigraph-db/tests/edge_visibility_lock_544.rs`. Undo: `docs/runbooks/544-undo.sql`, after 545's and
+  before 482's and 237's. **Deploy order:** with 545. **Validated on throwaway databases only.**
+- **545**: `acts_wait_for_link_writers` (backlog wave e9). `epigraph_lock_claims_for_share` (479),
+  `epigraph_publicize_claims` (482) and `epigraph_narrow_claims` (516) lock the claims they move through
+  `epigraph_lock_claims_for_audience_change`: `FOR UPDATE`, all or none, in turns of at most 400 ms
+  (less than `deadlock_timeout`) that ask again and again, for 5 s in all; then `VIS04` (40001) says to
+  retry. With 544 alone the acts would take a weaker lock first and wait for a link writer while they
+  hold it. A take-back that hides author records takes 516's lock on `edges` in the same turn, before the
+  claims (`epigraph_lock_claims_for_narrowing`). The plans that run the claims are locked before them, by
+  `epigraph_lock_workflows_for_audience_change`: the rows the session reads, in the same turns. 524's
+  `epigraph_share_workflow_rows` and `epigraph_return_workflow_rows`, which look for free rows, look for up to
+  1 s instead of once. A take-back judges by the links there were before its first lock
+  (`epigraph_links_before_take_back`, kept for the transaction; `epigraph_take_back_built_on` is 396's
+  question with them given): one that lands while it waits is narrowed with the claim and does not refuse,
+  the next request finds it, and late evidence, challenges and belief entries still refuse. Only these
+  statements of the five functions change: the file edits their definitions, so a later migration that re-states one starts from
+  `pg_get_functiondef` at 545, not from the text of 479, 482, 516 or 524. Refuses (55000) over any other body.
+  Pinned by `epigraph-db/tests/edge_visibility_lock_544.rs` and `author_take_back_516.rs`. Undo:
+  `docs/runbooks/545-undo.sql`, first of all. **Deploy order:** before the binaries of the same build.
+  Apply 546 in the same run: it holds the rule for the links of a claim's experiments, results and
+  analyses. **Validated on throwaway databases only.**
 
 - **541**: `privatization_guards_count_live_admins` (follow-up audit row 4). 081's two guards on
   `privatization_plans` (`epigraph_privatization_plan_guard`, `epigraph_privatization_approver_guard`)
@@ -8600,6 +8643,44 @@ the commit that closes it. No block is open.
   BEFORE `246-undo.sql`. **Deploy order:** the binaries first or together; an older one's public
   ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
   databases only.**
+
+- **546**: `links_follow_both_ends` (follow-up audit rows 71 and 221). `epigraph_propagate_tenancy`
+  (491's body) also meets the pair of an `analysis`, `experiment` and `experiment_result` end, and
+  re-meets the links of every analysis that concludes on a changed claim, of every experiment whose
+  hypothesis it is and of their results; it still only narrows. A private link with no declaration
+  and with a group neither end was private to before the move keeps its own groups and is asked for
+  its ends' too (held, 470, when that is more than two); a privatization plan's job notes such a link in the new
+  table `plan_kept_links` (maintenance only) and its revert gives it back from there; after two plans
+  on one claim, both reverted, it can stay narrower than it was. This is the rule for the links the
+  trigger re-meets, not for those of a claim's evidence (396, 516). A new
+  BEFORE UPDATE trigger on `edges`, `edges_tenancy_source_link_hold` (definer body
+  `epigraph_edges_source_link_hold`), lets a publish make a claim or workflow link public only when the
+  person who publishes, or the person who stated the link, writes for the group of its source;
+  otherwise the link keeps its pair and the publish goes through. An agent also writes for the teams
+  its live human operator writes (392), and while 370's scopes are armed an agent needs a live
+  `edge_write` scope in the group. A session with no principal is not asked; a plan's revert asks
+  for itself (`give_back_boundary_meet_conn`: the links its apply recorded as public, `edge.apply`,
+  also when another standing plan had already taken them out; the links it found private, `edge.found`,
+  when their own team has published the other end since; and those its target group or their writer
+  would own). Refuses (55000) over a propagation body but 491's. Pinned by
+  `epigraph-db/tests/links_follow_both_ends_546.rs`. Undo: `docs/runbooks/546-undo.sql` (md5-guarded,
+  idempotent), BEFORE `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and `426-undo.sql` (which refuse
+  until then). **Deploy order:** after 472, 482 and 491, and before the binaries built with it (their
+  privatization jobs read the new table). To undo: stop the servers, revert the
+  plans whose links are in the table with the `epigraph-operator` and `drain_jobs` built with it, run
+  the undo, which drops the table without checking for rows, and only then install the older binaries
+  (steps in its header). No row is changed. **Validated on throwaway databases only.**
+
+- **547**: `revert_order_and_sealed_refusal` (follow-up audit rows 66 and 73). A BEFORE INSERT trigger
+  on `security_events` numbers the event of a publish, share or take back (`details.audit_order`) from
+  `privatization_audit`'s own sequence, and a plan's revert compares the numbers instead of
+  transaction start times; an event with no number is compared by time. 238's refusal to make a sealed
+  claim public opens with `PRV02` (still 42501), which the binaries answer as a state refusal, so the
+  plan's job ends as `failed` and the plan can be reverted again. Refuses (55000) over a body but 238's.
+  Pinned by `epigraph-db/tests/revert_order_and_sealed_refusal_547.rs` and
+  `epigraph-api/tests/privatization_revert.rs`. Undo: `docs/runbooks/547-undo.sql` (md5-guarded,
+  idempotent), BEFORE `238-undo.sql`. **Deploy order:** after 238 and 396; none against the binaries.
+  **Validated on throwaway databases only.**
 
 - **554**: `named_evidence_owner` (backlog burndown E-12). A writer can record evidence for a team on
   a public claim the team does not own. An INSERT into `evidence` with `owner_group_id` and without

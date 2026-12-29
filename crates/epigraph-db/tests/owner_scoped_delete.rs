@@ -1875,10 +1875,10 @@ async fn a_non_superuser_maintenance_member_reowns_privatizes_and_restores_exact
             ("keep-writer claim_versions", 1),
             ("write_tenancy edges (owner + co-owner)", 1),
             ("reverse claims", 1),
-            // 0: the reverse's claims UPDATE already re-ran the edge meet
-            // (072's propagation), so the recorded tenancy is in place; the
-            // statement is the module's no-op for a row the trigger restored.
-            ("reverse edges (recorded tenancy)", 0),
+            // 1: the edge's pair, written by the step above, names a group
+            // neither end is private to. The claims UPDATE keeps such a pair
+            // (546), so this statement is what puts the recorded one back.
+            ("reverse edges (recorded tenancy)", 1),
             ("restrict", 1),
             // 0: the restrict's propagation already narrowed both edges.
             ("meet after restrict", 0),

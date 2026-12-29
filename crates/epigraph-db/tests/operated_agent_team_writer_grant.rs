@@ -1512,6 +1512,9 @@ async fn the_469_undo_restores_the_writer_owned_row(pool: PgPool) {
     publish(&pool, &w).await;
     // 479 re-states 469's body, 484 re-states 479's and 554 re-states 484's, so
     // their undos run first.
+    pool.execute(repo_text("docs/runbooks/545-undo.sql").as_str())
+        .await
+        .expect("545 edits a function 479's undo drops, so its undo runs first");
     pool.execute(repo_text("docs/runbooks/554-undo.sql").as_str())
         .await
         .expect("the 554 undo applies at head");

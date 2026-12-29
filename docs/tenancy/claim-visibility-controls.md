@@ -373,10 +373,15 @@ extensions, definer or not.
 
 For each claim, in one transaction and all-or-nothing:
 
-The claims it may act on (the group-visible rows the session reads) are locked first, `FOR NO
-KEY UPDATE` in id order. A row another session is changing is waited for, and the
-classification then reads what that session committed, so an owner or visibility change cannot
-slip in between the decision and the write.
+The claims it may act on (the group-visible rows the session reads) are locked first, `FOR
+UPDATE` in id order (545; `FOR NO KEY UPDATE` before). A row another session is changing, or is
+writing a link to, is waited for, and the classification then reads what that session committed,
+so an owner or visibility change, or a link, cannot slip in between the decision and the write.
+The `workflows` rows of the plans that run the claims are locked before them, in the same way.
+The wait is in short turns that hold nothing in between, so a link writer that goes on to write
+the claim is never ended for it; after 5 seconds, or the session's `lock_timeout` when shorter,
+the act answers `VIS04`, retry (409 `lock_conflict`), and nothing was changed. `narrow_claims` waits
+in the same way; which links refuse it is decided before that wait (share-with-team, section 4.5).
 
 Every id is classified first, in this order, and nothing changes unless every id comes out
 `publicize` or `already_public`:
@@ -418,6 +423,23 @@ Then, for the `publicize` claims:
    as 120 does on INSERT. That declaration is not recorded, so the rule is narrowed: only edges
    whose whole `(visibility, owner_group_id, co_owner_group_id)` tuple equals the meet that the
    old tenancy produces get rewritten. Anything else was a declaration and is left alone.
+   A claim or workflow link whose source belongs to a group that neither the publisher nor the
+   person who stated the link writes for keeps its pair and is not counted (migration 546, trigger
+   `edges_tenancy_source_link_hold`): a public link speaks for the group of its source, so that
+   group states it. The claim itself is published. An agent whose live human operator writes a
+   team writes for it here too; while agent scopes are armed (migration 370), an agent writes for
+   a group only with a live `edge_write` scope there. A privatization plan's revert makes such a link public when the
+   plan's apply recorded it as public (`edge.apply` in `privatization_audit`), or when the group
+   that would own it is the plan's target group or the personal group of whoever stated it. A plan
+   also records a link that another plan keeps private, while that plan's move is the newest decision
+   about its end, so the last of them to be reverted gives it back. When the owner of the link's
+   target takes the target back in between, the record ends there. A publish of the link's other
+   end during the plan, by the team that owns the link, counts as well: the publish would have
+   made the link public, so the plan's revert does, for a link its apply found (`edge.found` in
+   `privatization_audit` records a private one). The team is read from the publish's own event
+   (`owner_group_ids`, step 9): a target that became the link's team's afterwards does not count,
+   and a publish by a person who writes for both teams counts for the claim's team only, so such a
+   link stays private until its team states it again.
 9. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
    the principal and details `{claim_ids, owner_group_ids, reason, edges_widened,
    evidence_kept_private, migration, session_user}`.
@@ -559,7 +581,8 @@ those that stay because something else names them (migration 516;
   `PUT /api/v1/agents/me/default-group` and (209) `PUT /api/v1/agents/:id/default-group`, with
   the same bodies and the `claims:write` scope, on
   `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. An act that
-  lost a deadlock, or a share that met a late claim another change holds, is a 409 with the code `lock_conflict`
+  lost a deadlock or whose claims stayed in use (545), or a share that met a late claim another
+  change holds, is a 409 with the code `lock_conflict`
   (`docs/conventions/lock-conflict-retry.md`): nothing moved, send it again (a share: preview
   it again first). A claim the
   caller cannot read is 404, exactly as a missing one.
@@ -675,7 +698,9 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   that is unsigned, or signed by an agent that does not read the home group, counts whoever drew it:
   the sharer's own later `add_step` too. "Since" is decided by a list of the rows' links in the
   share's audit row. That row is the sharer's to read, so it holds only links the sharer reads, and
-  a link it leaves out for that reason counts by its time. It is also refused (`refused_records_since`) once the workflow has a run record or
+  a link it leaves out for that reason counts by its time. A link that lands while the undo waits
+  for its locks does not count, as for a claim (share-with-team, section 4.5); the row then goes home and the link with it,
+  unless it brought the plan a step that is still the team's. It is also refused (`refused_records_since`) once the workflow has a run record or
   an outcome report that the share's audit row does not list, whoever filed it, the sharer
   included: `records_since` counts them and `records_since_ids` names the ones the caller reads. A
   share whose audit row has no such lists is refused as `refused_records_unknown`.

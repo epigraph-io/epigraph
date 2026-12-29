@@ -1432,8 +1432,9 @@ async fn arm_b_no_longer_raises_on_a_cross_group_edge(pool: PgPool) {
     .await
     .expect("epigraph_edges_tenancy must exist");
 
+    // 544's refusal of a private link between two public ends is the only one.
     assert!(
-        !src.contains("RAISE EXCEPTION"),
+        src.matches("RAISE EXCEPTION").count() == 1 && src.contains("RAISE EXCEPTION 'TEN12:"),
         "arm (b) must not raise: a cross-group edge is expressible as of 072.\n\n{src}"
     );
     assert!(

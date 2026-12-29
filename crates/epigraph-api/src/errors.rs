@@ -1297,7 +1297,7 @@ mod tests {
     #[cfg(feature = "db")]
     #[test]
     fn a_check_violation_with_a_listed_code_answers_its_message() {
-        for code in ["TEN07", "TEN09", "TEN10"] {
+        for code in ["TEN07", "TEN09", "TEN10", "TEN12"] {
             let text = format!("{code}: epigraph tenancy: the edge names a third group");
             let api = ApiError::from(DbError::CheckViolation {
                 constraint: "<unnamed>".to_string(),

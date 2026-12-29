@@ -498,7 +498,12 @@ pub async fn batch_link_epistemic(
                 results[v.index] = Some(written.row);
             }
             Err(e) => {
+                let e = crate::errors::lock_conflict_answer(TOOL, e);
                 if mode == BatchLinkMode::AllOrNothing {
+                    if epigraph_core::lock_conflict::is_answer(&e.message) {
+                        // Nothing about the row: the same batch can be sent again.
+                        return Err(e);
+                    }
                     // Dropping the transaction rolls back every earlier row.
                     return Err(McpError {
                         code: e.code,

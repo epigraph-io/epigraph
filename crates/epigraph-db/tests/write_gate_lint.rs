@@ -311,7 +311,7 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
          belong to another group, and a write gate would leave the matcher's words on it",
     ),
     (
-        "privatization.rs::recompute_boundary_meet_conn",
+        "privatization.rs::remeet_conn",
         "privatization apply",
     ),
     (
@@ -323,6 +323,10 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
         "privatization apply",
     ),
     ("privatization.rs::seal_claims_conn", "privatization apply"),
+    // The plan job's maintenance session, like the rows around these: which links
+    // is decided by the plan's own claims, never by an id a caller supplied.
+    ("plan_kept_link.rs::give_back", "privatization revert"),
+    ("plan_kept_link.rs::settle", "privatization apply"),
     (
         "privatization.rs::unseal_claims_conn",
         "privatization apply",

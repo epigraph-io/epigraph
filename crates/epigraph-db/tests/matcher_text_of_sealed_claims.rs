@@ -545,6 +545,16 @@ async fn the_542_migration_clears_stored_words_and_its_undo_restores_the_catalog
     let migration = repo_file("migrations/542_matcher_words_of_sealed_claims.sql");
     let undo = repo_file("docs/runbooks/542-undo.sql");
     migrate_to(&pool, 541).await;
+    // This build's seal calls 545's function (after 544's); neither knows 542.
+    for later in [
+        "migrations/544_link_ends_are_locked.sql",
+        "migrations/545_acts_wait_for_link_writers.sql",
+    ] {
+        sqlx::raw_sql(&repo_file(later))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{later}: {e}"));
+    }
     let below = catalog(&pool).await;
 
     // Candidates of a claim that was sealed before the migration.

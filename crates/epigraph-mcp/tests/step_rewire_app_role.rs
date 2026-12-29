@@ -961,9 +961,10 @@ async fn an_evolve_waits_for_a_delete_in_the_same_plan(pool: PgPool) {
     let commit = async {
         let waited = waits_in(&pool, PLAN_LOCK, &done).await;
         // It waits there before it takes the step: an evolve that took the
-        // plan only after the step would hold this row here.
+        // plan only after the step would hold this row here. (The delete's own
+        // link to the step holds it `FOR KEY SHARE`, which this mode passes.)
         let step_free: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE SKIP LOCKED")
+            sqlx::query_scalar("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED")
                 .bind(last)
                 .fetch_optional(&pool)
                 .await

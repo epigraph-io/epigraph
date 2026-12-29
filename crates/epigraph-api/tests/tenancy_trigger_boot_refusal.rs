@@ -46,6 +46,9 @@ async fn a_database_at_head_boots(pool: PgPool) {
 async fn a_database_below_354_boots(pool: PgPool) {
     // 517 re-states three functions of 503, and 503 476's merge functions, so
     // their undos run first of all.
+    // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's: theirs first.
+    undo(&pool, "../../docs/runbooks/545-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/544-undo.sql").await;
     undo(&pool, "../../docs/runbooks/517-undo.sql").await;
     // 516 re-states 455's narrowing and calls 476's functions, so its undo runs
     // before theirs.
@@ -104,6 +107,9 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 456 undo applies next");
+    // 546 re-states 491's propagation, reads columns of 472 and 426, and reads
+    // the hold 482's undo removes, so its undo runs before theirs.
+    undo(&pool, "../../docs/runbooks/546-undo.sql").await;
     // 482 re-states 413's edge tenancy and 455's publicize, so its undo runs
     // before theirs (its runbook's ORDER note).
     let undo_482 = std::fs::read_to_string(
@@ -484,6 +490,9 @@ async fn a_disabled_368_trigger_is_refused(pool: PgPool) {
 async fn a_database_with_368_undone_still_boots(pool: PgPool) {
     // 475 re-states 368's follower, so its undo runs after 517's, 516's, 503's,
     // 554's, 484's, 479's and 476's.
+    // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's: theirs first.
+    undo(&pool, "../../docs/runbooks/545-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/544-undo.sql").await;
     undo(&pool, "../../docs/runbooks/517-undo.sql").await;
     undo(&pool, "../../docs/runbooks/516-undo.sql").await;
     undo(&pool, "../../docs/runbooks/503-undo.sql").await;
@@ -535,6 +544,9 @@ async fn a_dropped_420_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_420_undone_still_boots(pool: PgPool) {
+    // 546 re-states 491's propagation and reads columns of 472 and 426, so its
+    // undo runs before theirs.
+    undo(&pool, "../../docs/runbooks/546-undo.sql").await;
     // 491 re-states 420's `epigraph_propagate_tenancy`, so its undo runs first.
     undo(&pool, "../../docs/runbooks/491-undo.sql").await;
     let undo = std::fs::read_to_string(
@@ -590,8 +602,15 @@ async fn a_dropped_421_follow_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_421_undone_still_boots(pool: PgPool) {
+    // 544's trigger on `analyses` names columns 472's undo drops, so 545's and
+    // 544's undos run first.
+    undo(&pool, "../../docs/runbooks/545-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/544-undo.sql").await;
     // 494's undo, then 472's: each re-states an oracle this one restores or drops.
     undo(&pool, "../../docs/runbooks/494-undo.sql").await;
+    // 546 re-states 491's propagation and reads columns of 472 and 426, so its
+    // undo runs before theirs.
+    undo(&pool, "../../docs/runbooks/546-undo.sql").await;
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
     // 519 re-states 421's append-only rule and adds a trigger on it, so its undo
     // runs before 421's.
@@ -648,14 +667,22 @@ async fn a_dropped_426_follow_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_426_undone_still_boots(pool: PgPool) {
+    // 545's and 544's undos first: 544's trigger on `analyses` names columns
+    // 472's undo drops.
+    undo(&pool, "../../docs/runbooks/545-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/544-undo.sql").await;
     // 494's undo first: it re-states a body that 472's and this one restore.
     undo(&pool, "../../docs/runbooks/494-undo.sql").await;
+    // 546 re-states 491's propagation and reads columns of 472 and 426, so its
+    // undo runs before theirs.
+    undo(&pool, "../../docs/runbooks/546-undo.sql").await;
     // Then 472's: it re-states an oracle this one restores or drops. Then
     // 470's, whose follow triggers name columns this one drops.
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
     // 470's refuses while 475 stands, and 475's while 476 does, whose functions 479 and
     // 516 call and 503 re-states, as 517 does 503's; 479's refuses while 484 does,
     // and 484's while 554 does.
+    // 545 edits bodies of 516, 482 and 479, and 544 re-states 482's: theirs first.
     undo(&pool, "../../docs/runbooks/517-undo.sql").await;
     undo(&pool, "../../docs/runbooks/516-undo.sql").await;
     undo(&pool, "../../docs/runbooks/503-undo.sql").await;
@@ -974,8 +1001,14 @@ async fn a_dropped_472_follow_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_472_undone_still_boots(pool: PgPool) {
+    // 544's trigger on `analyses` names columns this undo drops.
+    undo(&pool, "../../docs/runbooks/545-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/544-undo.sql").await;
     // 494 re-states 472's record oracle, so its undo runs first.
     undo(&pool, "../../docs/runbooks/494-undo.sql").await;
+    // 546 re-states 491's propagation and reads columns of 472 and 426, so its
+    // undo runs before theirs.
+    undo(&pool, "../../docs/runbooks/546-undo.sql").await;
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
     let state = AppState::with_db(pool, ApiConfig::default());
     state
@@ -1020,4 +1053,48 @@ async fn a_database_with_494_undone_still_boots(pool: PgPool) {
         .assert_tenancy_triggers_armed()
         .await
         .expect("494's trigger must be required only where 494's functions say 494 ran");
+}
+
+// ── migration 544: a change of audience waits for the links ───────────────
+
+/// Dropped, either is silent on every write: refused, and named.
+///
+/// Mutation: with `TENANCY_TRIGGERS_544` out of the required set the boot
+/// check passes and `expect_err` fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_544_trigger_is_refused(pool: PgPool) {
+    sqlx::raw_sql(
+        "DROP TRIGGER zz_waits_for_links ON public.papers; \
+         DROP TRIGGER edges_ends_exist ON public.edges; \
+         DROP TRIGGER edges_tenancy_no_widening ON public.edges;",
+    )
+    .execute(&pool)
+    .await
+    .expect("drop three of 544's triggers");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    let msg = state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect_err("a database at 544 without its triggers must not serve")
+        .to_string();
+    for name in [
+        "papers.zz_waits_for_links",
+        "edges.edges_ends_exist",
+        "edges.edges_tenancy_no_widening",
+    ] {
+        assert!(msg.contains(name), "{name} is not named; got: {msg}");
+    }
+}
+
+/// The discriminator: a database with 544 undone by its documented runbook is
+/// behind, not broken, and boots.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_544_undone_still_boots(pool: PgPool) {
+    undo(&pool, "../../docs/runbooks/545-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/544-undo.sql").await;
+    let state = AppState::with_db(pool, ApiConfig::default());
+    state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect("544's triggers must be required only where 544's functions say it ran");
 }
