@@ -1032,6 +1032,140 @@ async fn a_document_something_public_still_relies_on_stays(pool: PgPool) {
     }
 }
 
+/// A row of `kind` made by `by`: about `claim` where the kind has one.
+async fn thing(pool: &PgPool, kind: &str, by: Uuid, claim: Uuid) -> Uuid {
+    if kind == "agent" {
+        return by;
+    }
+    if kind == "analysis" {
+        return sqlx::query_scalar(
+            "INSERT INTO analyses (analysis_type, method_description, agent_id, \
+                                   concluded_claim_ids) \
+             VALUES ('statistical', 'invented', $1, ARRAY[$2]) RETURNING id",
+        )
+        .bind(by)
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("analysis");
+    }
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'invented') RETURNING id",
+    )
+    .bind(claim)
+    .bind(by)
+    .fetch_one(pool)
+    .await
+    .expect("experiment");
+    if kind == "experiment" {
+        return experiment;
+    }
+    sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(experiment)
+    .fetch_one(pool)
+    .await
+    .expect("result")
+}
+
+/// What the document is linked with counts whatever its kind: an experiment, a result and
+/// an analysis that is public or the team's, and any agent. A row about a claim that is
+/// taken back goes with it and does not count, and neither does a credit, nor the stamp of an
+/// ingest from before the act or by a reader of the group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_document_linked_with_any_kind_of_row_outside_stays(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let mut wrong = Vec::new();
+    for (shared, kind, link, whose, stays) in [
+        (false, "experiment", "relates_to", "public", true),
+        (false, "experiment_result", "relates_to", "public", true),
+        (false, "analysis", "relates_to", "public", true),
+        (false, "agent", "relates_to", "public", true),
+        (false, "agent", "processed_by", "public", true),
+        (false, "agent", "processed_by", "own", false),
+        (false, "agent", "processed_by", "earlier", false),
+        (false, "agent", "authored", "public", false),
+        (false, "experiment", "relates_to", "own", false),
+        (false, "analysis", "relates_to", "own", false),
+        (true, "experiment", "relates_to", "public", true),
+        (true, "experiment_result", "relates_to", "public", true),
+        (true, "analysis", "relates_to", "public", true),
+        (true, "agent", "relates_to", "public", true),
+        (true, "experiment", "relates_to", "team", true),
+        (true, "experiment_result", "relates_to", "team", true),
+        (true, "analysis", "relates_to", "team", true),
+        (true, "agent", "relates_to", "team", true),
+        (true, "agent", "processed_by", "team", true),
+        (true, "agent", "authored", "team", false),
+        (true, "experiment", "relates_to", "own", false),
+        (true, "analysis", "relates_to", "own", false),
+    ] {
+        let tag = format!("kind-{shared}-{kind}-{link}-{whose}").replace('_', "-");
+        let author = ("Ottoline Wexcombe", None);
+        if shared {
+            let private = VisibilityChoice::Private;
+            ingest(&pool, &server, p.admin, &tag, author, private).await;
+            share(&pool, &server, p.admin, &tag, p.team).await;
+        } else {
+            let team = VisibilityChoice::Team(Some(p.team));
+            ingest(&pool, &server, p.admin, &tag, author, team).await;
+            publicize(&pool, &server, p.admin, &tag, false).await;
+        }
+        let (paper, ..) = document(&pool, &tag).await;
+        let ids = all_of(&pool, &tag).await;
+        let (by, claim) = match whose {
+            "own" => (p.admin, claims_of(&pool, &tag).await[0]),
+            "team" => (
+                p.member,
+                fixture::seed_group_claim(&pool, p.member, p.team, &tag).await,
+            ),
+            _ => (
+                p.stranger,
+                fixture::seed_public_claim(&pool, p.stranger, &tag).await,
+            ),
+        };
+        let row = thing(&pool, kind, by, claim).await;
+        sqlx::query(if link == "processed_by" {
+            "INSERT INTO edges (target_id, target_type, source_id, source_type, relationship, \
+                                created_at) \
+             VALUES ($1, $2, $3, 'paper', $4, now() - make_interval(days => $5))"
+        } else {
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                created_at) \
+             VALUES ($1, $2, $3, 'paper', $4, now() - make_interval(days => $5))"
+        })
+        .bind(row)
+        .bind(kind)
+        .bind(paper)
+        .bind(link)
+        .bind(i32::from(whose == "earlier"))
+        .execute(&pool)
+        .await
+        .expect("the link");
+        let to = if shared { "private" } else { "group" };
+        let preview = narrow_to(&pool, &server, p.admin, ids.clone(), to, Some(true))
+            .await
+            .expect("preview");
+        let done = narrow_to(&pool, &server, p.admin, ids, to, None)
+            .await
+            .expect("take back");
+        let mut want = serde_json::json!({"paper_id": paper, "outcome": "returned"});
+        if stays {
+            want = serde_json::json!({"paper_id": paper, "outcome": "kept",
+                                      "why": "still_referenced"});
+        }
+        assert_eq!(preview["documents"], done["documents"], "{tag}");
+        if done["documents"] != serde_json::json!([want]) {
+            wrong.push(format!("{tag}: {}", done["documents"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Which act published a document is read from the audit log, and an
 /// application session cannot write such a row.
 #[sqlx::test(migrations = "../../migrations")]

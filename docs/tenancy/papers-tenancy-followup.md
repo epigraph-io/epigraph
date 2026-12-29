@@ -295,8 +295,8 @@ publicize or share had taken out of that group. Its answer lists each one; `dry_
 | `kept`, `principal` | it has become a person's or an agent's record |
 
 * **A document goes back with its claims** (migration 570) when the act had opened it. Its answer is
-  in `documents`: `returned`, or `kept` with `still_referenced` (another public claim of it, or
-  somebody else's link, ingest or merged copy) or `newer_copy` (the group stored the document again
+  in `documents`: `returned`, or `kept` with `still_referenced` (another public claim of it,
+  somebody else's link, ingest or merged copy, or a link with an agent that is not a credit) or `newer_copy` (the group stored the document again
   since). The authors only the document lists go back with it. While it stays, it goes on naming its
   authors, so they are `still_named`. Stay, and are not listed: a document that was public from the
   start, one that was merged into another group's row, and one opened before 570 was applied.

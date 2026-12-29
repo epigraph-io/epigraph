@@ -1002,8 +1002,9 @@ claims goes back with them, its title included, unless something outside your gr
 relies on it. `documents` lists each, `{paper_id, outcome, why?}`: `returned`, or
 `kept` with `why`:
 
-- `still_referenced`: another public claim of the document, or somebody else's
-  link, ingest or merged copy. The answer does not say which. Take back the other
+- `still_referenced`: another public claim of the document, somebody else's
+  link, ingest or merged copy, or a link with an agent that is not a credit (it does
+  not say whose it is). The answer does not say which. Take back the other
   claims of the document in the same call, and it can go.
 - `newer_copy`: your group has stored the same document again since.
 

@@ -18,7 +18,13 @@
 --    anything outside the group still rely on it, a public claim or a link of another group?
 --    Also whether somebody who does not read the group recorded an ingest of the document
 --    since it was opened, or a document of another group was merged into it. Then it stays
---    as it is: `kept`, `still_referenced`. A document whose group has meanwhile stored a
+--    as it is: `kept`, `still_referenced`. A link with an experiment, a result
+--    or an analysis counts when that row is public or another group's
+--    (`epigraph_node_tenancy`), and a link with an agent counts always, as it does not say
+--    who wrote it. Two links with an agent do not: a
+--    credit (`epigraph_author_credit_names`, `author_replacement`), and an ingest's own
+--    `processed_by` stamp from before the act or by a reader of the group, without which no
+--    ingested document would ever go back. A document whose group has meanwhile stored a
 --    row of the same key stays too: `kept`, `newer_copy`. The claims go back either way.
 --    When a share is taken back, 406's guard is told of the move and does not count, so the
 --    count is made after it; the credit of an author the same share opened does not count,
@@ -252,6 +258,28 @@ BEGIN
            OR EXISTS (SELECT 1 FROM public.paper_merges m
                        WHERE m.merged_into = r.paper_id AND m.reverted_at IS NULL
                          AND m.from_group_id <> r.to_group)
+           -- Its links with experiments, results, analyses and agents. The claims are back,
+           -- and what follows them (426, 472) with them.
+           OR EXISTS (
+               SELECT 1 FROM (
+                   SELECT e.target_id AS id, e.target_type AS kind, e.relationship, e.created_at
+                     FROM public.edges e
+                    WHERE e.source_type = 'paper' AND e.source_id = r.paper_id
+                   UNION ALL
+                   SELECT e.source_id, e.source_type, e.relationship, e.created_at
+                     FROM public.edges e
+                    WHERE e.target_type = 'paper' AND e.target_id = r.paper_id) o
+                WHERE CASE
+                    WHEN o.kind IN ('experiment', 'experiment_result', 'analysis') THEN EXISTS (
+                        SELECT 1 FROM public.epigraph_node_tenancy(o.id, o.kind) t
+                         WHERE t.v = 'public' OR t.g IS DISTINCT FROM r.to_group)
+                    WHEN o.kind = 'agent' THEN
+                        lower(o.relationship) <> 'author_replacement'
+                        AND lower(o.relationship) <> ALL (public.epigraph_author_credit_names())
+                        AND NOT (o.relationship = 'processed_by'
+                                 AND (o.created_at < r.widened_at
+                                      OR public.epigraph_reads_group(o.id, r.to_group)))
+                    ELSE false END)
         THEN
             v_why := 'still_referenced';
         ELSE
