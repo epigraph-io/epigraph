@@ -1,11 +1,15 @@
 -- Undo migration 546 (links_follow_both_ends): put 491's
 -- `epigraph_propagate_tenancy` back, and drop the trigger
--- `edges_tenancy_source_link_hold` with its function.
+-- `edges_tenancy_source_link_hold` with its function, and the table
+-- `plan_kept_links`.
 --
 -- READ FIRST: the database then re-meets a moved claim's links without reading an
 -- analysis, experiment or result at their other end, and a publish decides on
--- its own which links become public. No binary depends on 546. No row changes:
--- a link 546 narrowed or kept private stays so.
+-- its own which links become public. ROLL THE BINARIES BACK FIRST: one with 546
+-- reads `plan_kept_links`, and its privatization jobs fail without it (nothing is
+-- moved). Revert the plans that touched such links before this, or note the
+-- table's rows: they alone say what the links were. No link changes: one that 546
+-- narrowed, held or kept private stays so.
 --
 -- ORDER: before `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and
 -- `426-undo.sql` (546's propagation reads the columns the last two drop), and
@@ -27,7 +31,7 @@ DECLARE v_got text;
 BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_propagate_tenancy()');
-    IF v_got IS NULL OR NOT (v_got = ANY (ARRAY['38c484d5c3b01d407264787b872bf4cb', 'a1d8a5816a421a3fcebd213220fb4826'])) THEN
+    IF v_got IS NULL OR NOT (v_got = ANY (ARRAY['0593db6f8fed5aea43c041e2206408f8', 'a1d8a5816a421a3fcebd213220fb4826'])) THEN
         RAISE EXCEPTION '546-undo: epigraph_propagate_tenancy (prosrc md5 %) is neither '
                         '546''s body nor 491''s: a later migration re-stated it. Undo that migration first; '
                         'nothing was changed', COALESCE(v_got, '(absent)')
@@ -50,6 +54,7 @@ END $$;
 
 DROP TRIGGER IF EXISTS edges_tenancy_source_link_hold ON public.edges;
 DROP FUNCTION IF EXISTS public.epigraph_edges_source_link_hold();
+DROP TABLE IF EXISTS public.plan_kept_links;
 
 CREATE OR REPLACE FUNCTION public.epigraph_propagate_tenancy() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER

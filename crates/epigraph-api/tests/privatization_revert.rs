@@ -1457,6 +1457,7 @@ async fn a_publish_counts_only_for_the_team_that_gets_the_source_back(pool: PgPo
     assert_eq!(found, wanted);
 }
 
+
 /// The first plan's group publishes the source it holds, so the source is that
 /// group's from then on, and a second plan takes it from there. Now a publish of
 /// the target gives the link when it is that group's, and not when it is the
@@ -1869,6 +1870,272 @@ async fn a_revert_gives_back_the_links_of_an_experiment_and_its_result(pool: PgP
     fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
     for (edge, before) in &links {
         assert_eq!(&link_pair(&pool, *edge).await, before);
+    }
+}
+
+/// `(visibility, owner, co-owner, declared owner)`.
+type Whole = (String, Uuid, Option<Uuid>, Option<Uuid>);
+
+async fn whole(pool: &PgPool, edge: Uuid) -> Whole {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id, co_owner_group_id, declared_owner_group_id \
+           FROM edges WHERE id = $1",
+    )
+    .bind(edge)
+    .fetch_one(pool)
+    .await
+    .expect("read the link")
+}
+
+/// The groups a reader needs, all of them.
+fn needs(w: &Whole) -> Vec<Uuid> {
+    assert_eq!(w.0, "group", "the link is private");
+    let mut g: Vec<Uuid> = std::iter::once(w.1).chain(w.2).collect();
+    g.sort();
+    g
+}
+
+/// Private links with the tuple `pair` and no declaration, as older rows may
+/// stand: between `claim`, its experiment, result and analysis and `far`, both
+/// ways round, and between the last three and the claim's evidence.
+async fn undeclared_links(
+    pool: &PgPool,
+    agent: Uuid,
+    claim: Uuid,
+    far: Uuid,
+    pair: (Uuid, Option<Uuid>),
+) -> Vec<(String, Uuid)> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "WITH x AS (INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+                    VALUES ($1, $2, 'p') RETURNING id), \
+              a AS (INSERT INTO analyses (analysis_type, method_description, agent_id, \
+                                          concluded_claim_ids) \
+                    VALUES ('t', 'x', $2, ARRAY[$1]) RETURNING id), \
+              v AS (INSERT INTO evidence (claim_id, evidence_type, content_hash) \
+                    VALUES ($1, 'observation', \
+                            sha256(convert_to(gen_random_uuid()::text, 'UTF8'))) RETURNING id) \
+         SELECT id FROM x UNION ALL SELECT id FROM a UNION ALL SELECT id FROM v",
+    )
+    .bind(claim)
+    .bind(agent)
+    .fetch_all(pool)
+    .await
+    .expect("seed what follows the claim");
+    let [x, a, v] = ids[..] else {
+        panic!("three rows")
+    };
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(pool)
+    .await
+    .expect("seed the result");
+    let mut pairs = vec![((claim, "claim"), (far, "claim"))];
+    for near in [(x, "experiment"), (r, "experiment_result"), (a, "analysis")] {
+        pairs.push((near, (far, "claim")));
+        pairs.push((near, (v, "evidence")));
+    }
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    let mut links = Vec::new();
+    for (one, two) in pairs {
+        for (s, t) in [(one, two), (two, one)] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, visibility, owner_group_id, co_owner_group_id) \
+                 VALUES ($1, $2, $3, $4, 'supports', 'group', $5, $6) RETURNING id",
+            )
+            .bind(s.0)
+            .bind(s.1)
+            .bind(t.0)
+            .bind(t.1)
+            .bind(pair.0)
+            .bind(pair.1)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("write the link");
+            links.push((format!("{} to {}", s.1, t.1), id));
+        }
+    }
+    tx.commit().await.expect("commit");
+    links
+}
+
+/// A plan narrows a claim, out of the public or out of another group. The
+/// private links around it that belong to a third group, with no declaration,
+/// are never opened to the plan's group, and its revert gives each of them back
+/// exactly as it was. A link that stood on the meet of its ends goes with the
+/// claim, and comes back with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_keeps_and_gives_back_a_third_groups_undeclared_links(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let world = team_beside(&pool, &team).await;
+    let third = fx::World::seed(&pool).await.target_group;
+    let fourth = fx::World::seed(&pool).await.target_group;
+    let nobody = Uuid::from_u128(0xdead);
+    let target = world.target_group;
+    let (far, _) = another_teams_claim(&pool).await;
+    for private in [false, true] {
+        let claim =
+            viewer_fixture::seed_group_claim(&pool, team.actor, team.target_group, "moves").await;
+        if !private {
+            fx::publicize(&pool, &team, claim).await;
+        }
+        let mut cases = Vec::new();
+        for (pair, want) in [
+            ((third, None), vec![third, target]),
+            ((third, Some(fourth)), vec![third, nobody]),
+        ] {
+            cases.push((
+                undeclared_links(&pool, team.actor, claim, far, pair).await,
+                want,
+            ));
+        }
+        if private {
+            let own = (team.target_group, None);
+            let links = undeclared_links(&pool, team.actor, claim, far, own).await;
+            cases.push((links, vec![target]));
+        }
+        let mut before = Vec::new();
+        for (links, _) in &cases {
+            for (_, link) in links {
+                before.push(whole(&pool, *link).await);
+            }
+        }
+
+        let plan = hold_from_a_plan(&pool, &scoped, &world, claim).await;
+        let mut wrong = Vec::new();
+        for (links, want) in &cases {
+            let mut want = want.clone();
+            want.sort();
+            for (kinds, link) in links {
+                let now = needs(&whole(&pool, *link).await);
+                if now != want {
+                    wrong.push(format!("{kinds}: {now:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "applied, private {private}: {wrong:#?}");
+        let ids: Vec<Uuid> = cases.iter().flat_map(|c| &c.0).map(|l| l.1).collect();
+        let named: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM privatization_audit \
+              WHERE entity_id = ANY($1) AND action IN ('edge.hold', 'edge.unmet')",
+        )
+        .bind(&ids)
+        .fetch_one(&pool)
+        .await
+        .expect("count the held links on the plan's trail");
+        assert_eq!(named, 0, "the plan's trail names no group of theirs");
+
+        fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+        let mut was = before.into_iter();
+        for (links, _) in &cases {
+            for (kinds, link) in links {
+                let (now, was) = (whole(&pool, *link).await, was.next().expect("a tuple"));
+                if now != was {
+                    wrong.push(format!("{kinds}: {now:?}, was {was:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "reverted, private {private}: {wrong:#?}");
+    }
+}
+
+/// A third group's undeclared link gets another group by an operator's hand while
+/// a plan holds its end. The revert leaves it so, and the next plan gives back
+/// that, not what the first plan found.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_decided_about_during_a_plan_is_not_given_back(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let third = fx::World::seed(&pool).await.target_group;
+    let fourth = fx::World::seed(&pool).await.target_group;
+    let (one, two) = (fx::World::seed(&pool).await, fx::World::seed(&pool).await);
+    let claim = published_claim(&pool, &team, "moves twice").await;
+    let far = published_claim(&pool, &team, "stays").await;
+    let links = undeclared_links(&pool, team.actor, claim, far, (third, None)).await;
+
+    let plan = hold(&pool, &scoped, &one, claim).await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    for (kinds, link) in &links {
+        let moved = sqlx::query(
+            "UPDATE edges SET owner_group_id = $2, co_owner_group_id = NULL \
+              WHERE id = $1 AND owner_group_id <> $2",
+        )
+        .bind(link)
+        .bind(fourth)
+        .execute(&mut *tx)
+        .await
+        .expect("decide about the link");
+        assert_eq!(moved.rows_affected(), 1, "{kinds}");
+    }
+    tx.commit().await.expect("commit");
+    fx::run_plan(&pool, &one, &scoped, plan, "reverting").await;
+    let theirs = ("group".to_string(), fourth, None, None);
+    for (kinds, link) in &links {
+        assert_eq!(whole(&pool, *link).await, theirs, "reverted: {kinds}");
+    }
+
+    let plan = hold(&pool, &scoped, &two, claim).await;
+    let mut want = vec![fourth, two.target_group];
+    want.sort();
+    for (kinds, link) in &links {
+        assert_eq!(needs(&whole(&pool, *link).await), want, "held: {kinds}");
+    }
+    fx::run_plan(&pool, &two, &scoped, plan, "reverting").await;
+    for (kinds, link) in &links {
+        assert_eq!(whole(&pool, *link).await, theirs, "reverted again: {kinds}");
+    }
+}
+
+/// Two plans hold the two ends of a third group's undeclared link. In every
+/// order of the applies and the reverts the link is as it was once both ends are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_plans_give_a_third_groups_undeclared_link_back(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let third = fx::World::seed(&pool).await.target_group;
+    let worlds = [fx::World::seed(&pool).await, fx::World::seed(&pool).await];
+    for order in [[0, 1], [1, 0]] {
+        for back in [[0, 1], [1, 0]] {
+            let ends = [
+                published_claim(&pool, &team, "one end").await,
+                published_claim(&pool, &team, "the other").await,
+            ];
+            let links = undeclared_links(&pool, team.actor, ends[0], ends[1], (third, None)).await;
+            let mut before = Vec::new();
+            for (_, link) in &links {
+                before.push(whole(&pool, *link).await);
+            }
+            let mut plans = [Uuid::nil(); 2];
+            for i in order {
+                plans[i] = hold(&pool, &scoped, &worlds[i], ends[i]).await;
+            }
+            for i in back {
+                for (kinds, link) in &links {
+                    let now = needs(&whole(&pool, *link).await);
+                    assert!(now.contains(&third), "{kinds}, {order:?}, {back:?}");
+                }
+                fx::run_plan(&pool, &worlds[i], &scoped, plans[i], "reverting").await;
+            }
+            for ((kinds, link), was) in links.iter().zip(before) {
+                assert_eq!(
+                    whole(&pool, *link).await,
+                    was,
+                    "{kinds}, applied {order:?}, reverted {back:?}"
+                );
+            }
+        }
     }
 }
 

@@ -383,7 +383,7 @@ function | epigraph_privatization_plan_guard() | owner=<migrator> | security=inv
 function | epigraph_promote_hypothesis_bbas(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=68b6947bae12a8198d3584b919c76863 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_promote_hypothesis_factors(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=eada6b87f08b7e9057b9d14dcc6c5ea3 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_prompt_parts_key(p_names text[], p_hashes bytea[], p_refused text[], p_in_prompt jsonb) | owner=<migrator> | security=invoker | lang=sql | leakproof=false | md5=f86b60271819d976698f4c6de6720f07 | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_propagate_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=38c484d5c3b01d407264787b872bf4cb | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_propagate_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=0593db6f8fed5aea43c041e2206408f8 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_propose_admin_act(p_kind text, p_args jsonb, p_reason text, p_jti text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=2058492076b9a1c2e93e62096ab2acc5 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_provenance_log_append_only() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=ad266e1b9885e8b546aba15cc6a6d7be | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_provenance_log_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=4b531b1582cd7a582d646d4a1f40f0e5 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -680,6 +680,7 @@ table | pending_admin_acts | owner=<migrator> | rls=true | force_rls=true
 table | person_authenticators | owner=<migrator> | rls=true | force_rls=true
 table | person_team_groups | owner=<migrator> | rls=false | force_rls=false
 table | perspectives | owner=<migrator> | rls=true | force_rls=true
+table | plan_kept_links | owner=<migrator> | rls=false | force_rls=false
 table | platform_roles | owner=<migrator> | rls=true | force_rls=true
 table | privatization_audit | owner=<migrator> | rls=true | force_rls=true
 table | privatization_plan_items | owner=<migrator> | rls=true | force_rls=true
@@ -2084,6 +2085,7 @@ grant | table | person_authenticators | epigraph_maintenance | INSERT,SELECT,UPD
 grant | table | person_team_groups | epigraph_maintenance | INSERT,SELECT
 grant | table | perspectives | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | perspectives | epigraph_maintenance | INSERT,SELECT,UPDATE
+grant | table | plan_kept_links | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | platform_roles | epigraph_app | SELECT
 grant | table | platform_roles | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | privatization_audit | epigraph_app | INSERT,SELECT

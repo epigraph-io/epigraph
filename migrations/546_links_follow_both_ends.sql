@@ -14,13 +14,25 @@
 -- claim, so its links to anything else follow it.
 --
 -- The statement still only narrows (`m.v = 'group'`, 120), and a declared link
--- keeps 284's rule. Those rows have their new pair by then: 472's and 426's
+-- keeps 284's rule. A private link with NO declaration takes the meet of its ends
+-- when each of its groups was one of theirs before the move. When it has a group
+-- neither end was private to, it keeps its own groups and is asked for its ends'
+-- too, as if it had declared them (396 does the same for the links of a claim's
+-- evidence); where that is more than two groups, the pair is recorded as its
+-- declaration and the link is held (470). So a link of a third group stays that
+-- group's, and a move opens it to nobody else.
+--
+-- The rows that follow a claim have their new pair by then: 472's and 426's
 -- follows are row triggers, and this is a statement trigger. Locks: the rows
 -- are locked by those follows, before any link, as before.
 --
 -- A move back to public is a publish's or a revert's work, not this trigger's;
 -- a revert re-meets the links of the same rows
--- (`PrivatizationRepository::give_back_boundary_meet_conn`).
+-- (`PrivatizationRepository::give_back_boundary_meet_conn`). What a link with
+-- a group of its own was cannot be told from it afterwards, so a privatization
+-- plan's job notes it in `plan_kept_links` before it moves an end, and the revert
+-- gives it back from there (`PlanKeptLink`). The job's maintenance session alone
+-- reads the table.
 --
 -- ===================================================================
 -- 2. A PUBLISH AND THE GROUP THAT STATES THE LINK
@@ -59,7 +71,9 @@
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
 --
--- After 491 and 482. No order against the binaries. No row is changed. CREATE
+-- After 491 and 482. BEFORE the binaries built with it: their privatization jobs
+-- read `plan_kept_links` and fail without it, moving nothing. An older binary runs
+-- on it as before. No row is changed. CREATE
 -- TRIGGER takes SHARE ROW EXCLUSIVE on `edges` until the commit: link writers
 -- wait, readers do not. PRECONDITION: the live `epigraph_propagate_tenancy` is
 -- 491's (md5 of prosrc), else 55000 and nothing is changed.
@@ -95,6 +109,7 @@ DECLARE t text; expected bigint; actual bigint; pin_skip text;
           'claim_neighborhood_membership','claim_signature_revocations',
           'claim_embeddings'];
         writer_tables text[] := ARRAY['evidence','mass_functions','reasoning_traces'];
+        off_meet uuid[];
 BEGIN
     -- The firing gate. MUST stay ahead of the assertion below.
     IF NOT EXISTS (
@@ -107,6 +122,71 @@ BEGIN
         RAISE EXCEPTION 'epigraph tenancy: propagation requires a maintenance-role '
                         'owner; refusing to run RLS-filtered' USING ERRCODE = '42501';
     END IF;
+    -- 546: the private links with no declaration that belong to a group neither of
+    -- their ends was private to before this statement. Asked here, ahead of the
+    -- loop: a claim's evidence still has its old pair. The claims' old pairs are `prev`'s; an
+    -- experiment, a result and an analysis have their new pair by now, so their
+    -- old one is worked out as 426 and 472 do. `g` is the group an end was
+    -- private to, NULL for a public one. (Scalar sub-selects with a LIMIT: the
+    -- oracle is estimated at 1000 rows, which would have the planner compile.)
+    WITH concluded AS MATERIALIZED (
+        SELECT an.id, an.agent_id, k.ids, k.found, k.owners
+          FROM (SELECT DISTINCT a.id, a.agent_id, a.concluded_claim_ids
+                  FROM prev p JOIN public.analyses a ON a.concluded_claim_ids @> ARRAY[p.id]) an
+         CROSS JOIN LATERAL (
+               SELECT count(*) AS ids, count(c.id) AS found,
+                      COALESCE(array_agg(DISTINCT COALESCE(p.owner_group_id, c.owner_group_id))
+                                   FILTER (WHERE COALESCE(p.visibility, c.visibility) <> 'public'),
+                               '{}'::uuid[]) AS owners
+                 FROM (SELECT DISTINCT unnest(an.concluded_claim_ids) AS id) u
+                 LEFT JOIN public.claims c ON c.id = u.id
+                 LEFT JOIN prev p ON p.id = u.id) k
+    ), moved AS MATERIALIZED (
+        SELECT 'claim'::text AS ty, p.id, (SELECT p.owner_group_id WHERE p.visibility <> 'public') AS g
+          FROM prev p
+        UNION ALL
+        SELECT 'experiment', ex.id, (SELECT p.owner_group_id WHERE p.visibility <> 'public')
+          FROM prev p JOIN public.experiments ex ON ex.hypothesis_id = p.id
+        UNION ALL
+        SELECT 'experiment_result', er.id,
+               (SELECT p.owner_group_id WHERE p.visibility <> 'public')
+          FROM prev p JOIN public.experiments ex ON ex.hypothesis_id = p.id
+          JOIN public.experiment_results er ON er.experiment_id = ex.id
+        UNION ALL
+        SELECT 'analysis', k.id,
+               COALESCE((SELECT k.owners[1] WHERE cardinality(k.owners) = 1 AND k.found = k.ids),
+                        (SELECT pg.id FROM public.groups pg
+                          WHERE (cardinality(k.owners) > 1 OR k.found < k.ids)
+                            AND pg.did_key = 'did:epigraph:personal:' || k.agent_id::text
+                            AND pg.kind = 'personal' AND pg.created_by_agent_id = k.agent_id))
+          FROM concluded k
+    ), private AS MATERIALIZED (
+        SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+               array_remove(ARRAY[x.owner_group_id, x.co_owner_group_id], NULL) AS pair
+          FROM (SELECT ms.ty, ms.id AS end_id, 's' AS side FROM moved ms
+                UNION ALL SELECT mt.ty, mt.id, 't' FROM moved mt) m
+         CROSS JOIN LATERAL (
+               SELECT xs.* FROM public.edges xs
+                WHERE m.side = 's' AND xs.source_id = m.end_id AND xs.source_type = m.ty
+               UNION ALL
+               SELECT xt.* FROM public.edges xt
+                WHERE m.side = 't' AND xt.target_id = m.end_id AND xt.target_type = m.ty) x
+         WHERE x.visibility = 'group' AND x.declared_owner_group_id IS NULL
+    )
+    SELECT array_agg(DISTINCT x.id) INTO off_meet
+      FROM private x
+      LEFT JOIN moved ms ON ms.id = x.source_id AND ms.ty = x.source_type
+      LEFT JOIN moved mt ON mt.id = x.target_id AND mt.ty = x.target_type
+     CROSS JOIN LATERAL (
+           SELECT array_remove(ARRAY[
+                    COALESCE(ms.g, (SELECT n.g FROM public.epigraph_node_tenancy(
+                                             x.source_id, x.source_type) n
+                                     WHERE ms.id IS NULL AND n.v <> 'public' LIMIT 1)),
+                    COALESCE(mt.g, (SELECT n.g FROM public.epigraph_node_tenancy(
+                                             x.target_id, x.target_type) n
+                                     WHERE mt.id IS NULL AND n.v <> 'public' LIMIT 1))],
+                  NULL) AS meet) e
+     WHERE NOT x.pair <@ e.meet;
     FOREACH t IN ARRAY derived LOOP
         -- 110: a PINNED evidence row is left to the statement after the loop.
         -- (An IF, not a conditional expression: `tenancy_triggers.rs` counts
@@ -220,12 +300,20 @@ BEGIN
     -- with its declaration (the privatization re-meet's rule) and a derived
     -- edge the meet itself. `m.v` stays the MEET's visibility, so the
     -- statement still writes only where the meet is `group`.
+    -- 546: a link of `off_meet` narrows only as well: its own pair stands in for
+    -- the declaration it does not have (396 does so for the links of evidence),
+    -- unless the meet names every group of it already. Where they and the meet
+    -- ask for more than two groups, the pair is recorded as the declaration and
+    -- the link is held (470), so it opens to its own groups once there is room.
     UPDATE public.edges e
        SET owner_group_id    = m.g,
            visibility        = m.v,
-           co_owner_group_id = m.co
+           co_owner_group_id = m.co,
+           declared_owner_group_id    = COALESCE(m.hg, e.declared_owner_group_id),
+           declared_co_owner_group_id = COALESCE(m.hco, e.declared_co_owner_group_id)
       FROM (
-        SELECT mm.id, d.g, mm.v, d.co
+        SELECT mm.id, COALESCE(h.owner_group_id, d.g) AS g, mm.v, COALESCE(h.nobody, d.co) AS co,
+               h.owner_group_id AS hg, h.co_owner_group_id AS hco
           FROM (
         SELECT DISTINCT e2.id, e2.dg, e2.dco,
                CASE WHEN s.v = 'public' AND t.v = 'public'
@@ -339,7 +427,18 @@ BEGIN
                             tn.visibility, ty.visibility, tq.visibility, tk.visibility,
                             'public'::character varying(16)) AS v) t
           ) mm
-          CROSS JOIN LATERAL public.epigraph_edge_declared_meet(mm.dg, mm.dco, mm.v, mm.g, mm.co) d
+          LEFT JOIN (SELECT o.id, o.owner_group_id, o.co_owner_group_id
+                       FROM unnest(off_meet) AS u(id) JOIN public.edges o ON o.id = u.id) k
+                 ON k.id = mm.id
+                AND NOT (array_remove(ARRAY[k.owner_group_id, k.co_owner_group_id], NULL)
+                         <@ array_remove(ARRAY[mm.g, mm.co], NULL))
+          CROSS JOIN LATERAL public.epigraph_edge_declared_meet(
+                COALESCE(mm.dg, k.owner_group_id), COALESCE(mm.dco, k.co_owner_group_id),
+                mm.v, mm.g, mm.co) d
+          LEFT JOIN LATERAL (
+                SELECT k.owner_group_id, k.co_owner_group_id,
+                       '00000000-0000-0000-0000-00000000dead'::uuid AS nobody
+                 WHERE d.unmet AND k.id IS NOT NULL) h ON true
       ) m
      WHERE e.id = m.id
        AND m.g IS NOT NULL
@@ -411,6 +510,33 @@ END $$;
 COMMENT ON FUNCTION public.epigraph_edges_source_link_hold() IS
     'Migration 546: a publish makes a link public only when its actor or the person who stated '
     'the link writes for the group of the link''s source; otherwise the link stays as it was.';
+
+CREATE TABLE public.plan_kept_links (
+    edge_id uuid PRIMARY KEY,
+    origin  uuid[] NOT NULL,
+    ends    uuid[] NOT NULL,
+    stands  uuid[] NOT NULL,
+    kept_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT plan_kept_links_shape CHECK (
+        cardinality(origin) = 2 AND origin[1] IS NOT NULL AND cardinality(stands) = 4)
+);
+COMMENT ON TABLE public.plan_kept_links IS
+    'Migration 546: the private links with no declaration that belonged to a group neither end was '
+    'private to when a privatization plan moved an end. `origin` is (owner, co-owner) before the first '
+    'move, `ends` the meet of the ends then, `stands` (owner, co-owner, declared owner, declared '
+    'co-owner) as the plans'' job last wrote it. A revert reads it to give the link back exactly, '
+    'and passes a link that has another tuple by now. Read and written by the job alone.';
+
+REVOKE ALL ON public.plan_kept_links FROM PUBLIC;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
+        EXECUTE 'REVOKE ALL ON public.plan_kept_links FROM epigraph_app';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.plan_kept_links '
+                'TO epigraph_maintenance';
+    END IF;
+END $$;
 
 REVOKE EXECUTE ON FUNCTION public.epigraph_propagate_tenancy() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.epigraph_edges_source_link_hold() FROM PUBLIC;

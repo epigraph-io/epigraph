@@ -962,7 +962,303 @@ async fn a_link_of_an_experiment_or_result_is_met_with_its_pair(pool: PgPool) {
 }
 
 // ===========================================================================
-// 3. The migration and its undo
+// 3. A private link that is not on the meet of its ends, with no declaration
+// ===========================================================================
+
+/// The reserved group without members.
+const NOBODY: Uuid = Uuid::from_u128(0xdead);
+
+/// A private link with no declaration, as an older row may stand: written past
+/// the triggers, which would record one.
+async fn undeclared_link(
+    pool: &PgPool,
+    s: (Uuid, &str),
+    t: (Uuid, &str),
+    pair: (Uuid, Option<Uuid>),
+) -> Uuid {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id, co_owner_group_id) \
+         VALUES ($1, $2, $3, $4, 'supports', 'group', $5, $6) RETURNING id",
+    )
+    .bind(s.0)
+    .bind(s.1)
+    .bind(t.0)
+    .bind(t.1)
+    .bind(pair.0)
+    .bind(pair.1)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("the older tuple");
+    tx.commit().await.expect("commit");
+    id
+}
+
+/// The groups a reader needs, all of them. Empty for a public link.
+fn needs(t: &Tuple) -> Vec<Uuid> {
+    let mut g: Vec<Uuid> = if t.0 == "public" {
+        Vec::new()
+    } else {
+        std::iter::once(t.1).chain(t.2).collect()
+    };
+    g.sort();
+    g
+}
+
+fn all_of(groups: &[Uuid]) -> Vec<Uuid> {
+    let mut g = groups.to_vec();
+    g.sort();
+    g
+}
+
+/// The claim that moves, what follows it, and a link from and to each of them.
+struct Around {
+    /// `(the case, the link)`.
+    links: Vec<(String, Uuid)>,
+}
+
+/// `claim` with its evidence, experiment, result and analysis, and a link with
+/// the tuple `pair` between each of them and `far`, both ways round; and from
+/// the last three to the claim's own evidence.
+async fn around(
+    pool: &PgPool,
+    agent: Uuid,
+    claim: Uuid,
+    far: Uuid,
+    pair: (Uuid, Option<Uuid>),
+) -> Around {
+    let evidence: Uuid = sqlx::query_scalar(
+        "INSERT INTO evidence (claim_id, evidence_type, content_hash) \
+         VALUES ($1, 'observation', sha256(convert_to(gen_random_uuid()::text, 'UTF8'))) \
+         RETURNING id",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("seed the evidence");
+    let (x, r) = experiment(pool, agent, claim).await;
+    let a = analysis(pool, agent, &[claim]).await;
+    let mut links = Vec::new();
+    for near in [
+        (claim, "claim"),
+        (x, "experiment"),
+        (r, "experiment_result"),
+        (a, "analysis"),
+    ] {
+        let mut ends = vec![(far, "claim")];
+        if near.1 != "claim" {
+            ends.push((evidence, "evidence"));
+        }
+        for other in ends {
+            let kinds = (near.1, other.1);
+            links.push((
+                format!("{} to {}", kinds.0, kinds.1),
+                undeclared_link(pool, near, other, pair).await,
+            ));
+            links.push((
+                format!("{} to {}", kinds.1, kinds.0),
+                undeclared_link(pool, other, near, pair).await,
+            ));
+        }
+    }
+    Around { links }
+}
+
+/// Every link needs `want`, and nobody reads one who did not before.
+async fn assert_needs(pool: &PgPool, around: &Around, before: &[Uuid], want: &[Uuid], case: &str) {
+    let mut wrong = Vec::new();
+    for (kinds, link) in &around.links {
+        let now = needs(&tuple(pool, *link).await);
+        if now != all_of(want)
+            || !before
+                .iter()
+                .all(|g| now.contains(g) || now.contains(&NOBODY))
+        {
+            wrong.push(format!("{kinds}: {now:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{case}, want {want:?}: {wrong:#?}");
+}
+
+/// Re-tenant a claim as an operator's repair does.
+async fn retenant(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("move the claim");
+}
+
+/// A claim leaves the public, or one group for another. A private link with no
+/// declaration that belongs to a third group stays that group's, and is asked
+/// for the claim's group too. A link that stood on the meet of its ends follows
+/// the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_third_groups_private_link_is_not_handed_over_with_the_claim(pool: PgPool) {
+    let (author, team) = fixture::seed_agent_with_group(&pool, "546-author").await;
+    let (_, home) = fixture::seed_agent_with_group(&pool, "546-home").await;
+    let (_, third) = fixture::seed_agent_with_group(&pool, "546-third").await;
+    let far = public_claim_of(&pool, author, home, "546 far").await;
+
+    let open = public_claim_of(&pool, author, team, "546 open").await;
+    let links = around(&pool, author, open, far, (third, None)).await;
+    set_visibility(&pool, open, "group").await;
+    assert_needs(&pool, &links, &[third], &[third, team], "public to group").await;
+
+    // The third group's link asks for the first team too by now, and three groups
+    // do not fit: nobody reads it.
+    retenant(&pool, open, home).await;
+    assert_needs(
+        &pool,
+        &links,
+        &[third, team],
+        &[third, NOBODY],
+        "a second move",
+    )
+    .await;
+
+    let shared = fixture::seed_group_claim(&pool, author, team, "546 shared").await;
+    let links = around(&pool, author, shared, far, (third, None)).await;
+    let own = around(&pool, author, shared, far, (team, None)).await;
+    retenant(&pool, shared, home).await;
+    assert_needs(&pool, &links, &[third], &[third, home], "group to group").await;
+    assert_needs(&pool, &own, &[], &[home], "on the meet").await;
+}
+
+/// A third group's link with two owners, or one whose far end is private to yet
+/// another group, asks for three groups after the move. Two columns cannot say
+/// that: nobody reads it, and it opens to its own groups again once its ends
+/// leave room.
+#[sqlx::test(migrations = "../../migrations")]
+async fn three_groups_that_do_not_fit_end_narrower(pool: PgPool) {
+    let (author, team) = fixture::seed_agent_with_group(&pool, "546-author").await;
+    let (_, home) = fixture::seed_agent_with_group(&pool, "546-home").await;
+    let (_, third) = fixture::seed_agent_with_group(&pool, "546-third").await;
+    let (_, fourth) = fixture::seed_agent_with_group(&pool, "546-fourth").await;
+    let far = public_claim_of(&pool, author, home, "546 far").await;
+
+    let open = public_claim_of(&pool, author, team, "546 open").await;
+    let links = around(&pool, author, open, far, (third, Some(fourth))).await;
+    set_visibility(&pool, open, "group").await;
+    assert_needs(&pool, &links, &[third], &[third, NOBODY], "two owners").await;
+    set_visibility(&pool, open, "public").await;
+    assert_needs(&pool, &links, &[third], &[third, fourth], "public again").await;
+
+    let hidden = fixture::seed_group_claim(&pool, author, fourth, "546 hidden").await;
+    let open = public_claim_of(&pool, author, team, "546 open too").await;
+    let link = undeclared_link(&pool, (open, "claim"), (hidden, "claim"), (third, None)).await;
+    set_visibility(&pool, open, "group").await;
+    assert_eq!(
+        needs(&tuple(&pool, link).await),
+        all_of(&[third, NOBODY]),
+        "a private far end"
+    );
+}
+
+/// The same when the claim's own person takes it back, out of the public and
+/// out of a team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_take_back_hands_over_no_third_groups_link(pool: PgPool) {
+    fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let (person, home) = fixture::seed_human_operator(&pool, "546-person").await;
+    let team = fixture::verb_team_group(&pool, "546 team", person).await;
+    let (_, third) = fixture::seed_agent_with_group(&pool, "546-third").await;
+    let (_, fourth) = fixture::seed_agent_with_group(&pool, "546-fourth").await;
+    let far = public_claim_of(&pool, person, third, "546 far").await;
+    let act = |sql: &'static str, claim: Uuid, want: &'static str| {
+        let pool = &pool;
+        async move {
+            let viewer = Viewer::resolve(pool, person).await.expect("viewer");
+            let out: String = fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+                stamp(&mut conn, Some(&viewer), person).await;
+                let out = sqlx::query_scalar(sql)
+                    .bind(vec![claim])
+                    .bind(team)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("the act");
+                stamp(&mut conn, None, person).await;
+                (conn, out)
+            })
+            .await;
+            assert_eq!(out, want, "PREMISE");
+        }
+    };
+
+    let draft = fixture::seed_group_claim(&pool, person, team, "546 published").await;
+    publish(&pool, person, draft).await;
+    let one = around(&pool, person, draft, far, (third, None)).await;
+    let two = around(&pool, person, draft, far, (third, Some(fourth))).await;
+    let own = around(&pool, person, draft, far, (team, None)).await;
+    act(
+        "SELECT outcome FROM public.epigraph_narrow_claims($1, 'group', 'x') \
+          WHERE $2::uuid IS NOT NULL",
+        draft,
+        "narrowed",
+    )
+    .await;
+    assert_needs(&pool, &one, &[third], &[third, team], "out of the public").await;
+    assert_needs(&pool, &two, &[third], &[third, NOBODY], "two owners").await;
+    assert_needs(&pool, &own, &[team], &[team], "the team's own").await;
+
+    let shared = fixture::seed_group_claim(&pool, person, home, "546 shared").await;
+    act(
+        "SELECT outcome FROM public.epigraph_share_claims_with_team($1, $2, 'x')",
+        shared,
+        "shared",
+    )
+    .await;
+    let one = around(&pool, person, shared, far, (third, None)).await;
+    let two = around(&pool, person, shared, far, (third, Some(fourth))).await;
+    let own = around(&pool, person, shared, far, (team, None)).await;
+    act(
+        "SELECT outcome FROM public.epigraph_narrow_claims($1, 'private', 'x') \
+          WHERE $2::uuid IS NOT NULL",
+        shared,
+        "narrowed",
+    )
+    .await;
+    assert_needs(&pool, &one, &[third], &[third, home], "out of the team").await;
+    assert_needs(&pool, &two, &[third], &[third, NOBODY], "two owners").await;
+    assert_needs(&pool, &own, &[], &[home], "on the meet").await;
+}
+
+/// An analysis of several claims stands on none of their groups alone. Its link
+/// that stood on the meet follows it from one state to the next, and a third
+/// group's does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_of_an_analysis_of_several_claims_is_asked_where_it_stood(pool: PgPool) {
+    let (author, team) = fixture::seed_agent_with_group(&pool, "546-author").await;
+    let (_, home) = fixture::seed_agent_with_group(&pool, "546-home").await;
+    let (_, third) = fixture::seed_agent_with_group(&pool, "546-third").await;
+    let far = public_claim_of(&pool, author, home, "546 far").await;
+    let one = public_claim_of(&pool, author, home, "546 one").await;
+    let two = public_claim_of(&pool, author, home, "546 two").await;
+    let a = analysis(&pool, author, &[one, two]).await;
+    let meet = seeded_edge(&pool, (a, "analysis"), (far, "claim"), "supports").await;
+    let theirs = undeclared_link(&pool, (a, "analysis"), (far, "claim"), (third, None)).await;
+
+    // To the first claim's group, then (two groups) to the author's own, then,
+    // with both claims in one group, to that one: there is room again.
+    for (claim, group, own, asked) in [
+        (one, home, home, vec![third, home]),
+        (two, third, team, vec![third, NOBODY]),
+        (one, third, third, vec![third, home]),
+    ] {
+        retenant(&pool, claim, group).await;
+        assert_eq!(tuple(&pool, meet).await, private_to(own), "on the meet");
+        assert_eq!(needs(&tuple(&pool, theirs).await), all_of(&asked));
+    }
+}
+
+// ===========================================================================
+// 4. The migration and its undo
 // ===========================================================================
 
 fn up_to(max: i64) -> Migrator {

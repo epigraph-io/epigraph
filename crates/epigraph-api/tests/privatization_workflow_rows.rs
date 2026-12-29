@@ -274,6 +274,94 @@ async fn a_fully_privatized_plans_row_moves_and_a_revert_restores_it_exactly(poo
     );
 }
 
+/// (2b) A third group's private links with no declaration, at a row that moves
+/// with its plan, keep that group and are asked for the target group too. The
+/// revert puts each back exactly, also where a link names two groups of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_moved_row_keeps_a_third_groups_undeclared_links(pool: PgPool) {
+    type Tuple = (String, Uuid, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+    async fn tuples(pool: &PgPool, ids: &[Uuid]) -> Vec<Tuple> {
+        sqlx::query_as(
+            "SELECT visibility::text, owner_group_id, co_owner_group_id, \
+                    declared_owner_group_id, declared_co_owner_group_id \
+               FROM edges WHERE id = ANY($1) ORDER BY array_position($1, id)",
+        )
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .expect("read the links")
+    }
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (_, owner) = viewer_fixture::seed_agent_with_group(&pool, "wf-row-owner").await;
+    let (_, third) = viewer_fixture::seed_agent_with_group(&pool, "wf-third").await;
+    let (_, fourth) = viewer_fixture::seed_agent_with_group(&pool, "wf-fourth").await;
+    let step = structural_claim(&pool, &world, "third group's links, step", 2).await;
+    let far = structural_claim(&pool, &world, "third group's links, far end", 3).await;
+    let wf = workflow_row(&pool, "third-groups-links", "public", owner).await;
+    executes(&pool, wf, step, 2).await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    let mut links = Vec::new();
+    for co in [None, Some(fourth)] {
+        for (s, t) in [
+            ((far, "claim"), (wf, "workflow")),
+            ((wf, "workflow"), (far, "claim")),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, visibility, owner_group_id, co_owner_group_id) \
+                 VALUES ($1, $2, $3, $4, 'supports', 'group', $5, $6) RETURNING id",
+            )
+            .bind(s.0)
+            .bind(s.1)
+            .bind(t.0)
+            .bind(t.1)
+            .bind(third)
+            .bind(co)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("write the link");
+            links.push(id);
+        }
+    }
+    tx.commit().await.expect("commit");
+    let before = tuples(&pool, &links).await;
+
+    let plan = apply(&pool, &world, &scoped, &[step]).await;
+    assert_eq!(
+        row(&pool, wf).await.0,
+        "group",
+        "CALIBRATION: the row moved"
+    );
+    let held = tuples(&pool, &links).await;
+    for link in &held[..2] {
+        let mut groups = vec![Some(link.1), link.2];
+        groups.sort();
+        let mut want = vec![Some(third), Some(world.target_group)];
+        want.sort();
+        assert_eq!((groups, link.3), (want, None), "{held:?}");
+    }
+    let nobody = Uuid::from_u128(0xdead);
+    for link in &held[2..] {
+        assert_eq!(
+            (link.1, link.2, link.3, link.4),
+            (third, Some(nobody), Some(third), Some(fourth)),
+            "{held:?}"
+        );
+    }
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    fx::run_revert(&scoped, &fx::revert_job(plan, world.actor, &correlation), 1)
+        .await
+        .expect("revert");
+    assert_eq!(row(&pool, wf).await, ("public".to_string(), owner));
+    assert_eq!(tuples(&pool, &links).await, before);
+}
+
 /// (3) A row that executes, besides the plan's claim, a structural claim
 /// private to ANOTHER group is not moved into the target group: the plan is
 /// not the row's whole body, and moving it would take it away from the other

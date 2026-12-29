@@ -210,6 +210,7 @@ use uuid::Uuid;
 
 use crate::errors::DbError;
 use crate::repos::claim::KeysetPosition;
+use crate::repos::plan_kept_link::PlanKeptLink;
 use crate::repos::seal_ledger;
 use crate::visibility::Viewer;
 
@@ -731,6 +732,9 @@ pub struct PlanItemMoves {
     /// The links between claims and workflows that the move touches
     /// ([`PrivatizationRepository::record_public_links_conn`]).
     pub links: Vec<PlanLink>,
+    /// The private links the move touches that belong to a group neither end was
+    /// private to ([`PlanKeptLink::settle`]).
+    pub kept: Vec<PlanKeptLink>,
     /// Rows that already stood in the target group.
     pub already_in_target: Vec<Uuid>,
     /// Rows whose visibility or owner is no longer the item's `before_*` pair,
@@ -971,6 +975,9 @@ pub struct BoundaryMeet {
     /// (`unmet`), in edge-id order. Classified from the computed meet, not
     /// from what changed, so a re-run reports them again.
     pub held: Vec<HeldEdge>,
+    /// The links a revert may make public because one of its plans owes them
+    /// ([`PrivatizationRepository::give_back_boundary_meet_conn`]). Ids only, in id order.
+    pub given: Vec<Uuid>,
 }
 
 /// One declared edge the re-meet treated as declared, not derived
@@ -3582,6 +3589,7 @@ impl PrivatizationRepository {
 
         let mut out = PlanItemMoves {
             links: Self::plan_links_conn(conn, plan_id, claim_ids).await?,
+            kept: PlanKeptLink::record(conn, claim_ids).await?,
             ..PlanItemMoves::default()
         };
         let mut movable = Vec::with_capacity(rows.len());
@@ -4050,6 +4058,31 @@ impl PrivatizationRepository {
         correlation_id: Option<&str>,
         target_group_id: Uuid,
     ) -> Result<u64, DbError> {
+        // Every row the statement below can put back is one of these.
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT w.id FROM public.workflows w
+             WHERE w.visibility = 'group' AND w.owner_group_id = $2
+               AND (w.id IN (SELECT a.entity_id FROM public.privatization_audit a
+                              WHERE a.plan_id = $1 AND a.kind = 'workflow'
+                                AND a.action = 'item.apply')
+                    OR w.id IN (SELECT e.source_id
+                                  FROM public.edges e
+                                  JOIN public.privatization_plan_items i
+                                    ON i.plan_id = $1 AND i.kind = 'claim'
+                                   AND i.entity_id = e.target_id AND i.state = 'reverted'
+                                 WHERE e.source_type = 'workflow' AND e.target_type = 'claim'
+                                   AND e.relationship = 'executes'))
+             ORDER BY w.id
+            "#,
+        )
+        .bind(plan_id)
+        .bind(target_group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        let kept = PlanKeptLink::standing(conn, &rows).await?;
+        let others = PlanKeptLink::others(conn, &rows, &kept).await?;
         let restored: Vec<(Uuid, Uuid)> = sqlx::query_as(
             r#"
             WITH own AS (
@@ -4145,12 +4178,15 @@ impl PrivatizationRepository {
         // now that the row is back (widening allowed, as for the claims'; a
         // DECLARED edge goes back on its declaration, migration 260, and is
         // recorded in the plan's audit trail).
-        // Each row's own plan says which of its links were public.
+        // Each row's own plan says which of its links were public. A link with
+        // a group of its own is what it was ([`PlanKeptLink`]).
         let (rows, mut plans): (Vec<Uuid>, Vec<Uuid>) = restored.into_iter().unzip();
         plans.push(plan_id);
         let meet = Self::give_back_boundary_meet_conn(conn, &rows, &plans, target_group_id).await?;
         Self::record_edge_holds_conn(conn, plan_id, actor_agent_id, correlation_id, &meet.held)
             .await?;
+        PlanKeptLink::settle(conn, &others, &meet.given).await?;
+        PlanKeptLink::give_back(conn, &kept, &meet.given).await?;
         Ok(rows.len() as u64)
     }
 
@@ -4687,17 +4723,24 @@ impl PrivatizationRepository {
             SELECT (SELECT count(*) FROM upd),
                    ARRAY(SELECT h.id FROM held h ORDER BY h.id),
                    ARRAY(SELECT h.mv FROM held h ORDER BY h.id),
-                   ARRAY(SELECT h.unmet FROM held h ORDER BY h.id)
+                   ARRAY(SELECT h.unmet FROM held h ORDER BY h.id),
+                   ARRAY(SELECT DISTINCT g.id FROM given g ORDER BY g.id)
             "#
         );
-        let (updated, held_ids, held_meet, held_unmet): (i64, Vec<Uuid>, Vec<String>, Vec<bool>) =
-            sqlx::query_as(&sql)
-                .bind(entity_ids)
-                .bind(give_back.map(|(plans, _)| plans))
-                .bind(give_back.map(|(_, group)| group))
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|source| DbError::QueryFailed { source })?;
+        #[allow(clippy::type_complexity)]
+        let (updated, held_ids, held_meet, held_unmet, given): (
+            i64,
+            Vec<Uuid>,
+            Vec<String>,
+            Vec<bool>,
+            Vec<Uuid>,
+        ) = sqlx::query_as(&sql)
+            .bind(entity_ids)
+            .bind(give_back.map(|(plans, _)| plans))
+            .bind(give_back.map(|(_, group)| group))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })?;
         let held = held_ids
             .into_iter()
             .zip(held_meet)
@@ -4711,6 +4754,7 @@ impl PrivatizationRepository {
         Ok(BoundaryMeet {
             updated: u64::try_from(updated).unwrap_or(0),
             held,
+            given,
         })
     }
 
@@ -4747,7 +4791,9 @@ impl PrivatizationRepository {
     /// # Locks
     ///
     /// The links first, in id order: a publish of a link's other end that is
-    /// under way is waited for, and then read.
+    /// under way is waited for, and then read. (A transaction that publishes with
+    /// several statements, a high link id first, can make the batch reach its lock
+    /// timeout: nothing is written, and the plan is dispatched again.)
     async fn plan_links_conn(
         conn: &mut PgConnection,
         plan_id: Uuid,
@@ -4926,7 +4972,8 @@ impl PrivatizationRepository {
     /// `before_visibility` is what the meet alone would have written,
     /// `after_visibility` what the edge has (`group`). The owner columns are left NULL: an entity row is
     /// readable by the target group's admins (083), who need not read the
-    /// declaring group's edge. Written on the caller's transaction.
+    /// declaring group's edge. A link whose declaration the job itself recorded
+    /// ([`PlanKeptLink`]) is not one of them. Written on the caller's transaction.
     ///
     /// # Errors
     ///
@@ -4953,6 +5000,7 @@ impl PrivatizationRepository {
                    CASE WHEN h.unmet THEN 'edge.unmet' ELSE 'edge.hold' END,
                    'edge', h.id, h.mv, 'group', $6
               FROM unnest($3::uuid[], $4::text[], $5::bool[]) AS h(id, mv, unmet)
+             WHERE NOT EXISTS (SELECT 1 FROM public.plan_kept_links k WHERE k.edge_id = h.id)
             "#,
         )
         .bind(plan_id)
