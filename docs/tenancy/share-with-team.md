@@ -449,8 +449,10 @@ everything in terms of that set.
   person names it: `publicize_claims {workflow_ids}`, in the same call or later. The whole lineage
   goes or nothing does, once every plan claim the person reads is public, by a live admin of the
   row's group. Its run records and outcome reports go with it, except the ones their reporter owns;
-  the preview names other people's reports as a share's does. `narrow_claims` does not take a
-  published row back.
+  the preview names other people's reports as a share's does. The submitter's id shows. Later
+  generations, steps, run records and reports are public too, unless they are written as private.
+  Parts the person cannot read are left out, and the preview says so. `narrow_claims` does not take
+  a published row back.
 
 ### 3.3 Subgraph
 

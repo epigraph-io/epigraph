@@ -2781,7 +2781,15 @@ async fn a_workflow_is_published_only_when_it_is_named(pool: PgPool) {
         next.contains("other people's reports") && next.contains("does not take a published"),
         "{next}"
     );
-    assert!(next.contains("plan.effects.edges_widened"), "{next}");
+    for part in [
+        "the id of who submitted them",
+        "plan.effects.edges_widened",
+        "generations, steps, run records and outcome reports, is public too",
+        "unless it is written as private",
+    ] {
+        assert!(next.contains(part), "{part:?} is missing: {next}");
+    }
+    assert!(!next.contains("cannot read"), "all of it is hers: {next}");
     let edge_ids = |list: &str| -> BTreeSet<Uuid> {
         let list = effects[list].as_array().expect("a list");
         list.iter()
@@ -3051,6 +3059,11 @@ async fn a_generation_the_publisher_cannot_read_stays_unnamed(pool: PgPool) {
     let preview = publicize(&pool, &c.s, c.alice, &plan, &[wf], true)
         .await
         .expect("preview");
+    let next = preview["next_step"].as_str().expect("next step");
+    assert!(
+        next.contains("Parts of these workflows that you cannot read"),
+        "{next}"
+    );
     assert!(
         !preview.to_string().contains(&hidden.to_string()),
         "{preview}"

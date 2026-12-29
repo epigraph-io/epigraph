@@ -4788,7 +4788,7 @@
         },
         "workflow_ids": {
           "default": [],
-          "description": "Publish these workflows too (UUID of any generation, at most 500): the workflow's own row (name and goal) for every generation, its links, its run records and its outcome reports, other people's included, except the ones their reporter owns. Never a side effect: without it, publishing a workflow's claims leaves the workflow in its group, and `workflows` lists it as refused_not_named. All or nothing: each must have its whole plan public, by this call or already (private operation atoms stay private), and you must be a live ADMIN of its group. May be given alone when the plan is already public. narrow_claims does NOT take a published workflow back. Tell the person this before you send dry_run: false.",
+          "description": "Publish these workflows too (UUID of any generation, at most 500): the workflow's own row (name and goal) for every generation, its links, its run records and its outcome reports, other people's included, except the ones their reporter owns, and the id of who submitted it. Later generations, steps, run records and reports are public too, unless written as private. Parts you cannot read are left out. Never a side effect: without it, publishing a workflow's claims leaves the workflow in its group, and `workflows` lists it as refused_not_named. All or nothing: each must have its whole plan public, by this call or already (private operation atoms stay private), and you must be a live ADMIN of its group. May be given alone when the plan is already public. narrow_claims does NOT take a published workflow back. Tell the person this before you send dry_run: false.",
           "items": {
             "type": "string"
           },

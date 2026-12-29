@@ -1030,7 +1030,10 @@ lists it with the outcome `refused_not_named`. To publish it too, name it in `wo
 every generation becomes public with it, or the call is refused and nothing changes; the whole plan
 must be public, by this call or already, private operation atoms aside. Other people's outcome
 reports on it become public too, and the preview names them (`reports_by_others`,
-`reports_by_others_named`). `narrow_claims` does not take a published workflow back.
+`reports_by_others_named`). The id of who submitted it shows. Later generations, steps, run records
+and outcome reports are public too, unless they are written as private. Parts of it that you cannot
+read are left out, and the answer says so (`unreadable_parts_left_out`). `narrow_claims` does not
+take a published workflow back.
 
 **Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
 them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,

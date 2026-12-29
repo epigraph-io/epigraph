@@ -2219,10 +2219,19 @@ fn publish_notice(effects: Option<&PlanEffects>) -> String {
     if effects.is_some_and(|e| e.workflows.iter().any(WorkflowRowOutcome::publicized)) {
         said.push_str(
             "It also publishes the workflows marked publicized in plan.effects.workflows: their \
-             names, goals, links (plan.effects.edges_widened), run records and outcome reports, \
-             other people's reports included (reports_by_others_named). narrow_claims does not take a published workflow back; \
-             an operator does. ",
+             names, goals, the id of who submitted them, their links \
+             (plan.effects.edges_widened), run records and outcome reports, other people's \
+             reports included (reports_by_others_named). What is added to them later, \
+             generations, steps, run records and outcome reports, is public too, unless it is \
+             written as private. narrow_claims does not take a published workflow back; an \
+             operator does. ",
         );
+        if effects.and_then(|e| e.unreadable_parts_left_out) == Some(true) {
+            said.push_str(
+                "Parts of these workflows that you cannot read are left out: they are not \
+                 published, and this preview does not say which they are. ",
+            );
+        }
     }
     said.push_str(
         "Everyone will be able to read what is published, its earlier values included, not only \
