@@ -8638,6 +8638,14 @@ the commit that closes it. No block is open.
   `the_564_undo_restores_471s_body_and_564_re_applies`). **Deploy order:** after 471, none against the
   binaries. Undo: `docs/runbooks/564-undo.sql` (md5-guarded, idempotent), BEFORE `471-undo.sql`, which
   drops the function. **Validated on throwaway databases only.**
+- **565**: `matcher_words_on_links_of_sealed_claims` (wave F1, item E-5). One UPDATE of `edges`: the
+  matcher's links about claims sealed already lose the verifier's rationale and the text digests in
+  `features`, and the signature, signer and digest made over them. A link counts by its ends or by the
+  candidate it names, so one that a supersession or a merge moved is included. A seal does the same
+  (`match_candidate.rs::clear_link_words_conn`). No DDL; a second run changes no row. Pinned by
+  `epigraph-db/tests/matcher_words_on_sealed_links.rs`. **Deploy order:** none; after a seal by an
+  older binary, run the file again. Undo: `docs/runbooks/565-undo.sql` changes nothing, since the
+  words cannot be restored. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

@@ -8,6 +8,8 @@
 //! for a candidate of a sealed claim and moved since; a retracted link included. The
 //! ids, the scores, the verdict and who decided stay, and so does every link that
 //! somebody else wrote. The attestation made over the words goes with them.
+//!
+//! Migration 565 does the same for claims that were sealed before it.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -272,4 +274,71 @@ async fn a_link_that_moved_loses_the_words_about_the_claim_it_was_written_for(po
         );
     }
     assert_eq!(state(&pool, m.open).await, (true, 3), "about open claims");
+}
+
+fn repo_file(rel: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// The claims are sealed as a binary from before the change sealed them: with the
+/// words still on the links.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_565_migration_clears_the_links_of_claims_sealed_before(pool: PgPool) {
+    let m = moved(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    // Hidden from the seal by their `source`, and given it back after.
+    let set_source = "UPDATE edges SET properties = jsonb_set(properties, '{source}', $2) \
+                       WHERE id = ANY($1)";
+    let keep = "SELECT array_agg(signature ORDER BY id) FROM edges WHERE id = ANY($1)";
+    let before: Vec<Option<Vec<u8>>> = sqlx::query_scalar(keep)
+        .bind(m.links.as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("signatures");
+    for source in ["hidden", "cross_source_matcher"] {
+        sqlx::query(set_source)
+            .bind(m.links.as_slice())
+            .bind(json!(source))
+            .execute(&pool)
+            .await
+            .expect("set the source");
+        if source == "hidden" {
+            for subject in m.subjects {
+                seal(&mut conn, m.group, subject).await;
+            }
+        }
+    }
+    let after: Vec<Option<Vec<u8>>> = sqlx::query_scalar(keep)
+        .bind(m.links.as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("signatures");
+    assert_eq!(before, after, "CONTROL: the seal left them");
+
+    let migration = repo_file("migrations/565_matcher_words_on_links_of_sealed_claims.sql");
+    let undo = repo_file("docs/runbooks/565-undo.sql");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::raw_sql(&migration)
+        .execute(&mut *tx)
+        .await
+        .expect("565 applies");
+    let update = migration
+        .rfind("UPDATE public.edges e")
+        .expect("565's UPDATE");
+    let again = sqlx::raw_sql(&migration[update..])
+        .execute(&mut *tx)
+        .await
+        .expect("the UPDATE again");
+    assert_eq!(again.rows_affected(), 0, "a second run changes no row");
+    tx.commit().await.expect("commit");
+    for run in ["565", "the undo"] {
+        for link in m.links {
+            assert_eq!(state(&pool, link).await, (false, 0), "after {run}");
+        }
+        assert_eq!(state(&pool, m.open).await, (true, 3), "after {run}");
+        sqlx::raw_sql(&undo).execute(&pool).await.expect("the undo");
+    }
 }

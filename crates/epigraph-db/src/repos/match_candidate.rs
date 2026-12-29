@@ -1418,7 +1418,8 @@ impl MatchCandidateRepo {
 /// the candidate, under the claims' lock that migration 542's trigger took, and
 /// copies them from that row. So a link is here to be cleared or has no words.
 ///
-/// `@>` and not `->>`: `idx_edges_properties` (GIN) answers it.
+/// `@>` and not `->>`: `idx_edges_properties` (GIN) answers it. Migration 565 does
+/// the same to the links of claims that were sealed before.
 async fn clear_link_words_conn(
     conn: &mut sqlx::PgConnection,
     sealed: &[Uuid],

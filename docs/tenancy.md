@@ -3095,7 +3095,8 @@ plaintext is one `pg_dump` away.
   end, and links written for one of its candidates that a supersession or a merge
   has moved to another claim, retracted ones too. Their ids, scores, verdict and
   `decided_by` stay. A link that loses words loses its signature and digest, which
-  were made over them, and reads as unsigned. A link
+  were made over them, and reads as unsigned. Migration 565 did the same for claims
+  sealed before it; after a seal by an older binary, run it again. A link
   that somebody else wrote before the seal keeps its properties.
 - **Belief inputs and edge properties are not sealed.** The numbers, evidence type
   and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
