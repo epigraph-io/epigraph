@@ -165,6 +165,8 @@ const VALID_CHALLENGE_TYPES: &[&str] = &[
 /// * An outsider on a NON-public claim it can read: refused by name
 ///   ([`challenge_not_writer`]); an outsider with no write group of its own:
 ///   refused by name ([`challenge_no_writer_group`]).
+/// * A SEALED claim: only a challenger who can open it
+///   (`epigraph_db::refuse_challenge_of_unopened_conn`), else `claim_sealed`.
 /// * A claim the challenger cannot read: "not found", with exactly the text a
 ///   nonexistent claim id gets (ruling R-CH1b), so the refusal is no existence
 ///   oracle.
@@ -214,6 +216,12 @@ pub async fn challenge_claim(
         ChallengeAdmission::NotWriter => return Err(challenge_not_writer(claim_id)),
         ChallengeAdmission::NoWriterGroup => return Err(challenge_no_writer_group(claim_id)),
     }
+
+    // A sealed claim is challenged only by someone who can open it. A seal in
+    // flight is waited for here, and none can commit before this transaction ends.
+    epigraph_db::refuse_challenge_of_unopened_conn(&mut tx, claim_id, agent_id)
+        .await
+        .map_err(crate::errors::db_caller_error)?;
 
     if let Some(existing) = ChallengeRepository::open_duplicate_of(
         &mut tx,

@@ -2,7 +2,8 @@
 //! labels or properties refuses one with `claim_sealed` and writes nothing,
 //! and an edit that waited for a seal of the same claim is refused by it. A
 //! duplicate mark and a retraction stand when either of their claims is
-//! sealed, and keep no text of their reason.
+//! sealed, and keep no text of their reason. A retraction of one of its BBAs
+//! takes a fixed reason only.
 //!
 //! The claims here are sealed by the seal itself
 //! (`PrivatizationRepository::seal_claims_conn`), so the row carries the
@@ -18,12 +19,13 @@
 use std::time::{Duration, Instant};
 
 use epigraph_core::ClaimId;
+use epigraph_db::repos::mass_function::{self, BbaRetractError};
 use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
 };
 use epigraph_db::{
     AdminClaimAction, AdminToken, ClaimRepository, DbError, DuplicateProvenance,
-    HypothesisRepository, PatchClaimInput, RefusalKind, Viewer,
+    HypothesisRepository, MassFunctionRepository, PatchClaimInput, RefusalKind, Viewer,
 };
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
@@ -646,5 +648,120 @@ async fn an_act_that_waited_for_a_seal_withholds_its_reason(pool: PgPool) {
             sealing.commit().await.expect("commit the seal");
             assert_withheld(&pool, act, racing.await.expect("join"), a, &what).await;
         }
+    }
+}
+
+/// A retraction of a BBA of a sealed claim keeps no words of the caller's own.
+/// The server's fixed reason stands, with which an agent's earlier assessment
+/// makes way for its human's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_on_a_sealed_claim_takes_only_a_fixed_reason(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed bba").await;
+    let claim = fixture::seed_group_claim(&pool, agent, group, "assessed, then sealed").await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('sealed bba', ARRAY['h0','h1']) \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("frame");
+    let bba: Uuid = sqlx::query_scalar(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+         VALUES ($1, $2, $3, '{\"0\": 0.6, \"0,1\": 0.4}') RETURNING id",
+    )
+    .bind(claim)
+    .bind(frame)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("the assessment");
+    let mut tx = pool.begin().await.expect("begin");
+    seal(&mut tx, claim, group).await;
+    sqlx::query(
+        "SELECT set_config('epigraph.principal_id', $1, true), \
+                set_config('epigraph.group_ids', $2, true), \
+                set_config('epigraph.writable_group_ids', $2, true)",
+    )
+    .bind(agent.to_string())
+    .bind(group.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("the agent's session");
+
+    let refused = MassFunctionRepository::retract_conn(&mut tx, bba, WORD, None).await;
+    match refused {
+        Err(BbaRetractError::Sealed(message)) => assert!(
+            message.starts_with("claim_sealed: ") && !message.contains(WORD),
+            "{message}"
+        ),
+        other => panic!("expected claim_sealed, got {other:?}"),
+    }
+    let done = MassFunctionRepository::retract_conn(
+        &mut tx,
+        bba,
+        mass_function::ASSESSMENT_SUPERSEDED_REASON,
+        None,
+    )
+    .await
+    .expect("the server's own reason");
+    assert_eq!(
+        done.retract_reason,
+        mass_function::ASSESSMENT_SUPERSEDED_REASON
+    );
+}
+
+/// Who may challenge a sealed claim is read from a membership that stands: one
+/// that was revoked opens nothing, neither with its key share nor for the
+/// member who created the group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revoked_membership_does_not_open_a_sealed_claim_to_a_challenge(pool: PgPool) {
+    let (founder, _) = fixture::seed_agent_with_group(&pool, "team-founder").await;
+    let (holder, _) = fixture::seed_agent_with_group(&pool, "team-holder").await;
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_by_agent_id) \
+         VALUES ($1, 'keyed team', 'did:epigraph:test-team:' || $1::text, $2, 'team', $3)",
+    )
+    .bind(team)
+    .bind(team.as_bytes().repeat(2))
+    .bind(founder)
+    .execute(&pool)
+    .await
+    .expect("seed the team");
+    for (agent, share, role) in [
+        (founder, vec![], "admin"),
+        (holder, vec![7_u8; 60], "writer"),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, $3, 0, $4)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(share)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .expect("seed a member");
+    }
+    let claim = fixture::seed_group_claim(&pool, founder, team, "to be sealed").await;
+    let mut tx = pool.begin().await.expect("begin");
+    seal(&mut tx, claim, team).await;
+    for (who, what) in [(holder, "a holder"), (founder, "the founder")] {
+        epigraph_db::refuse_challenge_of_unopened_conn(&mut tx, claim, who)
+            .await
+            .unwrap_or_else(|e| panic!("CONTROL: {what} may challenge: {e}"));
+        let revoked = sqlx::query(
+            "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+        )
+        .bind(team)
+        .bind(who)
+        .execute(&mut *tx)
+        .await
+        .expect("revoke")
+        .rows_affected();
+        assert_eq!(revoked, 1, "{what}");
+        let out = epigraph_db::refuse_challenge_of_unopened_conn(&mut tx, claim, who).await;
+        assert_sealed(out, claim, what);
     }
 }

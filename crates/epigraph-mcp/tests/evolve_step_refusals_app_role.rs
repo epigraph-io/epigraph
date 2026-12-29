@@ -426,8 +426,9 @@ async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
 
 /// `supersedes` on a sealed step is `INVALID_REQUEST`, kind `conflict`, code
 /// `SEAL01`, with nothing written: its successor would be stored in plaintext.
-/// `revises` supersedes nothing and is admitted, and so is `supersedes` once
-/// the step is unsealed.
+/// `revises` is refused too, with the code `claim_sealed`: it supersedes nothing,
+/// and its branch would be plaintext all the same. Both are admitted once the
+/// step is unsealed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn evolve_step_supersedes_of_a_sealed_step_is_a_coded_conflict(pool: PgPool) {
     let (server, caller) = app_role_server(&pool, 0xD7).await;
@@ -455,15 +456,27 @@ async fn evolve_step_supersedes_of_a_sealed_step_is_a_coded_conflict(pool: PgPoo
     assert!(still_current, "the sealed step is untouched");
 
     let content = format!("a branch beside a sealed step {}", Uuid::new_v4());
-    evolve(&server, params(parent, "revises", &content))
+    let err = evolve(&server, params(parent, "revises", &content))
         .await
-        .expect("revises retires nothing");
+        .expect_err("a sealed step is not branched in plaintext");
+    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert_eq!(
+        err.data,
+        Some(serde_json::json!({ "kind": "conflict", "code": "claim_sealed" })),
+        "{err:?}"
+    );
+    assert!(err.message.contains(&parent.to_string()), "{err:?}");
+    assert_eq!(claims_with_content(&pool, &content).await, 0);
+    assert_eq!(edges_into(&pool, parent).await, 0, "nothing is written");
 
     sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
         .bind(parent)
         .execute(&pool)
         .await
         .expect("unseal");
+    evolve(&server, params(parent, "revises", &content))
+        .await
+        .expect("control: the unsealed step is branched");
     let content = format!("successor of the unsealed step {}", Uuid::new_v4());
     evolve(&server, params(parent, "supersedes", &content))
         .await

@@ -3037,7 +3037,19 @@ plaintext is one `pg_dump` away.
   (HTTP 409) and write nothing: a sealed claim is superseded only by an
   encrypted successor, and those paths store plaintext. Unseal the claim first.
   `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
-  retire nothing and are admitted: the sealed claim stays current.
+  retire nothing, but the claim they write is made from the sealed one and
+  stored in plaintext: they refuse a sealed claim with `claim_sealed`.
+- **A sealed claim is challenged by someone who can open it.** `challenge_claim`,
+  `POST /api/v1/claims/:id/challenge` and a conflict resolved against a sealed
+  claim ask for a live membership row of the caller's own in the group that
+  holds the ciphertext, with a key share on it, or for the group's creator, who
+  made the key. Anyone else is refused with `claim_sealed`; write authority
+  through an operator or a role binding brings no key. The server cannot check
+  that a share opens the claim.
+- **A retraction on a sealed claim keeps no words of the caller's own.**
+  `retract_bba`, `unretract_bba` and their HTTP routes take one reason there,
+  `withheld`, and refuse any other with `claim_sealed`: the reason is kept on the
+  BBA and in its audit record.
 - **A sealed claim is not edited in place.** A write of its labels or
   properties is refused with `claim_sealed` (HTTP 409, `details.code`; MCP
   `INVALID_REQUEST`, `data.code`) and writes nothing, on every route and tool,
@@ -3071,20 +3083,35 @@ plaintext is one `pg_dump` away.
   later seal leaves that row as it is, readable to the admin who made the edit
   and to instance admins (where admin scopes are armed, only while elevated). The
   seal preview says so in `side_effects.stays_plaintext`.
-- **The cross-source matcher's words go from its candidates, not from its links.**
+- **The cross-source matcher's words go from its candidates and from its links.**
   A seal clears the verifier's rationale, and what its notes hold that is made
   from the text, from every `match_candidates` row of the claims it seals, and
   migration 542's trigger stores none while a claim of the pair is sealed. That
   the verifier declined or failed on the pair stays noted, and a promotion is
   refused for it as before. A sealed claim is not offered to the matcher or to a
   rerank run. An unseal does not bring the words back.
-  A link the matcher wrote before the seal keeps its properties, as every link of
-  the claim does; the preview says so.
+  The seal takes the same words off the links the matcher wrote about the claims it
+  seals (those with `source: "cross_source_matcher"`): links with the claim at an
+  end, and links written for one of its candidates that a supersession or a merge
+  has moved to another claim, retracted ones too. Their ids, scores, verdict and
+  `decided_by` stay. A link that loses words loses its signature and digest, which
+  were made over them, and reads as unsigned. Migration 565 did the same for claims
+  sealed before it; after a seal by an older binary, run it again. A link
+  that somebody else wrote before the seal keeps its properties.
 - **Belief inputs and edge properties are not sealed.** The numbers, evidence type
   and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
-  and the properties of its edges stay readable, and an edge added while the claim
-  is sealed keeps its properties in plaintext. The seal preview says so in
-  `side_effects.stays_plaintext`.
+  and the properties its edges had before the seal, but for the matcher's words
+  (above), stay readable. The seal preview
+  says so in `side_effects.stays_plaintext`.
+- **A link a caller writes to a sealed claim keeps no words of its properties.**
+  `link_epistemic`, `batch_link_epistemic`, `stage_candidate_edge`,
+  `link_hierarchical`, `link_alternative`, `patch_edge` and the HTTP edge routes
+  store the link, and of its properties the keys in `SEALED_LINK_PROPERTIES` that
+  hold a number, a boolean or an id. When something was dropped the link carries
+  `properties_withheld: "claim_sealed"` and the answer says so. A patch leaves
+  what the link already had, except that a `null` for a key the link has is stored,
+  so its writer can still blank old words. A link that races the seal is stored as
+  one written before it.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.

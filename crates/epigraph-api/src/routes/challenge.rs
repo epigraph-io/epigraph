@@ -213,7 +213,8 @@ fn format_challenge_type(ct: ChallengeType) -> String {
 /// - 404 Not Found: the claim does not exist or the caller cannot read it
 /// - 409 Conflict (`duplicate_challenge`): the caller's own challenge with this
 ///   type and explanation is still open on the claim; `details.challenge_id`
-///   names it
+///   names it; or (`claim_sealed`) the claim is sealed and the caller holds no
+///   key of its group
 /// - 201 Created: Challenge submitted successfully
 pub async fn submit_challenge(
     #[cfg(feature = "db")] ViewerExtractor(viewer): ViewerExtractor,
@@ -327,6 +328,11 @@ pub async fn submit_challenge(
                 })
             }
         }
+
+        // A sealed claim is challenged only by someone who can open it. A seal in
+        // flight is waited for here, and none can commit before this transaction
+        // ends.
+        epigraph_db::refuse_challenge_of_unopened_conn(&mut tx, claim_id, caller).await?;
 
         // 4c. The caller's own open challenge, word for word, is not filed twice.
         if let Some(existing) = epigraph_db::ChallengeRepository::open_duplicate_of(

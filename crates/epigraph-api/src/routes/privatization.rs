@@ -430,27 +430,30 @@ pub const SEAL_DELETES_CLUSTERS: &str = "every cluster of a clustering run that 
 /// What a seal does to resolution claims, which the plan does not list and
 /// which may belong to another group (`epigraph_resolution_scrub`).
 pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed claim, or about \
-     such a resolution, loses its text, evidence, reasons and details, in whatever group it \
-     lives, unless this plan seals it too; a resolution of a conflict between groups is \
-     kept to one side, that of the claim whose challenge it settled (the losing claim when that \
-     challenge was accepted, the upheld one when it was rejected), and goes with that claim \
-     only: when the other claim is sealed its words stay in plaintext, readable to that side's \
-     readers; its author, date and what it decided stay, and an unseal does not bring the words \
-     back";
+     such a resolution, loses its text, evidence, reasons and details, and its labels but for \
+     the server's own two (resolution and telemetry), in whatever group it lives, unless this plan \
+     seals it too; a resolution of a conflict between groups is kept to one side, that of the \
+     claim whose challenge it settled (the losing claim when that challenge was accepted, the \
+     upheld one when it was rejected), and goes with that claim only: when the other claim is \
+     sealed its words stay in plaintext, readable to that side's readers; its author, date and \
+     what it decided stay, and an unseal does not bring the words back";
 
 /// What a seal leaves in plaintext, besides [`SEAL_KEPT_ROWS`].
 pub const SEAL_STAYS_PLAINTEXT: &[&str] = &[
     "a seal covers the rows of a claim that its owning group holds. Evidence and provenance-log \
      rows that a former group of the claim still holds stay as they are, readable to that group",
-    "the properties of the edges to and from a sealed claim, and the provenance-log rows about \
-     those edges, stay as they are, readable to whoever can read them now. An edge added while \
-     the claim is sealed keeps its properties in plaintext too, and on an edge the cross-source \
-     matcher wrote they include its words about both claims",
+    "the properties that the edges to and from a sealed claim have, and the provenance-log rows \
+     about those edges, stay as they are, readable to whoever can read them now, except the \
+     cross-source matcher's words on the edges it wrote that end at the claim or name one of its \
+     match candidates. An edge that a caller adds after the seal keeps of its properties only \
+     listed keys that hold a number, a boolean or an id; the edge of a promoted match candidate \
+     also keeps its source, verdict and scores. An edge that arrives while the seal is being \
+     written keeps its words, readable only to the claim's group",
     "the truth value and the belief of a sealed claim, and the belief inputs behind them (their \
-     numbers, evidence type and locality tag, who gave them, and the reason given when one is \
-     retracted), stay as they are, readable to whoever can read the claim. Its writers can still \
-     change them: evidence is added without text (a type from a fixed list, for or against, and \
-     a strength), and evidence with text is refused until the claim is unsealed",
+     numbers, evidence type and locality tag, who gave them, and the reason given when one \
+     was retracted before the seal), stay as they are, readable to whoever can read the claim. Its \
+     writers can still change them: evidence is added without text (a type from a fixed list, for \
+     or against, and a strength), and evidence with text is refused until the claim is unsealed",
     "text that people or programs wrote elsewhere, in other claims, comments, reasons, events or \
      workflow runs, is not searched for words of a sealed claim and stays as it is",
     "the audit record of an admin edit made before the seal keeps the claim's labels and \
@@ -465,7 +468,9 @@ const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the s
      made from a sealed claim are replaced with placeholders, with every name in the stored Atlas \
      maps that drew it, which an unseal does not undo, and those maps and the group's are served \
      again after their next nightly build. The cross-source matcher's words about a sealed claim \
-     are cleared from its match candidates, and an unseal does not bring them back";
+     are cleared from its match candidates and from the edges the matcher wrote that end at the \
+     claim or name one of those candidates; such an edge loses its signature too, and an unseal \
+     does not bring them back";
 
 /// `counts` in the preview.
 #[derive(Serialize, Debug)]

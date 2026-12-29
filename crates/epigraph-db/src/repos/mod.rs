@@ -205,7 +205,8 @@ pub use candidate_state::{
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{
     carries_dedup_identity_key, claim_is_sealed_conn, claim_sealed_code, either_sealed_conn,
-    is_telemetry_shaped, reserved_edge_property_refusal, workflow_source_edge_refusal,
+    is_telemetry_shaped, refuse_challenge_of_unopened_conn, reserved_edge_property_refusal,
+    withhold_link_words_conn, withhold_patched_link_words_conn, workflow_source_edge_refusal,
     AdminClaimAction, AdminClaimWrite, AdminToken, BackfillText, BeliefBoundedClaimHit, BeliefSort,
     BetaTrackInput, ClaimBeliefColumns, ClaimDispute, ClaimEmbeddingHit, ClaimListFilter,
     ClaimNeighbor, ClaimPairDistance, ClaimRepository, ClaimSortField, ClaimSortOrder,
@@ -219,8 +220,9 @@ pub use claim::{
     SupersedeCause, SupersedeEdgeMigration, SupersedeTool, SweepCandidate, UnmarkedDuplicate,
     CLAIM_SEALED, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED,
     DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
-    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, REASON_WITHHELD_KEY,
-    REASON_WITHHELD_NOTICE, RESERVED_EDGE_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED,
+    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, PROPERTIES_WITHHELD_KEY,
+    PROPERTIES_WITHHELD_NOTICE, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    RESERVED_EDGE_PROPERTIES, SEALED_LINK_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED,
     SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS, TEXT_LOCK_HOLDER,
 };
 pub use claim_context::{

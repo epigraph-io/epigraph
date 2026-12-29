@@ -2062,7 +2062,8 @@ answers `INVALID_REQUEST` with `data.kind="conflict"`, as does a merge of a
 source that already supersedes a claim. A merge of a sealed source answers the
 same with `data.code="SEAL01"`: a sealed claim is superseded only by an
 encrypted successor, and the merged claim is stored in plaintext. Nothing is
-written. `mode=abstract` retires no source and accepts a sealed one. In every
+written. `mode=abstract` retires no source, but states it in plaintext, so a
+sealed source answers it with `data.code="claim_sealed"`. In every
 mode a source that waits for review, or was rejected in review, answers with
 `data.kind="conflict"` and its id, and nothing is written: decide the waiting
 one first, or leave the rejected one out.
@@ -2220,6 +2221,16 @@ bring those back). The three fields are absent on the embedder-down lexical
 fallback. See docs/architecture/mcp-tool-overlaps.md.
 
 ## link_hierarchical
+
+**A sealed claim at an end.** The link is stored, and of its `properties` only
+listed keys (`epigraph_db::SEALED_LINK_PROPERTIES`) with a number, a boolean or
+an id. When something was dropped the stored link carries
+`properties_withheld: "claim_sealed"`, and the answer a `properties_withheld`
+note. The same holds for `link_epistemic`, `batch_link_epistemic` (on the row),
+`stage_candidate_edge`, `link_alternative` (whose `rationale` is dropped) and
+`patch_edge`, which returns the stored properties. A `patch_edge` may also set a
+key the link already has to `null`, which blanks what was written there before the
+seal.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -2844,7 +2855,9 @@ operator's audited `custodial-supersede` on the maintenance connection.
 successor, and this tool stores its replacement in plaintext, so it answers
 `INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
 nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
-and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
+and `consolidate_claims` with `mode=merge` answer a sealed claim the same way;
+`evolve_step` with `revises` and `mode=abstract` with
+`data.code="claim_sealed"`.
 
 A sealed claim is not edited in place either: `patch_claim` with labels or
 properties, `update_labels`, `resolve_backlog_item` and

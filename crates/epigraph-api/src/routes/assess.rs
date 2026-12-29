@@ -543,8 +543,7 @@ pub async fn assess_claim(
             let retracted = epigraph_db::MassFunctionRepository::retract_conn(
                 &mut sp,
                 row.id,
-                "assessment superseded by the agent's human's assessment slot: the agent \
-                 assessed this claim before it was linked to its human",
+                epigraph_db::repos::mass_function::ASSESSMENT_SUPERSEDED_REASON,
                 None,
             )
             .await;

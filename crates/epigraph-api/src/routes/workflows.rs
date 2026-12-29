@@ -2337,7 +2337,8 @@ pub struct EvolveStepResponse {
 /// parent that does not exist or that the caller cannot see; 409 for
 /// `supersedes` on a parent that is no longer current, is sealed (`SEAL01`),
 /// waits for review or was rejected in review
-/// (`revises` may still branch from any of them), and for a call that gave way to
+/// (`revises` may still branch from any of them but a sealed one, which it
+/// refuses with `claim_sealed`), and for a call that gave way to
 /// another change of the same steps (the text says to retry); 403 for a
 /// `supersedes` whose retire of the parent changed no row.
 #[cfg(feature = "db")]
@@ -2479,7 +2480,7 @@ pub async fn evolve_step(
         e @ (epigraph_db::DbError::InvalidData { .. } | epigraph_db::DbError::Conflict { .. }) => {
             ApiError::from(e)
         }
-        // `supersedes` on a sealed step (SEAL01): a 409 with its reason.
+        // A sealed step (SEAL01, `claim_sealed`): a 409 with its reason.
         e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
         // A `supersedes` parent whose retire changed no row (backlog
         // d34f5096): a denial, 403 as `From<DbError>` maps it, not a server

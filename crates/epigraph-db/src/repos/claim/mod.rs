@@ -25,7 +25,10 @@ mod supersede_cause;
 pub use retire::{SupersedeActor, SupersedeTool};
 pub use sealed::{
     claim_is_sealed_conn, claim_sealed_code, either_sealed_conn, not_sealed_sql,
-    refuse_sealed_edit_conn, CLAIM_SEALED, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    refuse_challenge_of_unopened_conn, refuse_sealed_edit_conn, withhold_link_words_conn,
+    withhold_patched_link_words_conn, CLAIM_SEALED, PROPERTIES_WITHHELD_KEY,
+    PROPERTIES_WITHHELD_NOTICE, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    SEALED_LINK_PROPERTIES,
 };
 pub use search::{ClaimBrief, CommitNamingClaim, EmbeddingPage, HybridCandidates};
 pub use supersede_cause::SupersedeCause;
@@ -10678,8 +10681,8 @@ impl ClaimRepository {
     ///   current.
     /// - `DbError::Refused` of kind `State` (`SEAL01`) for `supersedes` on a
     ///   sealed parent, as in [`Self::supersede_act_conn`], and on one waiting
-    ///   for review or rejected. `revises` supersedes nothing and is not
-    ///   refused.
+    ///   for review or rejected; and (`claim_sealed`) for `revises` on a sealed
+    ///   parent, whose branch would be stored in plaintext.
     /// - `DbError::WriteRefused` for `supersedes` when the retire of a parent
     ///   the locked read returned changed no row (for example a trigger
     ///   skipped it), and for either edge type when the lineage back-fill of
@@ -10774,6 +10777,10 @@ impl ClaimRepository {
             return Err(DbError::Conflict {
                 reason: format!("evolve_step: cannot supersede a non-current step {parent_uuid}"),
             });
+        }
+        if edge_type == "revises" {
+            // Under the parent's row lock, taken by the read above.
+            sealed::refuse_restating_sealed_conn(&mut *tx, parent_uuid).await?;
         }
         if edge_type == "supersedes" {
             // Under the parent's row lock, taken by the read above.
@@ -11934,8 +11941,8 @@ impl ClaimRepository {
     /// # Errors
     /// As [`Self::consolidate`], `DbError::InvalidData` if a stored edge
     /// cannot be attested, and `DbError::Refused` of kind `State` (`SEAL01`)
-    /// for a merge of a sealed source, as in [`Self::supersede_act_conn`]. An
-    /// abstraction retires no source and is not refused. In both modes a
+    /// for a merge of a sealed source, as in [`Self::supersede_act_conn`], or
+    /// (`claim_sealed`) for an abstraction of one. In both modes a
     /// source waiting for review or rejected is refused, also of kind `State`.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn consolidate_act_conn(
@@ -12058,11 +12065,14 @@ impl ClaimRepository {
             }
         }
         // A merge retires its sources into `merged_content`, stored in
-        // plaintext. Asked under the sources' row locks, before the owner
-        // lookup and the "already exists" return below.
-        if mode.retires_sources() {
-            for source in source_ids {
+        // plaintext, and an abstraction states them there. Asked under the
+        // sources' row locks, before the owner lookup and the "already exists"
+        // return below.
+        for source in source_ids {
+            if mode.retires_sources() {
                 retire::refuse_sealed_predecessor(&mut tx, *source).await?;
+            } else {
+                sealed::refuse_restating_sealed_conn(&mut tx, *source).await?;
             }
         }
 

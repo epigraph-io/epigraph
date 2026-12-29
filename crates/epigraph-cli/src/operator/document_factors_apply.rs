@@ -44,6 +44,10 @@
 //! out of date before the run does not return to that value: such a claim is
 //! counted, and its earlier values are in the manifest.
 //!
+//! A row of a sealed claim is retracted with the reason
+//! [`SEALED_RETRACT_REASON`] and no other. The dry run counts such rows when it
+//! is given another one, and `--apply` lists them as failed at the first try.
+//!
 //! A run that dies while it writes to the manifest leaves an incomplete last
 //! line: a factor's, whose batch had not been committed, or a
 //! `committed_batch` line, whose batch has all its factor lines before it. So
@@ -62,6 +66,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use chrono::Utc;
 use epigraph_core::VisibilityChoice;
+use epigraph_db::repos::claim::not_sealed_sql;
+use epigraph_db::repos::mass_function::{BbaRetractError, SEALED_RETRACT_REASON};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, MassFunctionRepository};
 use epigraph_engine::bba_retract::{refresh_cache_after_retract, RetractCacheBefore};
@@ -795,6 +801,24 @@ pub async fn reverse(
         done.retracted = u64::try_from(live)?;
         done.already_retracted = u64::try_from(retracted)?;
         done.absent = (ids.len() as u64).saturating_sub(done.retracted + done.already_retracted);
+        if reason.trim() != SEALED_RETRACT_REASON {
+            let open = not_sealed_sql("c");
+            let sealed: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM public.mass_functions mf \
+                   JOIN public.claims c ON c.id = mf.claim_id \
+                  WHERE mf.id = ANY($1) AND mf.retracted_at IS NULL AND NOT {open}"
+            ))
+            .bind(&ids)
+            .fetch_one(&mut *conn)
+            .await?;
+            if sealed > 0 {
+                writeln!(
+                    out,
+                    "WARNING: {sealed} of them are on sealed claims, where a retraction keeps no \
+                     text: --apply retracts those only with --reason {SEALED_RETRACT_REASON}"
+                )?;
+            }
+        }
     }
     if let Some((n, line)) = &torn {
         done.unrecorded = unrecorded(&mut *conn, &planned, &stored).await?;
@@ -882,7 +906,7 @@ async fn reverse_locked(
                     done.retracted += 1;
                     break;
                 }
-                Err(e) if attempt == ATTEMPTS => {
+                Err(e) if attempt == ATTEMPTS || is_final(&e) => {
                     done.failed.push((line.mass_function, format!("{e:#}")));
                     break;
                 }
@@ -894,6 +918,15 @@ async fn reverse_locked(
         }
     }
     Ok(())
+}
+
+/// Whether a second try would be refused as the first was: the claim is sealed
+/// and the run's one reason is not the one it takes.
+fn is_final(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<BbaRetractError>(),
+        Some(BbaRetractError::Sealed(_))
+    )
 }
 
 async fn retract_one(
@@ -939,9 +972,7 @@ async fn retract_one(
     let before = RetractCacheBefore::read(&mut tx, viewer, line.mass_function)
         .await
         .map_err(|e| anyhow!(e))?;
-    MassFunctionRepository::retract_conn(&mut tx, line.mass_function, reason, None)
-        .await
-        .map_err(|e| anyhow!("{e}"))?;
+    MassFunctionRepository::retract_conn(&mut tx, line.mass_function, reason, None).await?;
     refresh_cache_after_retract(&mut tx, viewer, line.claim, before)
         .await
         .map_err(|e| anyhow!(e))?;

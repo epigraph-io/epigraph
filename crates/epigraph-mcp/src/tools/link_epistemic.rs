@@ -339,6 +339,20 @@ pub(crate) async fn screen_compound_target(
     }
 }
 
+/// Take the words out of the properties of a link to a sealed claim, before
+/// [`upsert_link_edge`] stores and [`record_link_edge`] records them; what the
+/// answer then says when it wrote the link.
+pub(crate) async fn withhold_link_words(
+    conn: &mut sqlx::PgConnection,
+    link: &mut CheckedLink,
+) -> Result<Option<&'static str>, McpError> {
+    let ends = [(link.source_id, "claim"), (link.target_id, "claim")];
+    let withheld = epigraph_db::withhold_link_words_conn(conn, ends, link.properties.as_mut())
+        .await
+        .map_err(internal_error)?;
+    Ok(withheld.then_some(epigraph_db::PROPERTIES_WITHHELD_NOTICE))
+}
+
 /// The edge row a link landed on.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UpsertedLink {
@@ -680,7 +694,7 @@ pub async fn do_link_epistemic(
     params: LinkEpistemicParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
-    let link = check_link_request(
+    let mut link = check_link_request(
         &params.source_claim_id,
         &params.target_claim_id,
         &params.relationship,
@@ -744,6 +758,7 @@ pub async fn do_link_epistemic(
     )
     .await?;
 
+    let withheld = withhold_link_words(&mut tx, &mut link).await?;
     let edge_key = server.edge_signing_key().await?;
     let edge = upsert_link_edge(&mut tx, edge_key, &link).await?;
     let wire = wire_link_belief(
@@ -785,6 +800,7 @@ pub async fn do_link_epistemic(
         belief_target_claim_id: edge.wire_target.to_string(),
         target_belief,
         partial_contradiction_risk,
+        properties_withheld: withheld.filter(|_| edge.was_created),
     })
 }
 

@@ -2253,6 +2253,10 @@ pub struct LinkHierarchicalResponse {
     /// (an edge between two public claims belongs to the group that owns its
     /// source claim).
     pub owned_by_caller: bool,
+    /// Said when the link was written without some of its properties, because a
+    /// claim at one of its ends is sealed; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties_withheld: Option<&'static str>,
 }
 
 /// Parameters for the `patch_edge` MCP tool.
@@ -2397,6 +2401,10 @@ pub struct LinkAlternativeParams {
 pub struct LinkAlternativeResponse {
     pub edge_id: String,
     pub created: bool,
+    /// Said when the link was written without some of its properties, because a
+    /// claim at one of its ends is sealed; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties_withheld: Option<&'static str>,
 }
 
 /// Parameters for the `link_epistemic` MCP tool.
@@ -2496,6 +2504,10 @@ pub struct LinkEpistemicResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_contradiction_risk:
         Option<epigraph_engine::contradiction_guard::PartialContradictionRisk>,
+    /// Said when the link was written without some of its properties, because a
+    /// claim at one of its ends is sealed; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties_withheld: Option<&'static str>,
 }
 
 /// One edge of a `batch_link_epistemic` call: exactly a `link_epistemic`
@@ -2596,6 +2608,10 @@ pub struct BatchLinkEpistemicRow {
     /// contradiction guard's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_data: Option<serde_json::Value>,
+    /// Said when the link was written without some of its properties, because a
+    /// claim at one of its ends is sealed; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties_withheld: Option<&'static str>,
 }
 
 /// The counts of a [`BatchLinkEpistemicResponse`].

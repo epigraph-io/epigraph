@@ -8719,6 +8719,26 @@ the commit that closes it. No block is open.
   `514-undo.sql`. **Deploy order:** after 415 and 514, BEFORE the binaries: without it a publicize,
   a share and a plan's revert fail (42883, nothing changed), and the operator's commands and the
   replay work as before 555. **Validated on throwaway databases only.**
+- **564**: `blanked_resolution_labels` (wave F1, item 239). A seal that blanks a resolution (471's
+  `epigraph_resolution_scrub()`) blanks its labels with its content and properties, as the labels of
+  the sealed claim itself go, except the server's own two: `resolution` and `telemetry` are what it
+  keeps, so the marker body stays out of embeddings (so of recall by meaning) and decomposition.
+  Re-stated from 471 (md5-guarded, 55000), delta one column in one UPDATE.
+  A resolution with ciphertext of its own is still left to its own seal. No row changes: one that was
+  blanked before keeps the labels it has. Pinned by
+  `epigraph-service/tests/resolutions_are_claims.rs` (`a_seal_takes_the_labels_of_the_resolutions_it_blanks`,
+  `a_blanked_resolution_is_not_embedded_decomposed_or_recalled`,
+  `the_564_undo_restores_471s_body_and_564_re_applies`). **Deploy order:** after 471, none against the
+  binaries. Undo: `docs/runbooks/564-undo.sql` (md5-guarded, idempotent), BEFORE `471-undo.sql`, which
+  drops the function. **Validated on throwaway databases only.**
+- **565**: `matcher_words_on_links_of_sealed_claims` (wave F1, item E-5). One UPDATE of `edges`: the
+  matcher's links about claims sealed already lose the verifier's rationale and the text digests in
+  `features`, and the signature, signer and digest made over them. A link counts by its ends or by the
+  candidate it names, so one that a supersession or a merge moved is included. A seal does the same
+  (`match_candidate.rs::clear_link_words_conn`). No DDL; a second run changes no row. Pinned by
+  `epigraph-db/tests/matcher_words_on_sealed_links.rs`. **Deploy order:** none; after a seal by an
+  older binary, run the file again. Undo: `docs/runbooks/565-undo.sql` changes nothing, since the
+  words cannot be restored. **Validated on throwaway databases only.**
 
 - **556**: `correct_ingested_author_name` (backlog wave M1222, E-14). A definer,
   `epigraph_correct_author_name(agent, name, reason)`, with which a live instance admin corrects the

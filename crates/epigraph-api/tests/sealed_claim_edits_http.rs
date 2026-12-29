@@ -11,6 +11,15 @@
 //! calibration's list only: any other is the same 409. Sent again, neither
 //! moves a sealed claim's belief, nor an open one's.
 //!
+//! `POST /api/v1/mass-functions/:id/retract` and `/unretract` take one fixed
+//! reason on a sealed claim; any other is the same 409.
+//!
+//! `POST /api/v1/claims/:id/challenge`, and a conflict decided against a sealed
+//! claim, are for a member who can open it; anyone else is the same 409.
+//!
+//! The link routes write a link to a sealed claim, and patch one, without the
+//! words of its properties, and the answer says so.
+//!
 //! `POST /api/v1/claims/:id/dedup` and `/retract` stand on a sealed claim; the
 //! text of their reason is then kept in no table and no log line, and the
 //! answer says so.
@@ -22,7 +31,10 @@
 //! test of a refusal fails at its first refusal. With `either_sealed_conn`
 //! answering `Ok(false)` the reason test fails. With
 //! `refuse_unlisted_words_on_sealed_claim` answering `Ok(())`
-//! (`epigraph-engine/src/sealed_bba.rs`) the belief-input test fails.
+//! (`epigraph-engine/src/sealed_bba.rs`) the belief-input test fails. With
+//! `refuse_challenge_of_unopened_conn` answering `Ok(())` the challenge test
+//! fails. With `withhold_link_words_conn` answering `Ok(false)` the link test
+//! fails.
 
 mod viewer_fixture;
 
@@ -31,8 +43,11 @@ use axum::http::Request;
 use axum::routing::{patch, post};
 use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::{assess, belief, claims, versioning, workflows};
+use epigraph_api::routes::{
+    assess, bba_retract, belief, challenge, claims, conflicts, edges, versioning, workflows,
+};
 use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::repos::mass_function::SEALED_RETRACT_REASON;
 use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
 };
@@ -78,6 +93,33 @@ async fn app(pool: &PgPool) -> axum::Router {
             "/api/v1/claims/:id/retract",
             post(versioning::retract_claim),
         )
+        .route(
+            "/api/v1/claims/:id/challenge",
+            post(challenge::submit_challenge),
+        )
+        .route(
+            "/api/v1/conflicts/:a/:b/resolve",
+            post(conflicts::resolve_conflict),
+        )
+        .route(
+            "/api/v1/mass-functions/:id/retract",
+            post(bba_retract::retract_bba),
+        )
+        .route(
+            "/api/v1/mass-functions/:id/unretract",
+            post(bba_retract::unretract_bba),
+        )
+        .route("/api/v1/edges", post(edges::create_edge))
+        .route(
+            "/api/v1/edges/hierarchical",
+            post(edges::create_hierarchical_edge),
+        )
+        .route("/api/v1/edges/:id", patch(edges::patch_edge))
+        .route(
+            "/api/v1/candidates/edges",
+            post(edges::stage_candidate_edge),
+        )
+        .route("/api/v1/claims/:id/relate", post(edges::relate_claims))
         .route(
             "/api/v1/workflows/:id/outcome",
             post(workflows::report_outcome),
@@ -395,6 +437,58 @@ async fn a_belief_input_on_a_sealed_claim_carries_no_word(pool: PgPool) {
     assert_eq!(stored(open).await.expect("BBAs"), kinds(WORD));
 }
 
+/// `POST /api/v1/mass-functions/:id/retract` and `/unretract` take one fixed
+/// reason on a sealed claim: any other is the same 409, and the BBA stays as it
+/// was. An open claim keeps any reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_on_a_sealed_claim_keeps_no_word(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-retraction").await;
+    let sealed = seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let open = seed_group_claim(&pool, agent, group, "an open claim").await;
+    seal(&pool, sealed, group).await;
+    oauth_client(&pool, agent, &["claims:write", "evidence:write"]).await;
+    let auth = token(
+        agent,
+        agent,
+        &["claims:read", "claims:write", "evidence:write"],
+    );
+    let before = row(&pool, sealed).await;
+    for (claim, reason) in [(sealed, SEALED_RETRACT_REASON), (open, WORD)] {
+        let uri = format!("/api/v1/claims/{claim}/assess");
+        let body = json!({ "evidence_type": "empirical", "methodology": "instrumental",
+                           "confidence": 0.9, "supports": true });
+        let (status, answer) = send(&app, &auth, "POST", &uri, &body).await;
+        assert!((200..300).contains(&status), "PREMISE: {status} {answer}");
+        let bba: Uuid = sqlx::query_scalar("SELECT id FROM mass_functions WHERE claim_id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("one BBA");
+        for (act, retracted) in [("retract", true), ("unretract", false)] {
+            let uri = format!("/api/v1/mass-functions/{bba}/{act}");
+            let state = || {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT retracted_at IS NOT NULL FROM mass_functions WHERE id = $1",
+                )
+                .bind(bba)
+                .fetch_one(&pool)
+            };
+            if claim == sealed {
+                let out = send(&app, &auth, "POST", &uri, &json!({ "reason": WORD })).await;
+                assert!(!out.1.to_string().contains(WORD), "{act}: {}", out.1);
+                assert_refused(&pool, sealed, &before, out, act).await;
+                assert_eq!(state().await.expect("the BBA"), !retracted, "{act}");
+                assert_eq!(tables_with_word(&pool).await, Vec::<String>::new());
+            }
+            let (status, answer) =
+                send(&app, &auth, "POST", &uri, &json!({ "reason": reason })).await;
+            assert_eq!(status, 200, "{act}: {answer}");
+            assert_eq!(state().await.expect("the BBA"), retracted, "{act}");
+        }
+    }
+}
+
 /// Both routes write one BBA per author and key, so the same call sent again
 /// is not new evidence, sealed or not, and needs no id to be recognised by.
 #[sqlx::test(migrations = "../../migrations")]
@@ -647,4 +741,238 @@ async fn a_reason_about_a_sealed_claim_is_not_kept(pool: PgPool) {
         vec!["edges".to_string(), "provenance_log".to_string()],
         "CONTROL: the search finds a kept reason"
     );
+}
+
+/// A team made by `founder`, whose admin row carries no share (the creator holds
+/// the key), a writer whose row carries one, and a writer whose row does not.
+async fn keyed_team(pool: &PgPool, founder: Uuid) -> (Uuid, Uuid, Uuid) {
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_by_agent_id) \
+         VALUES ($1, 'keyed team', 'did:epigraph:test-team:' || $1::text, $2, 'team', $3)",
+    )
+    .bind(team)
+    .bind(team.as_bytes().repeat(2))
+    .bind(founder)
+    .execute(pool)
+    .await
+    .expect("seed the team");
+    let (holder, _) = seed_agent_with_group(pool, "keyed-team-holder").await;
+    let (keyless, _) = seed_agent_with_group(pool, "keyed-team-keyless").await;
+    for (agent, share, role) in [
+        (founder, vec![], "admin"),
+        (holder, vec![7_u8; 60], "writer"),
+        (keyless, vec![], "writer"),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, $3, 0, $4)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(share)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("seed a member");
+    }
+    (team, holder, keyless)
+}
+
+/// A sealed claim is challenged over HTTP by a holder of its group's key only,
+/// and so is a conflict decided against it, which files a challenge on the
+/// losing claim. A writer without a key does both on open claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_challenged_by_a_key_holder_only(pool: PgPool) {
+    let app = app(&pool).await;
+    let (founder, _) = seed_agent_with_group(&pool, "keyed-team-founder").await;
+    let (team, holder, keyless) = keyed_team(&pool, founder).await;
+    let sealed = seed_group_claim(&pool, founder, team, "to be sealed").await;
+    let open = seed_group_claim(&pool, founder, team, "stays open").await;
+    let winner = seed_group_claim(&pool, founder, team, "the winner").await;
+    seal(&pool, sealed, team).await;
+    let before = row(&pool, sealed).await;
+    let challenges = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM challenges WHERE claim_id = $1")
+            .bind(sealed)
+            .fetch_one(&pool)
+    };
+    let act = |route: &str, loser: Uuid| match route {
+        "challenge" => (
+            format!("/api/v1/claims/{loser}/challenge"),
+            json!({ "challenge_type": "factual_error", "explanation": WORD }),
+        ),
+        _ => (
+            format!("/api/v1/conflicts/{winner}/{loser}/resolve"),
+            json!({ "winner_id": winner, "resolution": "measured directly" }),
+        ),
+    };
+    let scopes = ["claims:read", "claims:write", "claims:admin"];
+    for route in ["challenge", "resolve"] {
+        let auth = token(keyless, keyless, &scopes);
+        let (uri, body) = act(route, sealed);
+        let out = send(&app, &auth, "POST", &uri, &body).await;
+        assert_refused(&pool, sealed, &before, out, route).await;
+        assert_eq!(challenges().await.expect("count"), 0, "{route}");
+        let (uri, body) = act(route, open);
+        let (status, answer) = send(&app, &auth, "POST", &uri, &body).await;
+        assert!((200..300).contains(&status), "CONTROL {route}: {answer}");
+    }
+    for (n, (route, who)) in [
+        ("challenge", holder),
+        ("challenge", founder),
+        ("resolve", holder),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (uri, body) = act(route, sealed);
+        let (status, answer) = send(&app, &token(who, who, &scopes), "POST", &uri, &body).await;
+        assert!((200..300).contains(&status), "{route}: {status} {answer}");
+        assert_eq!(challenges().await.expect("count"), n as i64 + 1, "{route}");
+    }
+}
+
+/// Every route that writes a caller's properties on a link between two claims:
+/// one to a sealed claim stands, from either end, with its number and without
+/// its words, in the row, its event and its ledger entry alike, and the answer
+/// says so. Between open claims the same call keeps them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_to_a_sealed_claim_carries_no_word(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-link").await;
+    let scopes = ["claims:read", "edges:write"];
+    oauth_client(&pool, agent, &scopes).await;
+    let auth = token(agent, agent, &scopes);
+    let properties = json!({ "strength": 0.4, "note": WORD, WORD: 1 });
+    // Open claims last: from then on the word is on record.
+    for sealed in [Some(0), Some(1), None] {
+        for route in ["create", "stage", "hierarchical", "relate", "patch"] {
+            let what = format!("{route}, sealed {sealed:?}");
+            let a = seed_group_claim(&pool, agent, group, &format!("{what} a")).await;
+            let b = seed_group_claim(&pool, agent, group, &format!("{what} b")).await;
+            if let Some(which) = sealed {
+                seal(&pool, [a, b][which], group).await;
+            }
+            let create = |properties: &Value| {
+                json!({
+                    "source_id": a, "source_type": "claim", "target_id": b, "target_type": "claim",
+                    "relationship": "supports", "properties": properties,
+                })
+            };
+            let (method, uri, body) = match route {
+                "create" => ("POST", "/api/v1/edges".to_string(), create(&properties)),
+                "stage" => (
+                    "POST",
+                    "/api/v1/candidates/edges".to_string(),
+                    json!({
+                        "source_id": a, "target_id": b, "relationship": "supports",
+                        "properties": properties,
+                    }),
+                ),
+                "hierarchical" => (
+                    "POST",
+                    "/api/v1/edges/hierarchical".to_string(),
+                    json!({
+                        "source_claim_id": a, "target_claim_id": b,
+                        "relationship": "section_follows", "properties": properties,
+                    }),
+                ),
+                "relate" => (
+                    "POST",
+                    format!("/api/v1/claims/{a}/relate"),
+                    json!({ "target_claim_id": b, "properties": properties }),
+                ),
+                _ => {
+                    let made = create(&json!({}));
+                    let (status, made) = send(&app, &auth, "POST", "/api/v1/edges", &made).await;
+                    assert_eq!(status, 201, "the link to patch: {made}");
+                    let id = made["id"].as_str().expect("the link's id");
+                    (
+                        "PATCH",
+                        format!("/api/v1/edges/{id}"),
+                        json!({ "properties": properties }),
+                    )
+                }
+            };
+            let (status, answer) = send(&app, &auth, method, &uri, &body).await;
+            assert!((200..300).contains(&status), "{what}: {status} {answer}");
+            let stored: Vec<Value> = sqlx::query_scalar(
+                "SELECT properties FROM edges WHERE source_id = ANY($1) AND target_id = ANY($1)",
+            )
+            .bind(vec![a, b])
+            .fetch_all(&pool)
+            .await
+            .expect("the links");
+            assert_eq!(stored.len(), 1 + usize::from(route == "relate"), "{what}");
+            for stored in &stored {
+                if sealed.is_some() {
+                    assert_eq!(
+                        *stored,
+                        json!({ "strength": 0.4, "properties_withheld": "claim_sealed" }),
+                        "{what}"
+                    );
+                } else {
+                    assert_eq!(*stored, properties, "CONTROL {what}");
+                }
+            }
+            if ["hierarchical", "relate"].contains(&route) {
+                let said = answer.get("properties_withheld").and_then(Value::as_str);
+                let notice = epigraph_db::PROPERTIES_WITHHELD_NOTICE;
+                assert_eq!(said, sealed.map(|_| notice), "{what}: {answer}");
+            } else {
+                assert_eq!(answer["properties"], stored[0], "{what}: {answer}");
+            }
+            if sealed.is_some() {
+                assert_eq!(
+                    tables_with_word(&pool).await,
+                    Vec::<String>::new(),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// `PATCH /api/v1/edges/:id` still blanks what a link said before the seal: a
+/// `null` for a key the link has is stored, one for a key it does not have is
+/// dropped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_patch_blanks_old_words_of_a_link_to_a_sealed_claim(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-link").await;
+    let scopes = ["claims:read", "edges:write"];
+    oauth_client(&pool, agent, &scopes).await;
+    let auth = token(agent, agent, &scopes);
+    let a = seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let b = seed_group_claim(&pool, agent, group, "stays open").await;
+    let made = json!({
+        "source_id": a, "source_type": "claim", "target_id": b, "target_type": "claim",
+        "relationship": "supports", "properties": { "strength": 0.4, "note": WORD },
+    });
+    let (status, made) = send(&app, &auth, "POST", "/api/v1/edges", &made).await;
+    assert_eq!(status, 201, "the link to patch: {made}");
+    seal(&pool, a, group).await;
+    let uri = format!("/api/v1/edges/{}", made["id"].as_str().expect("id"));
+    for (patch, stored) in [
+        (
+            json!({ "note": null }),
+            json!({ "strength": 0.4, "note": null }),
+        ),
+        (
+            json!({ "new": null }),
+            json!({ "strength": 0.4, "note": null, "properties_withheld": "claim_sealed" }),
+        ),
+    ] {
+        let body = json!({ "properties": patch });
+        let (status, answer) = send(&app, &auth, "PATCH", &uri, &body).await;
+        assert_eq!(status, 200, "{patch}: {answer}");
+        assert_eq!(answer["properties"], stored, "{patch}");
+        let row: Value = sqlx::query_scalar("SELECT properties FROM edges WHERE source_id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        assert_eq!(row, stored, "{patch}");
+    }
 }

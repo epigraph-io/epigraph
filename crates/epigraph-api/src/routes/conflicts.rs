@@ -382,6 +382,9 @@ pub async fn resolve_conflict(
             reason: RESOLVE_NOT_CLAIM_WRITER.to_string(),
         });
     }
+    // The resolution files a challenge on the losing claim, which on a sealed
+    // claim is for someone who can open it.
+    epigraph_db::refuse_challenge_of_unopened_conn(&mut tx, loser_id, caller).await?;
 
     // The database decides again (077's WITH CHECK, 168's CR03): a membership
     // that ended since the read above is the same 403. A coded refusal of the

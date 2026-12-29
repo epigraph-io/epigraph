@@ -3708,6 +3708,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "mass_function.rs",
+        "refuse_own_words_on_sealed_claim",
+        "WRITE path: the claim of the ONE BBA the caller is about to retract or restore, and \
+         whether it is sealed, on the act's own transaction. A row this session cannot read \
+         yields no answer here, and the act then answers it as missing. It projects no row \
+         content.",
+    ),
+    (
+        "mass_function.rs",
         "retract_conn",
         "WRITE through migration 184's SECURITY DEFINER `epigraph_retract_mass_function` \
          (ruling R-79). The function takes the retractor from the session's \
@@ -4062,6 +4070,41 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "sealed_advice",
+        "WRITE path: the read of `refuse_sealed_edit_conn` above, shared with \
+         `refuse_restating_sealed_conn`: two booleans of ONE claim the act already holds.",
+    ),
+    (
+        "claim.rs",
+        "refuse_restating_sealed_conn",
+        "WRITE path: as `refuse_sealed_edit_conn`, for a claim made from the named one \
+         (`evolve_step_conn` with `revises`, an abstraction in `consolidate_act_conn`), under \
+         the row lock the act took. It projects no row content.",
+    ),
+    (
+        "claim.rs",
+        "refuse_challenge_of_unopened_conn",
+        "WRITE path: two booleans about ONE claim and the caller's own membership, on the \
+         transaction of the caller's challenge of that claim: may it still be read, and does \
+         the caller hold a key of its group. Read under the caller's row security; it projects \
+         no row content.",
+    ),
+    (
+        "claim.rs",
+        "withhold_link_words_conn",
+        "WRITE path: one boolean about the claims at the two ends of a link, on the transaction \
+         that is about to write it: is either sealed. It decides which of the caller's own \
+         properties are stored. Read under the caller's row security; it projects no row \
+         content.",
+    ),
+    (
+        "claim.rs",
+        "withhold_patched_link_words_conn",
+        "WRITE path: the ends of the ONE link the caller's patch names, read under the caller's \
+         row security for `withhold_link_words_conn` above and not returned.",
+    ),
+    (
+        "claim.rs",
         "refuse_uncommitted_claims",
         "WRITE path: under the claims' row locks, on the transaction of the act that is about to \
          supersede or consolidate them (supersede_act_conn, evolve_step_conn, \
@@ -4241,9 +4284,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "match_candidate.rs",
         "clear_words_of_sealed_conn",
-        "WRITE: clears the verifier's words from the candidates of the claims a seal covers, and \
-         returns a count. Called only by `seal_claims_conn`, bounded to the claims it sealed, in \
-         its maintenance transaction.",
+        "WRITE: clears the verifier's words from the candidates of the claims a seal covers and \
+         from the links the matcher wrote to them, and returns a count. Called only by \
+         `seal_claims_conn`, bounded to the claims it sealed, in its maintenance transaction.",
+    ),
+    (
+        "match_candidate.rs",
+        "clear_link_words_conn",
+        "WRITE: the part of `clear_words_of_sealed_conn` that covers the links, for the same \
+         claims, in the same transaction; it returns a count.",
     ),
     (
         "match_candidate.rs",

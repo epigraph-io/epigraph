@@ -222,7 +222,7 @@ async fn require_edge_for_change(
 pub async fn do_patch_edge(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
-    params: PatchEdgeParams,
+    mut params: PatchEdgeParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     let edge_id = parse_uuid(&params.edge_id)?;
@@ -293,6 +293,9 @@ pub async fn do_patch_edge(
             [&source, &target],
         )?;
     }
+    epigraph_db::withhold_patched_link_words_conn(&mut tx, edge_id, params.properties.as_mut())
+        .await
+        .map_err(internal_error)?;
     // Kept for the provenance row: the repo call below consumes the original.
     let patched_properties = params.properties.clone();
     let mut updated = match EdgeRepository::update_valid_to_and_properties(
