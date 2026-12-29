@@ -1032,6 +1032,12 @@ async fn declare_supersede_act(conn: &mut sqlx::PgConnection, on: bool) -> Resul
 /// would strip the fact from the head for every other reader, and the edge left
 /// behind would tell them the hidden twin exists.
 ///
+/// A twin nobody has accepted (a candidate or rejected edge) carries no belief,
+/// so it does not stand in for a committed row, as in [`states_the_same_sql`];
+/// the committed row moves beside it. The exception is a pair that a unique
+/// index allows one row in force (`alternative_of`, `shifted_to`, the matcher's
+/// symmetric links): there the row stays.
+///
 /// `moved`, when given, is the array of edges this cascade itself moved onto
 /// `$1`: they are the retired claim's own, so [`states_the_same_sql`] judges
 /// the row against them, not this check.
@@ -1058,6 +1064,11 @@ fn live_duplicate_on_destination_sql(
         "EXISTS (SELECT 1 FROM edges d \
                   WHERE d.id <> edges.id {not_moved}\
                     AND (d.valid_to IS NULL OR d.valid_to > now()) \
+                    AND (d.candidate_state = 'committed' \
+                         OR d.candidate_state = edges.candidate_state \
+                         OR lower(edges.relationship) IN ('alternative_of', 'shifted_to') \
+                         OR (d.properties->>'source' = 'cross_source_matcher' \
+                             AND edges.properties->>'source' = 'cross_source_matcher')) \
                     AND (d.relationship = edges.relationship \
                          OR (lower(edges.relationship) = ANY({folded}) \
                              AND d.relationship IN (lower(edges.relationship), \

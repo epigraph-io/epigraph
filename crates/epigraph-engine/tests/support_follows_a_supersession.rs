@@ -26,7 +26,7 @@ mod retracted;
 use epigraph_core::{ClaimId, TruthValue};
 use epigraph_db::{ClaimRepository, MassFunctionRepository, PgPool, SupersedeActor, SupersedeTool};
 use epigraph_engine::admin_cascade::{
-    apply_after_supersede, CascadeCause, CascadeStatus, CascadeTrigger,
+    apply_after_supersede, CascadeCause, CascadeState, CascadeStatus, CascadeTrigger,
 };
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, auto_wire_edge_if_epistemic, ensure_binary_frame,
@@ -932,4 +932,96 @@ async fn the_successor_is_folded_once_for_all_its_supporters(pool: PgPool) {
     assert_eq!(folds, 1);
     let want = 1.0 - (1.0 - PASSED_ON * OWN).powi(5) / 2.0;
     expect(&w, new, want, "five supporters").await;
+}
+
+/// The successor held the same link already, and it counted nowhere: unwired,
+/// or not accepted yet. The support counts on the successor all the same, once.
+/// A candidate stays a candidate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_twin_that_carries_nothing_does_not_block_the_support(pool: PgPool) {
+    let w = world(pool).await;
+    for (rel, state, matcher) in [
+        ("supports", "committed", false),
+        ("supports", "candidate", false),
+        ("corroborates", "committed", true),
+    ] {
+        let what = format!("{rel} {state}");
+        let (s, x) = (believed(&w, "S").await, bare(&w, "X").await);
+        let into = wired(&w, s, x, rel).await;
+        let x_was = betp(&w, x).await.expect("X counts it");
+        let new = act(&w, x).await;
+        let twin: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state) \
+             VALUES ($1, 'claim', $2, 'claim', $3, $4::public.epigraph_candidate_state) \
+             RETURNING id",
+        )
+        .bind(s)
+        .bind(new)
+        .bind(rel)
+        .bind(state)
+        .fetch_one(&w.pool)
+        .await
+        .expect("insert the twin");
+        if matcher {
+            sqlx::query(
+                "UPDATE edges SET properties = '{\"source\": \"cross_source_matcher\"}' \
+                  WHERE id = ANY($1)",
+            )
+            .bind([into, twin])
+            .execute(&w.pool)
+            .await
+            .expect("the matcher wrote both");
+        }
+        let wired_edge = if state == "committed" { twin } else { into };
+        for when in ["the first run", "a second one"] {
+            cascade(&w, x, new).await;
+            expect(&w, new, x_was, &format!("{what}, {when}")).await;
+            assert_eq!(
+                holders(&w, wired_edge).await,
+                vec![new],
+                "{what}, {when}: the one that counts"
+            );
+        }
+        if state != "committed" {
+            assert!(holders(&w, twin).await.is_empty(), "{what}");
+        }
+    }
+}
+
+/// Where a unique index allows the pair one link, an undecided twin keeps the
+/// place and the cascade does not fail over it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undecided_twin_of_a_unique_link_does_not_stop_the_cascade(pool: PgPool) {
+    let w = world(pool).await;
+    for (rel, properties) in [
+        ("corroborates", "{\"source\": \"cross_source_matcher\"}"),
+        ("alternative_of", "{}"),
+        ("shifted_to", "{}"),
+    ] {
+        let (s, x) = (believed(&w, "S").await, bare(&w, "X").await);
+        let plain = believed(&w, "an ordinary supporter").await;
+        supports(&w, plain, x).await;
+        let new = act(&w, x).await;
+        for (to, state) in [(x, "committed"), (new, "candidate")] {
+            sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, candidate_state, properties) \
+                 VALUES ($1, 'claim', $2, 'claim', $3, $4::public.epigraph_candidate_state, \
+                         $5::jsonb)",
+            )
+            .bind(s)
+            .bind(to)
+            .bind(rel)
+            .bind(state)
+            .bind(properties)
+            .execute(&w.pool)
+            .await
+            .expect("insert a link");
+        }
+        let (status, report) = try_cascade(&w, x, new).await;
+        assert_eq!(status.status, CascadeState::Applied, "{rel}: {status:?}");
+        assert!(report.errors.is_empty(), "{rel}: {report:?}");
+        expect(&w, new, X_SHOWS, rel).await;
+    }
 }
