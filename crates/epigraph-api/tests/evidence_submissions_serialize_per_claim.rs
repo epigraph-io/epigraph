@@ -153,7 +153,7 @@ async fn world(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) -> World {
 
 /// The request behind [`submit`], owned so a task can run it.
 fn request(w: &World, claim: Uuid, agent: Uuid, support: f64) -> reqwest::RequestBuilder {
-    let token = common::mint_token_with_agent(&["claims:write"], agent);
+    let token = common::mint_token_with_agent(&["claims:write", "evidence:write"], agent);
     reqwest::Client::new()
         .post(format!(
             "http://{}/api/v1/frames/{}/evidence",
@@ -185,7 +185,10 @@ async fn insist_created(request: reqwest::RequestBuilder) {
 fn post(w: &World, path: &str, agent: Uuid, body: serde_json::Value) -> reqwest::RequestBuilder {
     reqwest::Client::new()
         .post(format!("http://{}/api/v1/{path}", w.addr))
-        .bearer_auth(common::mint_token_with_agent(&["claims:write"], agent))
+        .bearer_auth(common::mint_token_with_agent(
+            &["claims:write", "evidence:write"],
+            agent,
+        ))
         .timeout(Duration::from_secs(90))
         .json(&body)
 }

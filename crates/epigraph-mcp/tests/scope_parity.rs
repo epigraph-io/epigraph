@@ -43,7 +43,7 @@ fn agrees(twin: &Twin, scope: &str) -> bool {
     match (twin.rule, twin.http) {
         (Tool::Set(exactly, _), _) => scope == exactly,
         (Tool::AsRoute, Http::AnyOf(accepted)) => accepted.contains(&scope),
-        (Tool::AsRoute, Http::ForAct(this, _)) => scope == this,
+        (Tool::AsRoute, Http::ForAct(this, _) | Http::AndForSome(this, _)) => scope == this,
         (Tool::AsRoute, Http::SignedIn) => scope == "claims:read",
     }
 }
@@ -143,7 +143,7 @@ fn the_table_lists_each_tool_once_and_gives_its_reasons() {
     }
 }
 
-/// The tools that ask for a second scope inside the call are the three whose
+/// The tools that ask for a second scope inside the call are the four whose
 /// behaviour `link_workflow_routed_scope.rs` and
 /// `update_with_evidence_claim_row_scope.rs` pin, and each says so to its
 /// callers.
@@ -158,6 +158,7 @@ fn a_second_scope_is_in_the_table_and_in_the_description() {
         [
             ("link_alternative", "claims:write"),
             ("link_hierarchical", "claims:write"),
+            ("patch_edge", "claims:write"),
             ("update_with_evidence", "claims:write"),
         ]
     );

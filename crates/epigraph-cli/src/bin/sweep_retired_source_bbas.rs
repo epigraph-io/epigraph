@@ -326,7 +326,7 @@ async fn run(cli: Cli, writes: bool, created: &mut Vec<PathBuf>) -> anyhow::Resu
             ..RestoreReport::default()
         };
         let cache_error = restore_wave_with(
-            maint.pool(),
+            &mut *conn,
             &plan,
             &RestoreOptions {
                 dry_run: cli.dry_run,

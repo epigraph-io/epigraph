@@ -911,6 +911,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "unlink_agent_identity",
         &["AgentIdentityLinkRepository::unlink_conn", "scoped"],
     ),
+    // write: `IngestAuthorRepository::correct_name_conn` (migration 556's admin
+    // definer, which reads the stamped principal); opener: `scoped`, likewise.
+    (
+        "agent_lookup.rs",
+        "correct_author_name",
+        &["IngestAuthorRepository::correct_name_conn", "scoped"],
+    ),
     // write: `MassFunctionRepository::retract_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`.
     (

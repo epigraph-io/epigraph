@@ -10,6 +10,7 @@
 //! | `GET /api/v1/alternative-sets/suggestions?target_claim_id=&min_pair_strength=&exclude_settled=&surface_reconsiderations=` | `suggest_alternative_sets` |
 //! | `POST /api/v1/admin/agents/:id/identity-links` (in `routes::agents`) | `link_agent_identity` |
 //! | `DELETE /api/v1/admin/agents/:id/identity-links/:link_id` (in `routes::agents`) | `unlink_agent_identity` |
+//! | `PUT /api/v1/admin/agents/:id/author-name` (in `routes::agents`) | `correct_author_name` |
 //! | `GET /api/v1/claims/:id/compare-methods?frame_id=&hypothesis_index=&perspective_id=` | `compare_methods` |
 //! | `GET /api/v1/claims/:id/bbas?frame_id=&after=&limit=` | `list_claim_bbas` |
 //! | `POST /api/v1/recall` | `recall` |
@@ -146,6 +147,11 @@ pub const TWINS: &[(&str, &str)] = &[
     (
         "DELETE /api/v1/admin/agents/:id/identity-links/:link_id",
         "unlink_agent_identity",
+    ),
+    // Migration 556: the author name correction, likewise.
+    (
+        "PUT /api/v1/admin/agents/:id/author-name",
+        "correct_author_name",
     ),
     // Backlog 171acd37: the combination-rule comparison, on the engine
     // function the tool calls.

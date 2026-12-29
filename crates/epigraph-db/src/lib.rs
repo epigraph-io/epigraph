@@ -206,8 +206,8 @@ pub use repos::{
     TEXT_LOCK_HOLDER,
 };
 pub use repos::{
-    create_ingest_author_edge_if_absent_conn, AuthorRecord, IngestAuthorRepository, MayCredit,
-    AUTHOR_NAME_FIELD, AUTHOR_ORCID_FIELD,
+    create_ingest_author_edge_if_absent_conn, AuthorNameCorrection, AuthorRecord,
+    IngestAuthorRepository, MayCredit, AUTHOR_NAME_FIELD, AUTHOR_ORCID_FIELD,
 };
 pub use repos::{
     create_ingest_written_edge_if_absent_conn, credited_agent_end, ingest_only_edge_refusal,

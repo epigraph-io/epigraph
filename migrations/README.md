@@ -8643,6 +8643,15 @@ the commit that closes it. No block is open.
   BEFORE `246-undo.sql`. **Deploy order:** the binaries first or together; an older one's public
   ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
   databases only.**
+- **560**: `maintenance_delete_cluster_centroids` (backlog wave M1222-F5). `GRANT DELETE ON
+  public.cluster_centroids TO epigraph_maintenance`, role-guarded like 247, and nothing else, for
+  `delete_empty_centroids --apply`. The role could already overwrite every centroid (070); it gains
+  no DELETE on `claim_clusters`, so `purge-sealed-centroids --apply` still needs the table owner.
+  Pinned by `epigraph-cli/tests/delete_empty_centroids.rs` (a dry run and an apply on a real
+  maintenance login, and the undo). Undo: `docs/runbooks/560-undo.sql`. **Deploy order:** none.
+  Where `epigraph_maintenance` is created after migrating, check `has_table_privilege(
+  'epigraph_maintenance', 'public.cluster_centroids', 'DELETE')`. **Validated on throwaway databases
+  only.**
 
 - **546**: `links_follow_both_ends` (follow-up audit rows 71 and 221). `epigraph_propagate_tenancy`
   (491's body) also meets the pair of an `analysis`, `experiment` and `experiment_result` end, and
@@ -8650,9 +8659,8 @@ the commit that closes it. No block is open.
   hypothesis it is and of their results; it still only narrows. A private link with no declaration
   and with a group neither end was private to before the move keeps its own groups and is asked for
   its ends' too (held, 470, when that is more than two); a privatization plan's job notes such a link in the new
-  table `plan_kept_links` (maintenance only) and its revert gives it back from there; after two plans
-  on one claim, both reverted, it can stay narrower than it was. This is the rule for the links the
-  trigger re-meets, not for those of a claim's evidence (396, 516). A new
+  table `plan_kept_links` (maintenance only) and its revert gives it back from there.
+  This is the rule for the links the trigger re-meets, not for those of a claim's evidence (396, 516). A new
   BEFORE UPDATE trigger on `edges`, `edges_tenancy_source_link_hold` (definer body
   `epigraph_edges_source_link_hold`), lets a publish make a claim or workflow link public only when the
   person who publishes, or the person who stated the link, writes for the group of its source;
@@ -8668,8 +8676,9 @@ the commit that closes it. No block is open.
   until then). **Deploy order:** after 472, 482 and 491, and before the binaries built with it (their
   privatization jobs read the new table). To undo: stop the servers, revert the
   plans whose links are in the table with the `epigraph-operator` and `drain_jobs` built with it, run
-  the undo, which drops the table without checking for rows, and only then install the older binaries
-  (steps in its header). No row is changed. **Validated on throwaway databases only.**
+  the undo, which refuses while the table has a row (`epigraph.undo_546_drop_kept_links = 'on'` drops
+  them), and only then install the older binaries (steps in its header). No row is changed.
+  **Validated on throwaway databases only.**
 
 - **547**: `revert_order_and_sealed_refusal` (follow-up audit rows 66 and 73). A BEFORE INSERT trigger
   on `security_events` numbers the event of a publish, share or take back (`details.audit_order`) from
@@ -8751,6 +8760,25 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/570-undo.sql`, first of all. **Deploy order:** after 569, in the same run;
   none against the binaries (an older one does not list the documents). **Validated on throwaway
   databases only.**
+
+- **556**: `correct_ingested_author_name` (backlog wave M1222, E-14). A definer,
+  `epigraph_correct_author_name(agent, name, reason)`, with which a live instance admin corrects the
+  name of a PUBLIC author record that a document ingest recorded. It writes one
+  `platform.custodial_act` row, act `agent.name_correct`, with both names. While admin scopes are
+  armed it asks for an elevated session, and an elevated session of the servers writes nothing: the
+  route and the tool then correct nothing. The key, the ORCID, the edges and the ingest's record
+  stay, so a document finds the same record as before; one that gives the corrected name and no
+  ORCID, the same document ingested again too, may get a record of its own. An author with an ORCID
+  stays listed on each paper under the spelling that paper's ingest recorded. A blank-looking name,
+  or one with an invisible character its script does not need, is refused, and so is a reason over
+  2000 characters or with control or bidi characters (`AIL02`). A group's own record is answered
+  like an unknown id (`AIL02`); a principal (every record whose `key_kind` is not `seed-derived`), an
+  organization, a record of two ORCIDs and a merged record are refused (`AIL03`), and the refusal
+  gives no reason that the caller could not read. Pinned by
+  `epigraph-db/tests/author_name_correction_556.rs` and
+  `epigraph-mcp/tests/ingest_author_orcid.rs`. Undo: `docs/runbooks/556-undo.sql` (idempotent);
+  corrected names stay. **Deploy order:** after 476, before the binaries whose route and tool call
+  it. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

@@ -16,6 +16,9 @@
 //! the job does write is upgraded by that write, and only there is evidence waited
 //! for. (One batch runs at a time, `PrivatizationRepository::begin_batch_conn`, so no
 //! other batch shares these locks and waits to upgrade as well.)
+//!
+//! Before its first link the job takes the lock on `edges` that its writes need
+//! ([`lock_edges_for_writes_conn`]), and it takes that after its claims.
 
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -91,8 +94,11 @@ const TUPLE: &str = "ARRAY[e.owner_group_id, e.co_owner_group_id,
            e.declared_owner_group_id, e.declared_co_owner_group_id]";
 
 /// SQL, after [`LINK`]: the CTE `off`, the links of this kind among `link`, locked
-/// in id order, with their pair and the groups their ends are private to.
+/// in id order, with their pair and the groups their ends are private to. One with
+/// a record that still explains it stays of this kind when a plan has since given
+/// an end to a group of its own.
 fn off() -> String {
+    let explained = explained("k.stands", "m.groups");
     format!(
         "private AS MATERIALIZED (
             SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type,
@@ -105,6 +111,10 @@ fn off() -> String {
         ), off AS MATERIALIZED (
             SELECT e.id, e.owner, e.co, m.groups FROM private e {ENDS}
              WHERE NOT array_remove(ARRAY[e.owner, e.co], NULL) <@ m.groups
+                OR EXISTS (SELECT 1 FROM public.plan_kept_links k
+                            WHERE k.edge_id = e.id
+                              AND k.stands = ARRAY[e.owner, e.co, NULL, NULL]
+                              AND {explained})
         )"
     )
 }
@@ -118,10 +128,32 @@ pub struct PlanKeptLink {
     pub owner_group_id: Uuid,
     /// Its co-owner.
     pub co_owner_group_id: Option<Uuid>,
+    /// The owner it had before the first plan that moved an end. The pair above
+    /// can also name a group that only a standing plan's move asked for.
+    pub origin_owner: Uuid,
+    /// The co-owner it had then.
+    pub origin_co_owner: Option<Uuid>,
     /// The groups its two ends were private to.
     pub first_end: Option<Uuid>,
     /// The second of them, when the ends name two.
     pub second_end: Option<Uuid>,
+}
+
+/// Before a plan's job locks a link: the lock on `edges` that writing one takes
+/// (`ROW EXCLUSIVE`, which every writer of links shares). The operator's commands lock
+/// their claims, then `edges` against writers, then links; without this the job would
+/// hold links and ask for `edges` only at its first write, and the two would wait for
+/// each other. Call it with the claims locked: earlier, it would be held while a claim
+/// that such a command has is waited for, and they would meet the other way round.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub(crate) async fn lock_edges_for_writes_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+    sqlx::query("LOCK TABLE public.edges IN ROW EXCLUSIVE MODE")
+        .execute(&mut *conn)
+        .await
+        .map(|_| ())
+        .map_err(|source| DbError::QueryFailed { source })
 }
 
 impl PlanKeptLink {
@@ -142,13 +174,18 @@ impl PlanKeptLink {
                 SELECT o.id, ARRAY[o.owner, o.co], o.groups, ARRAY[o.owner, o.co, NULL, NULL]
                   FROM off o
                     ON CONFLICT (edge_id) DO UPDATE
-                   SET origin = EXCLUDED.origin, ends = EXCLUDED.ends,
-                       stands = EXCLUDED.stands, kept_at = now()
-                 WHERE k.stands IS DISTINCT FROM EXCLUDED.stands OR NOT {explained}
+                   SET (origin, ends, stands, kept_at) = (
+                       SELECT CASE WHEN s.same THEN k.origin ELSE EXCLUDED.origin END,
+                              CASE WHEN s.same THEN k.ends ELSE EXCLUDED.ends END,
+                              EXCLUDED.stands,
+                              CASE WHEN s.same THEN k.kept_at ELSE now() END
+                         FROM (SELECT k.stands = EXCLUDED.stands AND {explained} AS same) s)
+                RETURNING k.edge_id, k.origin
             )
             SELECT o.id AS edge_id, o.owner AS owner_group_id, o.co AS co_owner_group_id,
+                   k.origin[1] AS origin_owner, k.origin[2] AS origin_co_owner,
                    o.groups[1] AS first_end, o.groups[2] AS second_end
-              FROM off o ORDER BY o.id"#
+              FROM off o JOIN kept k ON k.edge_id = o.id ORDER BY o.id"#
         );
         sqlx::query_as(&sql)
             .bind(claim_ids)
@@ -158,11 +195,14 @@ impl PlanKeptLink {
     }
 
     /// Once the batch has moved the ends and met their links: each of `links`
-    /// with an end that moved keeps its own groups and is asked for its ends' too.
-    /// Where that is more than two groups it is held, with its pair recorded as
-    /// the declaration (migration 470). A link whose ends name every group of its
-    /// own already has their meet, and one whose ends stand as before keeps its
-    /// pair. `given` names the links a revert made public because a plan owes them.
+    /// with an end that moved keeps its own groups, those it had before the first
+    /// plan, and is asked for its ends' as they are now. Where that is more than two
+    /// groups it is held, with its own recorded as the declaration (migration 470).
+    /// A link that stood on its own groups, every one of which its ends name, already
+    /// has their meet, and one whose ends stand as before keeps its pair. None of
+    /// `links` had a declaration before the batch: one that has it now was held by
+    /// the trigger in this batch. `given` names the links a revert made public
+    /// because a plan owes them.
     ///
     /// # Errors
     /// `DbError::QueryFailed` on a failed query.
@@ -175,23 +215,26 @@ impl PlanKeptLink {
             return Ok(());
         }
         let unmoved = same_groups("m.groups", "array_remove(ARRAY[k.e1, k.e2], NULL)");
-        let left = left_for("k.owner", "k.co", "m.groups");
+        let left = left_for("k.own", "k.own_co", "m.groups");
         let sql = format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the plan job's maintenance session.
             WITH want AS MATERIALIZED (
-                SELECT k.id, CASE WHEN u.unmoved OR d.unmet THEN k.owner ELSE d.g END AS owner,
+                SELECT k.id, CASE WHEN u.unmoved THEN k.owner
+                                  WHEN d.unmet THEN k.own ELSE d.g END AS owner,
                        CASE WHEN u.unmoved THEN k.co
                             WHEN d.unmet THEN {NOBODY} ELSE d.co END AS co,
-                       CASE WHEN d.unmet AND NOT u.unmoved THEN k.owner END AS declared,
-                       CASE WHEN d.unmet AND NOT u.unmoved THEN k.co END AS declared_co
-                  FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[])
-                         AS k(id, owner, co, e1, e2)
-                  JOIN public.edges e ON e.id = k.id AND e.declared_owner_group_id IS NULL
+                       CASE WHEN d.unmet AND NOT u.unmoved THEN k.own END AS declared,
+                       CASE WHEN d.unmet AND NOT u.unmoved THEN k.own_co END AS declared_co
+                  FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[],
+                              $7::uuid[], $8::uuid[])
+                         AS k(id, owner, co, e1, e2, own, own_co)
+                  JOIN public.edges e ON e.id = k.id
                   {ENDS}
                  CROSS JOIN LATERAL {left} d
                  CROSS JOIN LATERAL (SELECT {unmoved} AS unmoved) u
                  WHERE NOT k.id = ANY($6)
-                   AND NOT array_remove(ARRAY[k.owner, k.co], NULL) <@ m.groups
+                   AND NOT (array_remove(ARRAY[k.own, k.own_co], NULL) <@ m.groups
+                            AND (k.owner, k.co) IS NOT DISTINCT FROM (k.own, k.own_co))
             )
             UPDATE public.edges e
                SET visibility = 'group', owner_group_id = w.owner, co_owner_group_id = w.co,
@@ -199,8 +242,9 @@ impl PlanKeptLink {
                    declared_co_owner_group_id = w.declared_co
               FROM want w
              WHERE e.id = w.id
-               AND (e.visibility, e.owner_group_id, e.co_owner_group_id)
-                   IS DISTINCT FROM ('group', w.owner, w.co)"#
+               AND (e.visibility, e.owner_group_id, e.co_owner_group_id,
+                    e.declared_owner_group_id, e.declared_co_owner_group_id)
+                   IS DISTINCT FROM ('group', w.owner, w.co, w.declared, w.declared_co)"#
         );
         let ids: Vec<Uuid> = links.iter().map(|l| l.edge_id).collect();
         let column = |of: fn(&Self) -> Option<Uuid>| links.iter().map(of).collect::<Vec<_>>();
@@ -211,6 +255,8 @@ impl PlanKeptLink {
             .bind(column(|l| l.first_end))
             .bind(column(|l| l.second_end))
             .bind(given)
+            .bind(column(|l| Some(l.origin_owner)))
+            .bind(column(|l| l.origin_co_owner))
             .execute(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
@@ -233,6 +279,7 @@ impl PlanKeptLink {
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the plan job's maintenance session.
             WITH {LINK}, {off}
             SELECT o.id AS edge_id, o.owner AS owner_group_id, o.co AS co_owner_group_id,
+                   o.owner AS origin_owner, o.co AS origin_co_owner,
                    o.groups[1] AS first_end, o.groups[2] AS second_end
               FROM off o WHERE NOT o.id = ANY($2) ORDER BY o.id"#
         );
@@ -247,7 +294,7 @@ impl PlanKeptLink {
     /// Before a revert's first write: the recorded links at `entity_ids` (claims,
     /// with what follows them, or `workflows` rows) that stand as the job left
     /// them. Any other has been decided about since. Every private link there is
-    /// locked first, in id order.
+    /// locked first, in id order, after `edges` ([`lock_edges_for_writes_conn`]).
     ///
     /// # Errors
     /// `DbError::QueryFailed` on a failed query.
@@ -255,6 +302,7 @@ impl PlanKeptLink {
         conn: &mut PgConnection,
         entity_ids: &[Uuid],
     ) -> Result<Vec<Uuid>, DbError> {
+        lock_edges_for_writes_conn(conn).await?;
         let lock = format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the plan job's maintenance session.
             WITH {LINK}

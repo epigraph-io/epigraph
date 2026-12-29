@@ -422,3 +422,57 @@ async fn a_cited_input_claim_the_caller_cannot_read_answers_as_a_missing_one(poo
         "the cited claim is kept as the trace's input"
     );
 }
+
+/// Inputs that are not a list of claims and evidence are refused with nothing
+/// written, and the answer does not repeat them. One bad entry among good ones
+/// is enough. No inputs, given as null or as an empty list, stays accepted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn inputs_that_cannot_be_read_are_refused(pool: PgPool) {
+    let w = world(pool, "trace-shape").await;
+    let own = group_claim_of(&w.pool, w.caller, w.caller_group).await;
+    let good = serde_json::json!({"type": "claim", "id": own});
+    let post = |inputs: serde_json::Value| {
+        let (pool, state) = (w.pool.clone(), w.state.clone());
+        let (caller, claim) = (w.caller, w.claim);
+        async move {
+            let body = serde_json::json!({
+                "claim_id": claim, "methodology": "deductive", "confidence": 0.7,
+                "explanation": "shape", "inputs": inputs,
+            });
+            create_reasoning_trace(
+                viewer(&pool, caller).await,
+                State(state),
+                auth(caller),
+                Json(serde_json::from_value(body).expect("the request")),
+            )
+            .await
+        }
+    };
+    for bad in [
+        serde_json::json!("sent-text"),
+        serde_json::json!({"claims": [own]}),
+        serde_json::json!([own]),
+        serde_json::json!([good, {"type": "sent-text", "id": own}]),
+        serde_json::json!([good, {"type": "claim", "id": "sent-text"}]),
+        serde_json::json!([good, {"type": "evidence", "index": 0}]),
+    ] {
+        let (status, body) = rendered(post(bad.clone()).await, w.claim).await;
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert!(body.contains("inputs"), "{bad}: {body}");
+        assert!(!body.contains("sent-text"), "{body}");
+        assert!(!body.contains(&own.to_string()), "{body}");
+        assert!(traces_on(&w.pool, w.claim).await.is_empty(), "{bad}");
+    }
+    let accepted = [
+        serde_json::json!(null),
+        serde_json::json!([]),
+        serde_json::json!([good]),
+    ];
+    for (n, inputs) in accepted.into_iter().enumerate() {
+        let (status, _) = post(inputs.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{inputs}: {e:?}"));
+        assert_eq!(status.as_u16(), 201, "{inputs}");
+        assert_eq!(traces_on(&w.pool, w.claim).await.len(), n + 1);
+    }
+}

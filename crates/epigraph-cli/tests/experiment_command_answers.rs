@@ -254,11 +254,11 @@ async fn start_refuses_what_it_cannot_start(pool: PgPool) {
     );
 }
 
-/// `design --llm` hands `protocol_gen` its own agent and the output path, and
-/// `--overwrite` only when the operator gave it. A stub that prints its arguments stands in.
+/// `design --llm` hands `protocol_gen` its own agent, and `--output` and
+/// `--overwrite` only when the operator gave them. A stub that prints its arguments stands in.
 #[cfg(unix)]
 #[sqlx::test(migrations = "../../migrations")]
-async fn design_passes_overwrite_on_only_when_given(pool: PgPool) {
+async fn design_passes_on_only_the_options_given(pool: PgPool) {
     use std::os::unix::fs::PermissionsExt;
     let (agent, group) = fixture::seed_agent_with_group(&pool, "stub").await;
     let claim = fixture::seed_owned_public_claim(&pool, agent, group, "a stubbed one").await;
@@ -270,12 +270,15 @@ async fn design_passes_overwrite_on_only_when_given(pool: PgPool) {
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let id = claim.to_string();
     let runs_as = agent.to_string();
-    let design = ["design", id.as_str(), "--llm", "--output", "p.md"];
-    for extra in [&[][..], &["--overwrite"][..]] {
+    let design = ["design", id.as_str(), "--llm"];
+    for extra in [
+        &[][..],
+        &["--output", "p.md"][..],
+        &["--output", "p.md", "--overwrite"][..],
+    ] {
         let out = experiment(&url, agent, &dir, &[&design[..], extra].concat());
         assert!(out.status.success(), "{}", stderr(&out));
         let mut expected = vec![id.as_str(), "--agent-id", runs_as.as_str()];
-        expected.extend(["--output", "p.md"]);
         expected.extend(extra);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),

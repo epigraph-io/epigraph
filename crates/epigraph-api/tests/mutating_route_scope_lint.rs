@@ -100,16 +100,18 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     // Migration 371 (backlog 9e24553e): the identity-link admin routes.
     ("agents::link_agent_identity", Scope("claims:admin")),
     ("agents::unlink_agent_identity", Scope("claims:admin")),
+    // Migration 556: the author name correction.
+    ("agents::correct_author_name", Scope("claims:admin")),
     // Writes nothing, but spends the server's LLM credential on the caller's
     // prompt (backlog f2973ec9).
     ("analyze::unconstrained_analysis", Scope("claims:admin")),
     ("assess::assess_claim", Scope("claims:write")),
-    ("bba_retract::retract_bba", Scope("claims:write")),
-    ("bba_retract::unretract_bba", Scope("claims:write")),
+    ("bba_retract::retract_bba", Scope("evidence:write")),
+    ("bba_retract::unretract_bba", Scope("evidence:write")),
     ("belief::conflict_batch", Exempt(READ_ONLY_POST)),
     ("belief::create_frame", Scope("claims:write")),
     ("belief::refine_frame", Scope("claims:write")),
-    ("belief::submit_evidence", Scope("claims:write")),
+    ("belief::submit_evidence", Scope("evidence:write")),
     ("challenge::resolve_challenge", Scope("claims:write")),
     ("challenge::submit_challenge", Scope("claims:write")),
     ("challenge::withdraw_challenge", Scope("claims:write")),
@@ -192,8 +194,14 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("edges::create_edge", Scope("edges:write")),
     ("edges::stage_candidate_edge", Scope("edges:write")),
     ("edges::create_hierarchical_edge", Scope("edges:write")),
-    ("edges::delete_edge", Scope("edges:write")),
-    ("edges::patch_edge", Scope("edges:write")),
+    (
+        "edges::delete_edge",
+        Via("edges:write", "require_edges_write"),
+    ),
+    (
+        "edges::patch_edge",
+        Via("edges:write", "require_edges_write"),
+    ),
     ("edges::relate_claims", Scope("edges:write")),
     ("elevate::act_assert", Exempt(ELEVATE_CEREMONY)),
     ("elevate::act_challenge", Exempt(ELEVATE_CEREMONY)),
@@ -336,6 +344,7 @@ const EXTRACTORS: &[(&str, &str)] = &[
     ("RequireScopeRead", "claims:read"),
     ("RequireScopeWrite", "claims:write"),
     ("RequireScopeEdgesWrite", "edges:write"),
+    ("RequireScopeEvidenceWrite", "evidence:write"),
     ("RequireScopeAdmin", "claims:admin"),
     ("RequireScopeWebhooksWrite", "webhooks:write"),
     ("RequireScopeAgentsRead", "agents:read"),
@@ -967,6 +976,9 @@ fn twin_mismatch(
                 .collect(),
             true,
         ),
+        scope_twins::Http::AndForSome(all, some) => {
+            [row(vec![all], false), row(vec![some], true)].concat()
+        }
         scope_twins::Http::SignedIn => Vec::new(),
     };
     (found != expected).then(|| {
@@ -1004,6 +1016,7 @@ fn every_mcp_twin_row_matches_its_route() {
         ("POST /api/v1/edges", Http::AnyOf(&["claims:write"])),
         ("POST /api/v1/edges", Http::AnyOf(&["edges:write"])),
         ("POST /api/v1/edges", Http::SignedIn),
+        ("PATCH /api/v1/edges/:id", Http::AnyOf(&["edges:write"])),
         ("POST /api/v1/evidence", Http::AnyOf(&["evidence:write"])),
         ("GET /api/v1/recall-events", Http::SignedIn),
         ("GET /api/v1/claims/:id/verify", Http::SignedIn),

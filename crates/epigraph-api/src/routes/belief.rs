@@ -1488,8 +1488,9 @@ pub async fn create_frame(
 /// `POST /api/v1/frames/:id/evidence`
 #[cfg(feature = "db")]
 pub async fn submit_evidence(
-    // `claims:write`, checked before the body is parsed (backlog f00d75ab).
-    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
+    // `evidence:write`, as MCP `submit_ds_evidence` asks, checked before the
+    // body is parsed.
+    crate::middleware::bearer::RequireScopeEvidenceWrite(auth): crate::middleware::bearer::RequireScopeEvidenceWrite,
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(frame_id): Path<Uuid>,

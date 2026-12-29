@@ -10,8 +10,8 @@
 //!    write and whatever becomes of it;
 //! 2. the domain events (`edge.added`; `edge.updated` and `edge.retired`;
 //!    `edge.deleted`; a claim's `claim.created`, which `ClaimRepository`
-//!    publishes itself), on the write's own transaction. A claim patch has
-//!    none, on either front end;
+//!    publishes itself, and `claim.updated` for a patch that changed
+//!    something), on the write's own transaction;
 //! 3. one `provenance_log` row, on that transaction too.
 //!
 //! # Best-effort, and it shares the write's fate
@@ -41,7 +41,8 @@
 //! - Claim patch: `PATCH /api/v1/claims/:id`; MCP `patch_claim`.
 //!
 //! A write of labels alone (`PATCH /api/v1/claims/:id/labels`, MCP
-//! `update_labels`) leaves no `provenance_log` row on either front end. The
+//! `update_labels`) leaves no `provenance_log` row and no `claim.updated` on
+//! either front end. The
 //! other claim creators (conventions, the docket, resolutions, workflows,
 //! document ingest) do not use this module.
 
@@ -249,6 +250,10 @@ impl WriteRecord {
     /// fields the patch changed, each with its value before and after (`[]`
     /// when it changed none), and its `content_hash` is that list's.
     ///
+    /// A patch that changed something also publishes `claim.updated` with the
+    /// claim's id and the NAMES of the changed fields: an event's readers are
+    /// not the row's, so the values stay in the row.
+    ///
     /// # Errors
     /// The refusal of the row. It is rolled back alone, so the transaction is
     /// still good, and the caller decides whether the patch stands without it.
@@ -259,6 +264,21 @@ impl WriteRecord {
         diff: &PatchClaimDiff,
     ) -> Result<(), DbError> {
         let payload = claim_patch_payload(diff);
+        let changed: Vec<&serde_json::Value> = payload
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|change| &change["field"])
+            .collect();
+        if !changed.is_empty() {
+            EventRepository::publish_or_log_conn(
+                &mut *conn,
+                "claim.updated",
+                actor.agent_id,
+                &serde_json::json!({ "claim_id": claim_id, "changed": changed }),
+            )
+            .await;
+        }
         let hashed = serde_json::to_vec(&payload).unwrap_or_default();
         append(
             conn,

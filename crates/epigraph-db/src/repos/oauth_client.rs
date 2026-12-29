@@ -57,7 +57,9 @@ impl OAuthClientRepository {
         Ok(row)
     }
 
-    #[instrument(skip(pool, client_secret_hash))]
+    // The address in `legal_contact_email` is personal, and a sign-in without a
+    // name passes the address as `client_name`: neither goes into a span.
+    #[instrument(skip(pool, client_secret_hash, client_name, legal_contact_email))]
     #[allow(clippy::too_many_arguments)]
     pub async fn create(
         pool: &PgPool,
@@ -101,7 +103,8 @@ impl OAuthClientRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the insert fails.
-    #[instrument(skip(conn, client_secret_hash))]
+    // As for `create`.
+    #[instrument(skip(conn, client_secret_hash, client_name, legal_contact_email))]
     #[allow(clippy::too_many_arguments)]
     pub async fn create_conn(
         conn: &mut sqlx::PgConnection,

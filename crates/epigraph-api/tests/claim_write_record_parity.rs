@@ -1,6 +1,6 @@
 //! An HTTP claim write and its MCP equivalent leave the same record (backlog
-//! 49efaec1): the caller's `tool.invoked` event, the same `claim.created` event,
-//! and the same `provenance_log` row.
+//! 49efaec1): the caller's `tool.invoked` event, the same `claim.created` or
+//! `claim.updated` event, and the same `provenance_log` row.
 //!
 //! The claim half of `edge_write_record_parity.rs`, on the same instrument:
 //! every pool is downgraded to `epigraph_app`, the claims are private to the
@@ -22,7 +22,7 @@ use epigraph_api::routes::claims::{create_claim, patch_claim, update_claim, upda
 use epigraph_api::routes::submit::submit_packet;
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_db::{EventRepository, ScopedPool, SessionGucMode};
 use epigraph_mcp::server::ToolCaller;
 use epigraph_mcp::tools::{batch, claims as mcp_claims, memory};
 use epigraph_mcp::EpiGraphMcpFull;
@@ -373,6 +373,16 @@ fn types(events: &[Value]) -> Vec<&str> {
     events.iter().map(|e| e["type"].as_str().unwrap()).collect()
 }
 
+/// The event of a patch by `actor` that changed `fields`, as [`World::events`]
+/// gives it.
+fn updated(actor: Uuid, fields: &[&str]) -> Value {
+    json!({
+        "type": "claim.updated",
+        "actor": actor,
+        "payload": {"claim_id": "CLAIM", "changed": fields},
+    })
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn claim_create_leaves_the_same_record(pool: PgPool) {
     let w = world(&pool).await;
@@ -452,7 +462,26 @@ async fn claim_patch_leaves_the_same_record(pool: PgPool) {
             expected.push(w.patch_row(&w.auth, claim, changed.clone()).await);
         }
         assert_eq!(w.rows(claim).await, expected);
-        assert_eq!(w.events(claim).await, Vec::<Value>::new());
+        // The names of the changed fields and none of their values; no event
+        // for the third patch, which changed nothing.
+        assert_eq!(
+            w.events(claim).await,
+            [
+                updated(w.writer, &["properties"]),
+                updated(w.writer, &["labels"]),
+                updated(w.writer, &["trace_id", "properties", "labels"]),
+            ]
+        );
+    }
+
+    // Both claims are their group's: a reader outside it sees no such event.
+    let (stranger, _) = seed_agent_with_group(&pool, "claim-record-stranger").await;
+    for (reader, seen) in [(w.writer, 6), (stranger, 0)] {
+        let viewer = Viewer::resolve(&pool, reader).await.expect("viewer");
+        let events = EventRepository::list(&pool, &viewer, Some("claim.updated"), None, None, 50)
+            .await
+            .expect("list");
+        assert_eq!(events.len(), seen, "{reader}");
     }
 }
 
@@ -490,6 +519,10 @@ async fn an_admin_patch_leaves_the_same_record(pool: PgPool) {
     for claim in claims {
         let row = w.patch_row(&admin, claim, changed.clone()).await;
         assert_eq!(w.rows(claim).await, [row]);
+        assert_eq!(
+            w.events(claim).await,
+            [updated(w.writer, &["properties", "labels"])]
+        );
     }
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM security_events WHERE event_type = 'claims.admin_write'",
@@ -738,7 +771,7 @@ async fn every_http_claim_write_records_its_caller(pool: PgPool) {
 
 /// A `provenance_log` row the database refuses costs neither front end its
 /// creation, nor MCP its patch; `PATCH /api/v1/claims/:id` fails whole, as it
-/// did. A call with no token (stdio) leaves the event only.
+/// did, and leaves no event. A call with no token (stdio) leaves the events only.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_refused_or_absent_provenance_row(pool: PgPool) {
     let w = world(&pool).await;
@@ -763,9 +796,14 @@ async fn a_refused_or_absent_provenance_row(pool: PgPool) {
         "{refused:?}"
     );
     assert_eq!(w.properties(http).await, before);
+    assert_eq!(types(&w.events(http).await), ["claim.created"]);
     w.mcp_patch(&ghost, mcp, &note).await;
     assert_eq!(w.properties(mcp).await["note"], "n");
     assert_eq!(w.rows(mcp).await, Vec::<Value>::new());
+    assert_eq!(
+        types(&w.events(mcp).await),
+        ["claim.created", "claim.updated"]
+    );
 
     // stdio: the server's own agent.
     let own = w.mcp.server_agent_id().await.expect("agent");
@@ -781,7 +819,8 @@ async fn a_refused_or_absent_provenance_row(pool: PgPool) {
         .expect("patch_claim over stdio");
     assert_eq!(w.properties(claim).await["note"], "n");
     let events = w.events(claim).await;
-    assert_eq!(types(&events), ["claim.created"]);
+    assert_eq!(types(&events), ["claim.created", "claim.updated"]);
     assert_eq!(events[0]["actor"], json!(own));
+    assert_eq!(events[1], updated(own, &["properties"]));
     assert_eq!(w.rows(claim).await, Vec::<Value>::new());
 }

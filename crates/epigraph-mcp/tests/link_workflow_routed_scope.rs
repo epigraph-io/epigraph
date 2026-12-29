@@ -1,7 +1,8 @@
-//! `link_hierarchical` and `link_alternative` over HTTP: an edge with a
-//! workflow at either end asks for `claims:write` beside `edges:write`, the
-//! scope of `add_step` and `evolve_step` (backlog c2dbcf27). Between two
-//! claims `edges:write` is enough. Stdio carries no token and has no scope
+//! `link_hierarchical`, `link_alternative` and a closing `patch_edge` over HTTP:
+//! an edge with a workflow at either end asks for `claims:write` beside
+//! `edges:write`, the scope of `add_step` and `evolve_step` (backlog c2dbcf27).
+//! Between two claims `edges:write` is enough, and so is it for a `patch_edge`
+//! of properties alone. Stdio carries no token and has no scope
 //! gate; `link_hierarchical_workflow_refs.rs` drives these edges there.
 
 use sqlx::PgPool;
@@ -182,4 +183,56 @@ async fn two_claims_are_linked_with_edges_write_alone(pool: PgPool) {
         let served = call(&url, &token(owner, EDGES_ONLY), tool, args).await;
         assert_eq!(in_force(&pool, relationship).await, 1, "{tool}: {served}");
     }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn closing_a_workflow_reference_asks_for_claims_write_as_well(pool: PgPool) {
+    let (owner, group) = fixture::seed_agent_with_group(&pool, "routed-close-owner").await;
+    let url = listener(&pool).await;
+    let (a, _) = workflow(&pool, &url, owner, group).await;
+    let (b, _) = workflow(&pool, &url, owner, group).await;
+    let linked = call(
+        &url,
+        &token(owner, BOTH),
+        "link_hierarchical",
+        serde_json::json!({
+            "source_claim_id": a, "source_type": "workflow",
+            "target_claim_id": b, "target_type": "workflow", "relationship": "depends_on"
+        }),
+    )
+    .await;
+    let edge: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE relationship = 'depends_on' AND valid_to IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap_or_else(|e| panic!("the reference is linked: {e}: {linked}"));
+
+    let close = serde_json::json!({ "edge_id": edge, "valid_to": "now" });
+    let refused = call(&url, &token(owner, EDGES_ONLY), "patch_edge", close.clone()).await;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("tool 'patch_edge' requires scope 'claims:write'"),
+        "{refused}"
+    );
+    assert_eq!(in_force(&pool, "depends_on").await, 1, "nothing was closed");
+
+    let noted = call(
+        &url,
+        &token(owner, EDGES_ONLY),
+        "patch_edge",
+        serde_json::json!({ "edge_id": edge, "properties": { "note": "still needed" } }),
+    )
+    .await;
+    assert!(noted["error"].is_null(), "properties alone: {noted}");
+    let note: Option<String> =
+        sqlx::query_scalar("SELECT properties->>'note' FROM edges WHERE id = $1")
+            .bind(edge)
+            .fetch_one(&pool)
+            .await
+            .expect("the note");
+    assert_eq!(note.as_deref(), Some("still needed"), "{noted}");
+
+    let served = call(&url, &token(owner, BOTH), "patch_edge", close).await;
+    assert_eq!(in_force(&pool, "depends_on").await, 0, "both: {served}");
 }

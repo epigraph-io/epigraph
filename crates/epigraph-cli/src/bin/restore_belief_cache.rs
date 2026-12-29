@@ -154,8 +154,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         ..RestoreReport::default()
     };
     write_outcomes(&mut outcomes_w, &report)?;
+    let mut conn = maint.pool().acquire().await?;
     let restore = restore_wave_with(
-        maint.pool(),
+        &mut conn,
         &plan,
         &RestoreOptions {
             batch_size: cli.batch_size,
@@ -168,6 +169,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         },
     )
     .await;
+    drop(conn);
 
     // Listed even when a batch failed: the committed ones need the re-wire.
     let downstream = match downstream_edges(maint.pool(), &plan).await {

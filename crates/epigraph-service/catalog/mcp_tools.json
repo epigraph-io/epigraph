@@ -671,6 +671,33 @@
     "name": "consolidate_claims"
   },
   {
+    "description": "Correct the name of an author record that a document ingest created (a misspelling, a lost accent). Admin only (a live instance admin); it corrects nothing while admin scopes are armed. Audited with both names; changes only the author record's own name, no edge, claim, key or ORCID. An author with an ORCID stays listed on each paper under that paper's spelling. A document, the same one again too, is still matched on the ORCID or name first recorded: one that gives the corrected name and no ORCID may get an author record of its own. Refusals: AIL01 not admin, AIL02 bad name or reason (at most 2000 characters), or not a public author record, AIL03 not known to be only one person's author record, or merged. REST: PUT /api/v1/admin/agents/:id/author-name.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_id": {
+          "description": "The author record's agent id (find_agent, or query_paper's authors).",
+          "type": "string"
+        },
+        "name": {
+          "description": "The author's name as it should read, 1 to 255 characters.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is corrected (recorded in the audit trail).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "correct_author_name"
+  },
+  {
     "description": "Countersign an authorship another ingester named you on: confirm or decline it. When an ingest names an author it neither is nor operates, that authorship is the ingester's word, marked pending_countersign (query_paper, get_claim's pending_authors, the agent card's pending_authored_papers). Only the named agent itself, or its live human operator (its operator link while not retired, else its unrevoked client allowance; pass agent_id), may act on it. confirm: the naming stops being pending everywhere (the card counts the paper under authored_papers, get_claim lists you as a primary author where that ingest recorded you, query_paper clears the flag); the ingester's asserts it never wrote for you are not added, so asserted_claims does not move. decline: the naming is retracted and is never shown again; it never stops your own later ingest of the document. The signed edge is not edited: the decision is recorded beside it, and every act is audited. Returns {paper_id, decision, changed: [{edge_id, ingested_by, outcome}]}; nothing pending (never pending, already confirmed or declined) returns changed: [] with a message and writes nothing. The id of a paper since merged into another copy of the same document acts on that copy when you can read both: paper_id is then the surviving paper and resolved_from the id you gave. Refused, with nothing written, for anyone else.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4645,7 +4672,7 @@
     "name": "patch_claim"
   },
   {
-    "description": "Update an existing edge in place: retire it by closing its lifecycle window (valid_to) and/or shallow-merge a JSON object into its properties (the MCP form of PATCH /api/v1/edges/:id). At least one of valid_to / properties is required; properties must be a JSON object (a non-object would silently convert the JSONB column to an array via Postgres `||`). valid_to accepts an RFC3339 timestamp or the literal \"now\" (resolved server-side, since an MCP client has no wall clock). Retiring is the NON-DESTRUCTIVE correction: the row and its audit history survive. Emits edge.updated, plus edge.retired when valid_to is set. NOTE: this does not invalidate the Dempster-Shafer mass function that edge creation wired onto the target claim — the target's cached belief still reflects the retired edge. The update and its events commit together, with the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio)'s write authority: an edge the CALLER cannot read, or one owned by a group the calling agent cannot write (one touching another agent's private claim), reports not found and nothing is written. An edge the caller can read but whose owner group the calling agent does not write is refused by name (not_owner). An executes edge from a workflow changes the plan's membership: on a public workflow it is refused to everyone (WEX01; use delete_step), and otherwise it needs a live admin of the workflow's owner group (WEX02), whichever group owns the edge. Requires scope edges:write over HTTP. Details: docs/architecture/mcp-tool-reference.md#patch_edge",
+    "description": "Update an existing edge in place: retire it by closing its lifecycle window (valid_to) and/or shallow-merge a JSON object into its properties (the MCP form of PATCH /api/v1/edges/:id). At least one of valid_to / properties is required; properties must be a JSON object (a non-object would silently convert the JSONB column to an array via Postgres `||`). valid_to accepts an RFC3339 timestamp or the literal \"now\" (resolved server-side, since an MCP client has no wall clock). Retiring is the NON-DESTRUCTIVE correction: the row and its audit history survive. Emits edge.updated, plus edge.retired when valid_to is set. NOTE: this does not invalidate the Dempster-Shafer mass function that edge creation wired onto the target claim — the target's cached belief still reflects the retired edge. The update and its events commit together, with the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio)'s write authority: an edge the CALLER cannot read, or one owned by a group the calling agent cannot write (one touching another agent's private claim), reports not found and nothing is written. An edge the caller can read but whose owner group the calling agent does not write is refused by name (not_owner). An executes edge from a workflow changes the plan's membership: on a public workflow it is refused to everyone (WEX01; use delete_step), and otherwise it needs a live admin of the workflow's owner group (WEX02), whichever group owns the edge. Requires scope edges:write over HTTP; setting valid_to on an edge with a workflow at either end requires claims:write as well. Details: docs/architecture/mcp-tool-reference.md#patch_edge",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

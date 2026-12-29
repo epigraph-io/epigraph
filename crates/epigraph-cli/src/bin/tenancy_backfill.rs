@@ -3636,6 +3636,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // maintenance session still gets the whole answer). The owner is the control
     // here. `widening_feeders_555.rs` runs it under such an owner.
     ("epigraph_unfollowed_feeders", 555),
+    // 556: an instance admin corrects an ingested author's name. It reads the
+    // FORCEd `role_assignments`, `edges` and `agents` and updates `agents`
+    // through `epigraph_definer_bypass()` (the owner): under a non-member owner
+    // it finds no assignment and refuses AIL01 (fail CLOSED, nothing changes).
+    ("epigraph_correct_author_name", 556),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5515,6 +5520,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_agent_identity_link_admin",
         "public.epigraph_agent_identity_link_admin()",
         false,
+    ),
+    // 556: called on the request DSN (the admin route and tool); without the
+    // grant every correction is 42501.
+    (
+        "epigraph_correct_author_name",
+        "public.epigraph_correct_author_name(uuid, text, text)",
+        true,
     ),
     // 375: the claims embedding outbox's trigger function. Fired by its
     // trigger on every role's claim insert (a trigger's firing checks no

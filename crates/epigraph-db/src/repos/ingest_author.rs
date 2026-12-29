@@ -44,6 +44,18 @@ pub struct MayCredit {
     pub keys: Vec<Vec<u8>>,
 }
 
+/// A corrected author name, as migration 556's
+/// `epigraph_correct_author_name` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AuthorNameCorrection {
+    /// The author record.
+    pub agent_id: Uuid,
+    /// The name it had.
+    pub old_name: Option<String>,
+    /// The name it has now.
+    pub new_name: String,
+}
+
 impl IngestAuthorRepository {
     /// The public author node the ingest recorded for this canonical ORCID.
     ///
@@ -444,6 +456,44 @@ impl IngestAuthorRepository {
         .fetch_optional(&mut *conn)
         .await?
         .flatten())
+    }
+
+    /// Correct the name of `author`, a public author record of a document
+    /// ingest, through migration 556's `epigraph_correct_author_name`, on
+    /// `conn` (a transaction stamped from the caller's viewer; the caller
+    /// commits). The definer decides who may (a live instance admin) and
+    /// writes the audit row.
+    ///
+    /// Only the shown name changes. The ingest goes on finding the author by
+    /// the ORCID or the original name it recorded, not by the corrected name.
+    ///
+    /// # Errors
+    /// `DbError::Refused`: `Authority` for a caller that is not a live instance
+    /// admin (AIL01); `Input` for a missing or unusable name or reason, or an
+    /// id that is no public author record (AIL02), and for a record that is not
+    /// known to be only one person's or was merged into another (AIL03). Nothing is changed on
+    /// any of them. `DbError::QueryFailed` otherwise.
+    pub async fn correct_name_conn(
+        conn: &mut sqlx::PgConnection,
+        author: Uuid,
+        name: &str,
+        reason: &str,
+    ) -> Result<AuthorNameCorrection, DbError> {
+        let (agent_id, old_name, new_name) = sqlx::query_as(
+            "SELECT agent_id, old_name, new_name \
+               FROM public.epigraph_correct_author_name($1, $2, $3)",
+        )
+        .bind(author)
+        .bind(name)
+        .bind(reason)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| DbError::from_definer(e, crate::refusal_codes::Family::Ail))?;
+        Ok(AuthorNameCorrection {
+            agent_id,
+            old_name,
+            new_name,
+        })
     }
 
     /// The [`Self::lock_identities_conn`] name of an author known by name only,
