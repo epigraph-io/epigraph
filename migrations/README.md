@@ -8726,6 +8726,14 @@ the commit that closes it. No block is open.
   `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** after 524, before the binaries.
   Undo: `docs/runbooks/568-undo.sql`, before 524's, 363's and 240's. **Validated on throwaway
   databases only.**
+- **569**: `take_back_read_committed`. The first statement of `epigraph_narrow_claims` and of
+  `epigraph_return_workflow_rows` refuses any isolation level but READ COMMITTED (`VIS03`, 22023,
+  nothing changed): since 545 a take-back waits for open writes to what it takes back and then asks
+  what they wrote, which an older snapshot would not show. The services run every act under READ
+  COMMITTED. Each body is read with `pg_get_functiondef` and edited, as 545 does; refuses (55000)
+  over any other body. No row changes. Pinned by `epigraph-db/tests/take_back_569_570.rs`. Undo:
+  `docs/runbooks/569-undo.sql`, before 545's. **Deploy order:** after 545; none against the binaries.
+  **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

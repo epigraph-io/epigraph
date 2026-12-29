@@ -12,7 +12,7 @@
 -- GUARD: it refuses (55000, nothing changed) unless `epigraph_narrow_claims` holds
 -- 516's body or already 455's. Idempotent.
 --
--- ORDER: AFTER `545-undo.sql`, whose body it refuses, and BEFORE `476-undo.sql` (which refuses while 516 stands: the narrowing reads
+-- ORDER: AFTER `569-undo.sql` and `545-undo.sql`, whose bodies it refuses, and BEFORE `476-undo.sql` (which refuses while 516 stands: the narrowing reads
 -- its tables), `475-undo.sql` and `455-undo.sql`. The binaries can stay: their
 -- answer then lists no author.
 --
