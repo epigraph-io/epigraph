@@ -1023,6 +1023,14 @@ share back whole, pass every id in its `undo.claim_ids`.
 
 ## publicize_claims
 
+**Workflows.** Publishing the claims of a hierarchical workflow does not publish the workflow: its
+row (name and goal), its links, run records and outcome reports stay in their group, and `workflows`
+lists it with the outcome `refused_not_named`. To publish it too, name it in `workflow_ids`. Then
+every generation becomes public with it, or the call is refused and nothing changes; the whole plan
+must be public, by this call or already, private operation atoms aside. Other people's outcome
+reports on it become public too, and the preview names them (`reports_by_others`,
+`reports_by_others_named`). `narrow_claims` does not take a published workflow back.
+
 **Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
 them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,
 display_name?, edges_opened?, identity_link_moved?}]`:

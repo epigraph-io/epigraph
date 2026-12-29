@@ -342,7 +342,19 @@
 //! not share: the plan lists them ([`PlannedWorkflow::operation_atoms_left`]),
 //! and they do not hold the workflow back. The same goes for each other version
 //! of an atom. A use counts when the caller can read it. A share by ids takes
-//! the atoms it names. `publicize_claims` moves no row.
+//! the atoms it names.
+//!
+//! # Publishing a workflow (migration 568)
+//!
+//! A publicize of plan claims leaves the workflow's rows in their group and
+//! lists them as `refused_not_named`: a row carries the plan's name and goal,
+//! and other people's outcome reports go with it. The caller publishes them by
+//! naming the workflow ([`publicize_with_workflows`]). Then the claims become
+//! public first, and the definer publishes each named lineage whole, once every
+//! plan claim the caller reads is public, or the act is refused whole. An
+//! operation atom that is not public does not hold it back. The rows' links
+//! between public ends become public with them. No user act makes a published
+//! row private again.
 //!
 //! A step added while a plan is shared waits for its rows, and lands in the
 //! group the plan is in then.
@@ -2169,8 +2181,8 @@ pub struct ActReport {
     /// stayed in their group ([`PlanEffects::revisions_left_behind`] on a dry
     /// run).
     pub revisions_left_behind: Vec<Uuid>,
-    /// The workflows whose plan the act shared some of: the rows that moved
-    /// with it, and those that stayed and why
+    /// The workflows whose plan the act shared or published some of: the rows
+    /// that moved with it, and those that stayed and why
     /// ([`PlanEffects::workflows`] on a dry run).
     pub workflows: Vec<WorkflowRowOutcome>,
     /// What happened to the authors of the moved claims and of the documents
@@ -2191,6 +2203,12 @@ macro_rules! publish_step {
         "Publishing also publishes the protocols of the experiments in \
          plan.effects.protocols_published. A protocol may restate claims that stay private: \
          read each one first. "
+    };
+    (rows) => {
+        "It also publishes the workflows marked publicized in plan.effects.workflows: their \
+         names, goals, run records and outcome reports, other people's reports included \
+         (reports_by_others_named). narrow_claims does not take a published workflow back; an \
+         operator does. "
     };
     () => {
         "Everyone will be able to read what is published, its earlier values included, not only \
@@ -2225,7 +2243,25 @@ impl ActReport {
             .as_ref()
             .and_then(|p| p.effects.as_ref())
             .is_some_and(|e| !e.protocols_published.is_empty());
-        Some(if self.would_act && self.publishes && protocols {
+        let rows = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.effects.as_ref())
+            .is_some_and(|e| e.workflows.iter().any(WorkflowRowOutcome::publicized));
+        Some(if self.would_act && self.publishes && rows && protocols {
+            concat!(
+                "Nothing was changed: this is a preview. ",
+                publish_step!(protocols),
+                publish_step!(rows),
+                publish_step!()
+            )
+        } else if self.would_act && self.publishes && rows {
+            concat!(
+                "Nothing was changed: this is a preview. ",
+                publish_step!(rows),
+                publish_step!()
+            )
+        } else if self.would_act && self.publishes && protocols {
             concat!(
                 "Nothing was changed: this is a preview. ",
                 publish_step!(protocols),
@@ -2248,6 +2284,13 @@ impl ActReport {
         } else if self.plan.as_ref().is_some_and(|p| p.capped) {
             "Nothing was changed, and the call would be refused as it stands: it reaches more \
              claims than one call moves (plan.capped). Select or name fewer claims."
+        } else if self.publishes
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.claims.is_empty() && p.boundaries.is_empty())
+        {
+            "Nothing was changed, and there is nothing to publish: the workflow is public already."
         } else if self
             .plan
             .as_ref()
@@ -2274,7 +2317,8 @@ pub struct Undo {
     /// included; and, when workflow rows moved, the claims of their plans that
     /// were with the team already, since a row goes home only with its plan.
     pub claim_ids: Vec<Uuid>,
-    /// `narrow_claims`' `workflow_ids`: every workflow row that moved.
+    /// `narrow_claims`' `workflow_ids`: every workflow row that moved. A
+    /// published row is not here: `narrow_claims` does not take one back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflow_ids: Vec<Uuid>,
 }
@@ -2285,7 +2329,7 @@ fn undo_of(act: WideningAct, claim_ids: &[Uuid], workflows: &[WorkflowRowOutcome
         claim_ids: claim_ids.to_vec(),
         workflow_ids: workflows
             .iter()
-            .filter(|w| w.moved())
+            .filter(|w| w.moved() && !w.publicized())
             .map(|w| w.workflow_id)
             .collect(),
     }
@@ -2301,7 +2345,7 @@ async fn undo_claims(
 ) -> Result<Vec<Uuid>, VisibilityActError> {
     let rows: Vec<Uuid> = workflows
         .iter()
-        .filter(|w| w.moved())
+        .filter(|w| w.moved() && !w.publicized())
         .map(|w| w.workflow_id)
         .collect();
     let mut ids = moved.to_vec();
@@ -2633,6 +2677,8 @@ pub async fn plan(
 
 /// `act` on `target` for the caller on `conn`, or (`dry_run`) only its plan.
 ///
+/// [`publicize_with_workflows`] is a publicize that also names workflows.
+///
 /// * An explicit id list, not a dry run: [`publicize_claims`] /
 ///   [`share_claims_with_team`] exactly as before, no plan.
 /// * A dry run: [`plan`], and nothing changes.
@@ -2653,8 +2699,42 @@ pub async fn act(
     reason: &str,
     dry_run: bool,
 ) -> Result<ActReport, VisibilityActError> {
+    act_on(conn, viewer, act, target, &[], reason, dry_run).await
+}
+
+/// [`act`] with [`WideningAct::Publicize`], which also publishes the rows of
+/// the workflows in `workflow_ids` (any generation of each; module doc,
+/// "Publishing a workflow"). They MUST become public, whole, or nothing
+/// changes; with some, `target` may be an empty id list.
+///
+/// # Errors
+/// As [`act`]; a workflow that may not be published is refused as a claim is.
+pub async fn publicize_with_workflows(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    target: &ActTarget,
+    workflow_ids: &[Uuid],
+    reason: &str,
+    dry_run: bool,
+) -> Result<ActReport, VisibilityActError> {
+    let act = WideningAct::Publicize;
+    // Before a claim is locked, as every edit of a plan does.
+    lock_plans(&mut *conn, workflow_ids).await?;
+    act_on(conn, viewer, act, target, workflow_ids, reason, dry_run).await
+}
+
+/// [`act`], and for a publicize the workflows in `rows` with it.
+async fn act_on(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    act: WideningAct,
+    target: &ActTarget,
+    rows: &[Uuid],
+    reason: &str,
+    dry_run: bool,
+) -> Result<ActReport, VisibilityActError> {
     if let (ActTarget::Ids(ids), false) = (target, dry_run) {
-        let applied = apply(&mut *conn, viewer, act, ids, None, reason).await?;
+        let applied = apply(&mut *conn, viewer, act, ids, Carried::Rows(rows), reason).await?;
         return done(conn, viewer, act, None, applied).await;
     }
     let workflow = match target {
@@ -2674,7 +2754,7 @@ pub async fn act(
         let mut planned = planned;
         let mut authors = Vec::new();
         let mut would_act = !planned.capped
-            && (!planned.claims.is_empty() || workflow.is_some())
+            && (!planned.claims.is_empty() || workflow.is_some() || !rows.is_empty())
             && (matches!(target, ActTarget::Selection(_)) || planned.boundaries.is_empty());
         if would_act {
             // Report only on the claims the act would move: an
@@ -2682,7 +2762,7 @@ pub async fn act(
             // passed to the act, which leaves it, and is no part of the
             // report. With nothing to move there is nothing to try.
             let movers = planned.movers();
-            let effects = if movers.is_empty() && workflow.is_none() {
+            let effects = if movers.is_empty() && workflow.is_none() && rows.is_empty() {
                 PlanEffects::default()
             } else {
                 let (effects, would_move) = trial(
@@ -2690,7 +2770,10 @@ pub async fn act(
                     viewer,
                     act,
                     &planned.named_ids(),
-                    planned.workflow.as_ref().map(PlannedWorkflow::named),
+                    planned
+                        .workflow
+                        .as_ref()
+                        .map_or(Carried::Rows(rows), |w| Carried::Named(w.named())),
                     &movers,
                     reason,
                 )
@@ -2698,7 +2781,8 @@ pub async fn act(
                 authors = would_move;
                 effects
             };
-            would_act = !planned.claims.is_empty() || !effects.undo.workflow_ids.is_empty();
+            would_act = !planned.claims.is_empty()
+                || effects.workflows.iter().any(WorkflowRowOutcome::moved);
             planned.effects = Some(effects);
         }
         return Ok(ActReport {
@@ -2736,7 +2820,7 @@ pub async fn act(
     } else {
         planned.named_ids()
     };
-    if planned.claims.is_empty() && workflow.is_none() {
+    if planned.claims.is_empty() && workflow.is_none() && !planned.boundaries.is_empty() {
         // Only the root can leave the plan empty: it is a boundary. A
         // superseded root is refused as such; any other, as the act refuses
         // it.
@@ -2773,7 +2857,10 @@ pub async fn act(
             })
             .into());
     }
-    let of = planned.workflow.as_ref().map(PlannedWorkflow::named);
+    let of = planned
+        .workflow
+        .as_ref()
+        .map_or(Carried::Rows(rows), |w| Carried::Named(w.named()));
     let applied = apply(&mut *conn, viewer, act, &named, of, reason).await?;
     done(conn, viewer, act, Some(planned), applied).await
 }
@@ -2805,7 +2892,7 @@ async fn trial(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
-    workflow: Option<NamedWorkflow<'_>>,
+    workflow: Carried<'_>,
     movers: &[Uuid],
     reason: &str,
 ) -> Result<(PlanEffects, Vec<AuthorOutcome>), VisibilityActError> {
@@ -2940,7 +3027,7 @@ async fn trial_body(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
-    workflow: Option<NamedWorkflow<'_>>,
+    workflow: Carried<'_>,
     movers: &[Uuid],
     reason: &str,
     limit: i64,
@@ -2969,21 +3056,70 @@ async fn trial_body(
     })
 }
 
+/// The workflows an act carries besides its claims.
+#[derive(Debug, Clone, Copy)]
+enum Carried<'a> {
+    /// The rows a publicize was asked for; none for a share.
+    Rows(&'a [Uuid]),
+    /// The workflow a share names.
+    Named(NamedWorkflow<'a>),
+}
+
+/// The workflow half of a publicize: the lineages of `rows` become public,
+/// and the workflows whose plan claims it published without being asked for
+/// their rows are listed as left.
+async fn publicize_rows(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    results: &[VisibilityActOutcome],
+    rows: &[Uuid],
+    reason: &str,
+) -> Result<Vec<WorkflowRowOutcome>, VisibilityActError> {
+    let mut out = Vec::new();
+    if !rows.is_empty() {
+        let mut asked = WorkflowRepository::publicize_rows_conn(&mut *conn, rows, reason).await?;
+        WorkflowRepository::name_reports_by_others(&mut *conn, viewer, &mut asked).await?;
+        out = reported_rows("publicize_claims", asked, rows)?;
+    }
+    let published: Vec<Uuid> = results
+        .iter()
+        .filter(|o| o.outcome == "publicized")
+        .map(|o| o.claim_id)
+        .collect();
+    let plans = plans_concerned(&mut *conn, viewer, &published, &[]).await?;
+    if !plans.is_empty() {
+        out.extend(WorkflowRepository::rows_not_public(&mut *conn, viewer, &plans).await?);
+    }
+    Ok(out)
+}
+
 /// The act, and what it did with the authors.
 async fn apply(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
-    workflow: Option<NamedWorkflow<'_>>,
+    workflow: Carried<'_>,
     reason: &str,
 ) -> Result<Applied, VisibilityActError> {
     ClaimRepository::clear_author_outcomes_conn(&mut *conn).await?;
+    let (rows, workflow) = match workflow {
+        Carried::Rows(rows) => (rows, None),
+        Carried::Named(workflow) => (&[][..], Some(workflow)),
+    };
     let mut applied = match act {
-        WideningAct::Publicize => Applied {
-            results: publicize_claims(&mut *conn, viewer, ids, reason).await?,
-            ..Applied::default()
-        },
+        WideningAct::Publicize => {
+            let results = if ids.is_empty() && !rows.is_empty() {
+                Vec::new()
+            } else {
+                publicize_claims(&mut *conn, viewer, ids, reason).await?
+            };
+            Applied {
+                workflows: publicize_rows(&mut *conn, viewer, &results, rows, reason).await?,
+                results,
+                ..Applied::default()
+            }
+        }
         WideningAct::ShareWithTeam { group_id, hull } => {
             share_claims_with_team(&mut *conn, viewer, ids, group_id, reason, hull, workflow)
                 .await?

@@ -443,7 +443,14 @@ everything in terms of that set.
   rows along once the team can read the whole plan, and the answer's `workflows` says what stayed
   and why. `narrow_claims {to: "private", workflow_ids}` is the undo (R7, R8, R12). A share
   by `workflow_id` takes the level-3 atoms only this lineage uses along (question 8, decided); the
-  plan lists the others. Publicizing moves no row.
+  plan lists the others.
+* **Publishing a workflow (migration 568).** Publicizing plan claims leaves the rows in their
+  group, and the answer lists them as `refused_not_named`. The row becomes public only when the
+  person names it: `publicize_claims {workflow_ids}`, in the same call or later. The whole lineage
+  goes or nothing does, once every plan claim the person reads is public, by a live admin of the
+  row's group. Its run records and outcome reports go with it, except the ones their reporter owns;
+  the preview names other people's reports as a share's does. `narrow_claims` does not take a
+  published row back.
 
 ### 3.3 Subgraph
 
@@ -1075,7 +1082,7 @@ registrations listed after the table.
 |---|---|---|
 | **P1: claim-set hardening** | **R1's human-only gate on both 206 acts** (`refused_not_human`; drop share's author arm; the target writable by own membership); **recompute or vacate the DS cache of every moved claim (the leak in 4.6)**; `preview` mode on the two 206 acts (classification and dependent counts, no write); re-meet of evidence-endpoint edges in share and publicize; `harvester_sources` follow; `shared-fragment` hold; the lineage hull, on by default with an opt-out (R9); the missing HTTP test for `share-with-team` | yes: `CREATE OR REPLACE` of the 206 definers with a new signature, keeping the old one as a wrapper |
 | **P2: share plans and the windowed undo** | `share_plans`, `share_plan_items`, `share_plan_rows` (FORCE RLS); `share_settings` (maintenance-written, `undo_window` default 48 h); definers `epigraph_share_preview`, `epigraph_share_apply`, `epigraph_share_undo` (R3, R7; refuses all or nothing with `SHR13` when built on, R8); the `share.` prefix policy; MCP and REST surfaces; claim-set unit on plans; boundary edges included at the most restrictive meet (R5) | yes |
-| **P3: workflow unit** | every generation, level 0–2 claims, siblings, plan edges; catch-up; the exclusive atoms (question 8); undo: built, 524 (section 3.2). Left: publicizing a workflow | yes (definers) |
+| **P3: workflow unit** | every generation, level 0–2 claims, siblings, plan edges; catch-up; the exclusive atoms (question 8); undo: built, 524 (section 3.2); publicizing a workflow: built, 568 (section 3.2) | yes (definers) |
 | **P4: subgraph selection** | the selection grammar, evaluated on the caller's connection, frozen; boundary report (edges included per R5) | yes (one STABLE invoker function; no new table) |
 | **P5: move team → team** | human admin of the source who writes the target (R1, R2); `readers_losing` computed and any narrowing refused with `SHR11` (R2, R6); the windowed undo of a move (R7, R8); the app counterpart of `regroup-claims`, with the same holds | yes (definer) |
 | **P6: generic registry and ratchet** | `tenancy_share_registry`, seeded from section 2; the catalog ratchet; registries and `harvester_sources` as roots | yes |

@@ -4707,7 +4707,7 @@
     "name": "propose_admin_act"
   },
   {
-    "description": "Make team or private claims PUBLIC (readable by every authenticated agent). PREVIEWS by default: only dry_run: false changes anything. Only a registered PERSON, signed in as themselves, who is a live ADMIN of each claim's owning group may do this; every agent is refused, whatever memberships it holds. Refused too: a claim that is sealed (encrypted) or carries sealed evidence, versions or edges, and a proposal nobody has accepted. All or nothing: if any claim is refused or not found, nothing changes and the error lists each one. The claims' unpinned evidence and reasoning traces become public with them, and edges between claims that are now public become public too. So do the names of their authors, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). An edge someone declared group-only, and evidence an operator hid, stay as they were. Requires a reason, recorded with your identity in a claim.publicized audit event. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} publishes a root and what it decomposes_to and supports (by default): every claim reached that you may publish goes with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: publicized | already_public}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}.",
+    "description": "Make team or private claims PUBLIC (readable by every authenticated agent). PREVIEWS by default: only dry_run: false changes anything. Only a registered PERSON, signed in as themselves, who is a live ADMIN of each claim's owning group may do this; every agent is refused, whatever memberships it holds. Refused too: a claim that is sealed (encrypted) or carries sealed evidence, versions or edges, and a proposal nobody has accepted. All or nothing: if any claim is refused or not found, nothing changes and the error lists each one. The claims' unpinned evidence and reasoning traces become public with them, and edges between claims that are now public become public too. So do the names of their authors, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). An edge someone declared group-only, and evidence an operator hid, stay as they were. Requires a reason, recorded with your identity in a claim.publicized audit event. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} publishes a root and what it decomposes_to and supports (by default): every claim reached that you may publish goes with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. A WORKFLOW whose claims you publish stays in its group unless you name it in workflow_ids; workflows lists each one that was published or left, with why. Returns {results: [{claim_id, outcome: publicized | already_public}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind, workflows}, and for a selection or a dry run {dry_run, plan}.",
     "inputSchema": {
       "$defs": {
         "SelectionParams": {
@@ -4765,7 +4765,7 @@
         },
         "dry_run": {
           "default": null,
-          "description": "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, protocols_published, revisions_left_behind, undo), measured by running it and rolling it back. protocols_published names the experiments whose protocol text becomes public with their hypothesis: read each one first, it may restate claims that stay private. false: do it. Show the person the preview before you send false.",
+          "description": "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, protocols_published, workflows, revisions_left_behind, undo), measured by running it and rolling it back. protocols_published names the experiments whose protocol text becomes public with their hypothesis: read each one first, it may restate claims that stay private. false: do it. Show the person the preview before you send false.",
           "type": [
             "boolean",
             "null"
@@ -4785,6 +4785,14 @@
             }
           ],
           "description": "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may publish is published with the root; a claim you may not (another group's, sealed, not yours to publish, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims. A closed-licence paper's paragraph claim reached by the walk is not a boundary: the whole call is refused with LIC05 (see claim_ids)."
+        },
+        "workflow_ids": {
+          "default": [],
+          "description": "Publish these workflows too (UUID of any generation, at most 500): the workflow's own row (name and goal) for every generation, its links, its run records and its outcome reports, other people's included, except the ones their reporter owns. Never a side effect: without it, publishing a workflow's claims leaves the workflow in its group, and `workflows` lists it as refused_not_named. All or nothing: each must have its whole plan public, by this call or already (private operation atoms stay private), and you must be a live ADMIN of its group. May be given alone when the plan is already public. narrow_claims does NOT take a published workflow back. Tell the person this before you send dry_run: false.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [

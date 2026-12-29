@@ -832,6 +832,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "lock_plans",
         ],
     ),
+    // write: 568's definer, which decides on the session's principal and answers
+    // about rows the session reads. The rows it left, and the reports it names,
+    // are read through the viewer.
+    (
+        "visibility_act.rs",
+        "publicize_rows",
+        &["WorkflowRepository::publicize_rows_conn"],
+    ),
+    // session: the rows' lock, taken before a claim's. It answers nothing.
+    (
+        "visibility_act.rs",
+        "publicize_with_workflows",
+        &["lock_plans"],
+    ),
     // session: the locks of a share that names a workflow, taken before its plan
     // is read. They return nothing to the caller.
     (

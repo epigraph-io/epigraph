@@ -687,7 +687,16 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
 * **Without the person's own sign-in** (a stdio session, an agent client's token) `narrow_claims`
   moves no row. The rows whose plan claims it took to another group are listed in `workflows` as
   `refused_needs_own_sign_in`.
-* `publicize_claims` moves no row.
+* **`publicize_claims` publishes a row only when it is named** (`workflow_ids`, migration 568),
+  never because its claims became public: a workflow that was not named is listed as
+  `refused_not_named` and stays. A named one goes whole (`publicized`) or the call is refused and
+  nothing changes: every plan claim the caller reads must be public, by this call or already
+  (`refused_plan_private` with `claims_behind`; operation atoms do not count), and the caller must be
+  a live admin of the group that owns the row (`refused_row_not_admin`). Its links between public
+  ends, run records and outcome reports become public with it, except the records their reporter
+  owns and the links declared for a group. `workflow_ids` may be given alone when the plan is public
+  already. The audit event is `workflow.publicized`. The owner group is unchanged, and
+  `narrow_claims` does not take the row back: `undo` does not name it.
 
 **Locks.** A share takes its home group's share lock first (§4.3), then the rows of every workflow
 it concerns in id order, then the claims in id order, then the edges. A narrowing takes no group

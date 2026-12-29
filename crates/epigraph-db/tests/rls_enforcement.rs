@@ -2061,6 +2061,14 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              or one of 524's definers.",
         ),
         (
+            "security_events_workflow_publicize_privileged",
+            "workflow.publicized",
+            "568's RESTRICTIVE insert policy: its row-only arm (the event type is not \
+             `workflow.publicized`) says WHICH rows the restriction applies to, and grants \
+             nothing, as the entry above; such a row needs one of the two session arms beside \
+             it, i.e. the maintenance session or 568's definer.",
+        ),
+        (
             "security_events_author_act_privileged",
             "author.scope_left",
             "516's RESTRICTIVE insert policy for the author rows of those acts: its row-only arm \

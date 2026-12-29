@@ -3039,6 +3039,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow_visibility.rs",
+        "publicize_rows_conn",
+        "WRITE through 568's definer `epigraph_publicize_workflow_rows` on a STAMPED \
+         transaction: as `share_rows_conn`, for a live admin of the rows' group, and only once \
+         every plan claim the session reads is public. The viewer is spent on the stamp.",
+    ),
+    (
+        "workflow_visibility.rs",
         "return_rows_conn",
         "WRITE through 524's definer `epigraph_return_workflow_rows` on a STAMPED transaction: \
          as `share_rows_conn`, and only for the principal's own audited share. The viewer is \

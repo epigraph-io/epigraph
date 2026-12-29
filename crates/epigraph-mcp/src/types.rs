@@ -3592,7 +3592,13 @@ pub struct PublicizeClaimsParams {
     pub selection: Option<SelectionParams>,
 
     #[schemars(
-        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, protocols_published, revisions_left_behind, undo), measured by running it and rolling it back. protocols_published names the experiments whose protocol text becomes public with their hypothesis: read each one first, it may restate claims that stay private. false: do it. Show the person the preview before you send false."
+        description = "Publish these workflows too (UUID of any generation, at most 500): the workflow's own row (name and goal) for every generation, its links, its run records and its outcome reports, other people's included, except the ones their reporter owns. Never a side effect: without it, publishing a workflow's claims leaves the workflow in its group, and `workflows` lists it as refused_not_named. All or nothing: each must have its whole plan public, by this call or already (private operation atoms stay private), and you must be a live ADMIN of its group. May be given alone when the plan is already public. narrow_claims does NOT take a published workflow back. Tell the person this before you send dry_run: false."
+    )]
+    #[serde(default)]
+    pub workflow_ids: Vec<String>,
+
+    #[schemars(
+        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, protocols_published, workflows, revisions_left_behind, undo), measured by running it and rolling it back. protocols_published names the experiments whose protocol text becomes public with their hypothesis: read each one first, it may restate claims that stay private. false: do it. Show the person the preview before you send false."
     )]
     #[serde(default)]
     pub dry_run: Option<bool>,
@@ -3794,8 +3800,8 @@ pub struct VisibilityActResponse {
     /// Saved revisions you read that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
-    /// A share's workflows: `shared` when the row moved with its plan, or
-    /// still in your home group and why.
+    /// The workflows the act touched: `shared` or `publicized` when the row
+    /// moved with its plan, or still in its group and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
     /// When a workflow's rows moved: whether some of its parts were left out

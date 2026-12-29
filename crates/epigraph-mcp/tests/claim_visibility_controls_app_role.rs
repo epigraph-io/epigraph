@@ -1790,6 +1790,7 @@ async fn only_a_persons_own_token_shares_or_publicizes(pool: PgPool) {
             PublicizeClaimsParams {
                 claim_ids: vec![c.to_string()],
                 selection: None,
+                workflow_ids: Vec::new(),
                 dry_run: Some(false),
                 reason: "test".to_string(),
             },

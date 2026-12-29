@@ -1,10 +1,10 @@
 //! HTTP twins of the MCP visibility tools (docs/tenancy/claim-visibility-controls.md,
 //! migration 206):
 //!
-//! * `POST /api/v1/claims/publicize` `{claim_ids | selection, dry_run?, reason}`:
-//!   group → public,
+//! * `POST /api/v1/claims/publicize`
+//!   `{claim_ids | selection, workflow_ids?, dry_run?, reason}`: group → public,
 //!   team admins only (owner decision D-V2), never an operated agent
-//!   (migration 242);
+//!   (migration 242); a workflow's row only when it is named (migration 568);
 //! * `POST /api/v1/claims/share-with-team`
 //!   `{claim_ids | selection | workflow_id, dry_run?, hull?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
@@ -70,6 +70,13 @@ pub struct PublicizeClaimsRequest {
     /// 02d9e9a1).
     #[serde(default)]
     pub selection: Option<SelectionRequest>,
+    /// At most 500 workflows (any generation) to publish too, whole: every
+    /// generation's row, its links, run records and outcome reports. Without
+    /// it a workflow whose claims become public stays in its group. Each must
+    /// have its whole plan public, by this call or already. May be given
+    /// alone. `POST /api/v1/claims/narrow` does not take one back.
+    #[serde(default)]
+    pub workflow_ids: Vec<Uuid>,
     /// `true` (the default): change nothing, return the plan. `false`: act.
     #[serde(default = "yes")]
     pub dry_run: bool,
@@ -268,8 +275,8 @@ pub struct VisibilityActResponse {
     /// Saved revisions the caller reads that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<Uuid>,
-    /// A share's workflows: `shared` when the row moved with its plan, or
-    /// still in the caller's home group and why.
+    /// The workflows the act touched: `shared` or `publicized` when the row
+    /// moved with its plan, or still in its group and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<Object>)]
     pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
@@ -426,7 +433,8 @@ fn act_error(e: epigraph_engine::visibility_act::VisibilityActError) -> ApiError
 /// # Errors
 /// 400 bad request (or a selection over 500 claims), 404 a claim (or root)
 /// the caller cannot read, 403 not a team admin or an operated agent
-/// (migration 242), 409 a sealed claim; nothing changes on any of them.
+/// (migration 242), 409 a sealed claim or a named workflow whose plan is not
+/// all public; nothing changes on any of them.
 pub async fn publicize_claims(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -435,15 +443,27 @@ pub async fn publicize_claims(
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
     require_write(auth_ctx.clone(), "POST /api/v1/claims/publicize")?;
     require_person(auth_ctx, "publicize_claims")?;
-    let target = target_of(&body.claim_ids, body.selection.as_ref())?;
+    if body.workflow_ids.len() > 500 {
+        return Err(ApiError::ValidationError {
+            field: "workflow_ids".to_string(),
+            reason: "at most 500 workflow ids".to_string(),
+        });
+    }
+    let rows_only =
+        !body.workflow_ids.is_empty() && body.claim_ids.is_empty() && body.selection.is_none();
+    let target = if rows_only {
+        ActTarget::Ids(Vec::new())
+    } else {
+        target_of(&body.claim_ids, body.selection.as_ref())?
+    };
     let mut tx = state.write_as(&viewer, "publicize_claims").await?;
     // The act and the moved claims' cached-belief refold, in this transaction
     // (`epigraph_engine::visibility_act`; backlog 31285392).
-    let report = visibility_act::act(
+    let report = visibility_act::publicize_with_workflows(
         &mut tx,
         &viewer,
-        WideningAct::Publicize,
         &target,
+        &body.workflow_ids,
         &body.reason,
         body.dry_run,
     )

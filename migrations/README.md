@@ -8629,6 +8629,22 @@ the commit that closes it. No block is open.
   `514-undo.sql`. **Deploy order:** after 415 and 514, BEFORE the binaries: without it a publicize,
   a share and a plan's revert fail (42883, nothing changed), and the operator's commands and the
   replay work as before 555. **Validated on throwaway databases only.**
+- **568**: `publicize_workflow_rows`. NEW
+  `epigraph_publicize_workflow_rows(uuid[], text)`, a maintenance-owned definer, makes the rows of
+  whole workflow lineages public for a registered person who is a live admin of their group, once
+  every plan claim the caller reads is public (operation atoms aside, as 524 counts them). A lineage
+  that may not is an outcome with its reason. The rows' links whose tuple was their endpoint meet
+  and whose two ends are public now become public; a declared one stays. Execution records and
+  outcome reports follow by the triggers of 240 and 363. It writes one audit row
+  (`workflow.publicized`), reserved to the definer by the RESTRICTIVE policy
+  `security_events_workflow_publicize_privileged`. The act calls it only for the workflows the caller
+  names; publicizing claims alone moves no row, as before. No existing body is re-stated and no row
+  is changed. **Locks:** the rows, then their links, both `SKIP LOCKED` with VIS04 for one that is
+  held. It refuses (55000) a database that lacks a function or column its body uses. Pinned by
+  `epigraph-db/tests/workflow_publicize_migration_568.rs` and
+  `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** after 524, before the binaries.
+  Undo: `docs/runbooks/568-undo.sql`, before 524's, 363's and 240's. **Validated on throwaway
+  databases only.**
 
 ## `-- no-transaction` migrations
 
