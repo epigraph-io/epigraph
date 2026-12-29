@@ -97,7 +97,7 @@ async fn world(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) -> World {
     .await
     .expect("seed frame");
     let (addr, shutdown) = spawn_app(&conn_opts).await;
-    let token = common::mint_token_with_agent(&["claims:write"], agent);
+    let token = common::mint_token_with_agent(&["claims:write", "evidence:write"], agent);
     World {
         pool,
         addr,

@@ -188,7 +188,10 @@ fn submit_masses(w: &World, claim: Uuid, masses: serde_json::Value) -> tokio::ta
             "http://{}/api/v1/frames/{}/evidence",
             w.addr, w.frame
         ))
-        .bearer_auth(common::mint_token_with_agent(&["claims:write"], w.stays))
+        .bearer_auth(common::mint_token_with_agent(
+            &["claims:write", "evidence:write"],
+            w.stays,
+        ))
         .timeout(Duration::from_secs(90))
         .json(&serde_json::json!({
             "claim_id": claim, "agent_id": w.stays, "perspective_id": w.stays_view,

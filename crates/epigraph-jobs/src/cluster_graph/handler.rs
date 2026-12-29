@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use epigraph_db::repos::cluster_run::ClusterRunRepository;
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -40,6 +41,21 @@ impl JobHandler for ClusterGraphHandler {
         };
 
         let started = std::time::Instant::now();
+
+        // A run reads the whole graph and may sort it on disk. Only a superuser
+        // can bound that, so a run without a bound says so and goes on.
+        let temp_file_limit = ClusterRunRepository::temp_file_limit(self.pool.as_ref())
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("reading temp_file_limit: {e}"),
+            })?;
+        if temp_file_limit == "-1" {
+            tracing::warn!(
+                "cluster_graph: this login has no temp_file_limit, so a query of this run can \
+                 fill the database's disk with temporary files; a superuser sets one with ALTER \
+                 ROLE (docs/runbooks/atlas-nightly.md, \"The first clustering run\")"
+            );
+        }
 
         // Serialize: at most one cluster_graph run executes at a time across
         // workers AND processes. A contended run is a cheap no-op rather than
@@ -86,6 +102,7 @@ impl JobHandler for ClusterGraphHandler {
                 "run_id": summary.run_id,
                 "cluster_count": summary.cluster_count,
                 "degraded": summary.degraded,
+                "temp_file_limit": temp_file_limit,
             }),
             execution_duration: started.elapsed(),
             metadata: JobResultMetadata {

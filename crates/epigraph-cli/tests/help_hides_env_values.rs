@@ -97,6 +97,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
     ),
     ("dekg", Some(env!("CARGO_BIN_EXE_dekg")), "src/bin/dekg.rs"),
     (
+        "delete_empty_centroids",
+        Some(env!("CARGO_BIN_EXE_delete_empty_centroids")),
+        "src/bin/delete_empty_centroids.rs",
+    ),
+    (
         "embed_backfill",
         Some(env!("CARGO_BIN_EXE_embed_backfill")),
         "src/bin/embed_backfill.rs",

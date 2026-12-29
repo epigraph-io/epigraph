@@ -179,8 +179,8 @@ async fn each_rest_write_reports_whether_it_inserted_deduplicated_or_replaced(
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "6f82db4f-a").await;
     let (b, _) = fixture::seed_agent_with_group(&seed, "6f82db4f-b").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
-    let token_b = common::mint_token_with_agent(&["claims:write"], b);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
+    let token_b = common::mint_token_with_agent(&["claims:write", "evidence:write"], b);
     // Reliability below 1: the route stores DISCOUNTED masses, so the probe
     // must compare against those, not against the raw request.
     let body = serde_json::json!({
@@ -313,8 +313,9 @@ async fn a_replaced_answer_returns_the_prior_bba_to_a_caller_that_may_read_it(
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "5d0f3d49-a").await;
     let (_, group_b) = fixture::seed_agent_with_group(&seed, "5d0f3d49-b").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
-    let reads = common::mint_token_with_agent(&["claims:read", "claims:write"], a);
-    let writes = common::mint_token_with_agent(&["claims:write"], a);
+    let reads =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "evidence:write"], a);
+    let writes = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
     let body = |m: f64| {
         serde_json::json!({
             "claim_id": w.claim, "reliability": 0.8, "evidence_type": "statistical",
@@ -406,7 +407,7 @@ async fn an_unchanged_resubmission_leaves_bayesian_posterior_where_it_was(
     .execute(&w.pool)
     .await
     .expect("assign the claim to hypothesis 0");
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
     let body = serde_json::json!({
         "claim_id": w.claim, "reliability": 0.8, "evidence_type": "statistical",
         "masses": {"0": 0.7, "0,1": 0.3},
@@ -493,7 +494,7 @@ async fn colliding_mass_keys_are_refused_and_nothing_is_stored(
         .expect("seed pool");
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "2b992740-a").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
 
     for masses in [
         serde_json::json!({"0": 0.5, "0,1": 0.5, "1,0": 0.5}),
@@ -585,7 +586,7 @@ async fn a_replaced_bba_moves_the_beta_track_by_the_difference_only(
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "862d8404-a").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
     assign_hypothesis_zero(&w).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
     // Stored (reliability 0.8): m({h0}) = 0.56, m(Θ) = 0.44.
     let body = serde_json::json!({
         "claim_id": w.claim, "reliability": 0.8, "evidence_type": "statistical",
@@ -670,7 +671,7 @@ async fn replacing_an_uncounted_seed_bba_withdraws_nothing(
     )
     .await
     .expect("seed the author's auto_wire BBA");
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
 
     let out = post(
         &w,
@@ -721,7 +722,7 @@ async fn a_withdrawal_never_takes_the_track_below_the_prior(
     )
     .await
     .expect("seed an uncounted MCP-shaped BBA in the author's slot");
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
 
     let out = post(
         &w,
@@ -758,7 +759,7 @@ async fn a_rest_write_on_an_unlinked_claim_moves_beta_and_then_records_divergenc
         .expect("seed pool");
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "1ce62137-a").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
     let body = serde_json::json!({
         "claim_id": w.claim, "reliability": 1.0, "masses": {"0": 0.7, "0,1": 0.3},
     });
@@ -833,7 +834,7 @@ async fn an_assessed_claims_frame_link_names_hypothesis_0_so_evidence_moves_beta
         .expect("seed pool");
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "7e8202bb-a").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
 
     let resp = reqwest::Client::new()
         .post(format!(
@@ -915,7 +916,7 @@ async fn a_replacement_that_leaves_only_the_new_bba_records_no_divergence(
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "862d8404-cold").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
     assign_hypothesis_zero(&w).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
 
     let first = post(
         &w,
@@ -965,7 +966,7 @@ async fn a_replacement_beside_other_evidence_records_divergence(
     let (a, group_a) = fixture::seed_agent_with_group(&seed, "862d8404-warm").await;
     let w = world(pool_opts, conn_opts, a, group_a).await;
     assign_hypothesis_zero(&w).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], a);
     let perspective: Uuid = sqlx::query_scalar(
         "INSERT INTO perspectives (name, owner_agent_id, confidence_calibration) \
          VALUES ($1, $2, NULL) RETURNING id",

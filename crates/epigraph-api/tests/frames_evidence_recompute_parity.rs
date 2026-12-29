@@ -131,7 +131,7 @@ async fn world(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) -> World {
     .expect("seed frame");
 
     let (addr, shutdown) = spawn_app(&conn_opts).await;
-    let token_a = common::mint_token_with_agent(&["claims:write"], agent_a);
+    let token_a = common::mint_token_with_agent(&["claims:write", "evidence:write"], agent_a);
     World {
         pool,
         addr,
@@ -277,7 +277,7 @@ async fn two_agents_combine_to_the_hand_computed_belief(
 ) {
     let w = world(pool_opts, conn_opts).await;
     let (agent_b, _) = fixture::seed_agent_with_group(&w.pool, "u024-b").await;
-    let token_b = common::mint_token_with_agent(&["claims:write"], agent_b);
+    let token_b = common::mint_token_with_agent(&["claims:write", "evidence:write"], agent_b);
 
     post_evidence(
         &w,

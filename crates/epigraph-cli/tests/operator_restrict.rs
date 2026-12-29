@@ -2108,6 +2108,48 @@ async fn a_claim_whose_evidence_edge_would_widen_is_held(pool: PgPool) {
     assert!(audit_rows(&pool).await.is_empty());
 }
 
+/// A link from a claim to its own evidence is met by the trigger, which goes by the
+/// claim. Where it needs the target and a third group together, that would open it to
+/// the target alone, so the claim is held, and the batch's other claim still moves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claims_own_evidence_link_that_needs_a_third_group_too_holds_it(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let c = fixture::seed_public_claim(&pool, fx.operator, "held with its evidence").await;
+    let free = fixture::seed_public_claim(&pool, fx.operator, "moves").await;
+    let ev = evidence(&pool, c, "its evidence").await;
+    let both = ("group", fx.target, Some(fx.other_group));
+    let link = node_edge(&pool, (c, "claim"), (ev, "evidence"), Some(both)).await;
+    let before = edge(&pool, link).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[c, free]);
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &dir.join("m.jsonl"),
+            apply_count: Some(2),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 3, "{}", r.show());
+    assert!(
+        r.stdout
+            .contains(&format!("HELD-UNDER-LOCK\t{c}\tedges {link}")),
+        "{}",
+        r.show()
+    );
+    assert_eq!(edge(&pool, link).await, before, "the link");
+    assert_eq!(row(&pool, "claims", c).await.1, "public", "the held claim");
+    assert_eq!(
+        row(&pool, "claims", free).await,
+        grp(fx.target),
+        "the other"
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Nodes stay; only this claim's dependent and link rows narrow
 // ─────────────────────────────────────────────────────────────────────────────

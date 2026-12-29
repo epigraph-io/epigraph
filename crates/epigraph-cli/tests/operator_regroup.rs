@@ -2609,6 +2609,47 @@ async fn an_analysis_of_several_claims_moves_with_all_of_them_or_holds(pool: PgP
     }
 }
 
+/// An analysis concludes on a claim that is held for a reason of its own and on one
+/// that could move. The first stays, so the analysis does not go to the target with the
+/// second, and its link holds the second as well: the plan already says so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_is_held_in_the_plan_when_its_analysis_stays_with_a_held_one(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let far = fixture::seed_public_claim(&pool, fx.operator, "FAR: public").await;
+    let free = fixture::seed_group_claim(&pool, fx.operator, fx.src, "FREE: could move").await;
+    // E is held: it carries a link that H co-owns.
+    let near = followers_of(&pool, fx.operator, free, &[fx.e, free]).await;
+    let links = both_ways(&pool, near[2], (far, "claim")).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.e, free]);
+    let r = regroup(
+        &pool,
+        Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &dir.join("m.jsonl"),
+            apply_count: None,
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        r.stdout
+            .contains("PLAN: 2 requested, 0 eligible, 2 held, 0 already ('group', target)"),
+        "{}",
+        r.show()
+    );
+    let line = |claim: Uuid, link: Uuid| {
+        let (claim, link) = (claim.to_string(), link.to_string());
+        has_line(&r.stdout, "HELD\t", &[&claim, "edge-would-widen", &link])
+    };
+    assert!(line(fx.e, fx.e_ep_declared), "{}", r.show());
+    assert!(links.iter().any(|l| line(free, *l)), "{}", r.show());
+}
+
 /// One claim is held and another moves. A link between the held claim and what
 /// follows the moving one asks for both groups then; the batch accounts for it,
 /// and the reversal puts it back.

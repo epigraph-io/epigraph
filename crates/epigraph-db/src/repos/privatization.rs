@@ -3423,6 +3423,18 @@ impl PrivatizationRepository {
             .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// The lock on `workflows` that writing a row takes, before a step locks anything
+    /// else: `reown-workflows` locks that table against writers first and its links
+    /// after. A row lock does not wait for that command, so a step without this would
+    /// hold links by the time its write does.
+    async fn lock_workflows_for_writes_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query("LOCK TABLE public.workflows IN ROW EXCLUSIVE MODE")
+            .execute(&mut *conn)
+            .await
+            .map(|_| ())
+            .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// Lock the PUBLIC `workflows` rows that execute any of `claim_ids`, in id
     /// order, before the batch locks a claim.
     ///
@@ -3440,6 +3452,7 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
     ) -> Result<(), DbError> {
+        Self::lock_workflows_for_writes_conn(conn).await?;
         let plans: Vec<Uuid> = sqlx::query_scalar(
             "SELECT w.id FROM public.workflows w \
               WHERE w.visibility = 'public' \
@@ -3554,8 +3567,8 @@ impl PrivatizationRepository {
     /// # Lock, then classify, then write
     ///
     /// The plans that execute the claims are locked first, then the claims
-    /// ([`Self::lock_public_plans_of_claims_conn`]). Separate statements on
-    /// purpose. The classification must see the rows as
+    /// ([`Self::lock_public_plans_of_claims_conn`]), then `edges` for the writes to
+    /// come, then links. Separate statements on purpose. The classification must see the rows as
     /// they stand once every one of them is locked, and under READ COMMITTED a
     /// statement's snapshot is taken when it starts: classifying in the
     /// locking statement itself would judge rows by a snapshot older than the
@@ -3596,6 +3609,7 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
 
+        super::plan_kept_link::lock_edges_for_writes_conn(conn).await?;
         let mut out = PlanItemMoves {
             links: Self::plan_links_conn(conn, plan_id, claim_ids).await?,
             kept: PlanKeptLink::record(conn, claim_ids).await?,
@@ -4068,8 +4082,9 @@ impl PrivatizationRepository {
         target_group_id: Uuid,
     ) -> Result<u64, DbError> {
         // Every row the statement below can put back is one of these. They are locked
-        // first and in short turns: its `FOR UPDATE` would wait for one writer of a
-        // link after another.
+        // before their links, as a plan edit locks them, and first and in short turns:
+        // its `FOR UPDATE` would wait for one writer of a link after another.
+        Self::lock_workflows_for_writes_conn(conn).await?;
         let rows: Vec<Uuid> = sqlx::query_scalar(
             r#"
             SELECT w.id FROM public.workflows w
@@ -4802,8 +4817,8 @@ impl PrivatizationRepository {
     ///
     /// # Locks
     ///
-    /// The links first, in id order: a publish of a link's other end that is
-    /// under way is waited for, and then read. `FOR SHARE` is enough for that; a
+    /// The caller has locked the claims, then `edges`. Here the links, in id order: a
+    /// publish of a link's other end that is under way is waited for, and then read. `FOR SHARE` is enough for that; a
     /// stronger lock would wait for evidence written for a link this batch leaves,
     /// and one it moves is upgraded by that write (see the `plan_kept_link` module).
     /// (A transaction that publishes with several statements, a high link id first,

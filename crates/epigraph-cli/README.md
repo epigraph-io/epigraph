@@ -53,6 +53,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `atlas_meaning` | admin | Hand-run export/apply halves of the Atlas "by meaning" hierarchy for one map. |
 | `atlas_links` | admin | Hand-run export/apply halves of the Atlas "by links" hierarchy for one map. |
 | `atlas_naming` | admin | Hand-run LLM naming of one Atlas map's groups. |
+| `delete_empty_centroids` | admin | Deletes the stored cluster centroids whose cluster has no member left. A dry run without `--apply`, which needs a `--reason`. |
 | `cache_owner_audit` | one-shot | Read-only measurement for the cache-owner repair (backlog `d33a5c9f`). |
 | `hypothesis_fold_census` | one-shot | Read-only census of hypotheses whose belief is not one fold on their status frame, run before any recompute (backlog `4146768d`). |
 | `model_dependence_census` | one-shot | Read-only census of agent assessments by the model behind them, with a dry-run refold of the claims they share under a model-family grouping (backlog `c308b118`). Changes no belief. |
@@ -86,7 +87,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. Runs as the agent named by `--agent-id` (or `EPIGRAPH_AGENT_ID`) on `DATABASE_URL`, and reads and writes only what that agent may. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. Runs as the agent named by `--agent-id`, like `hypothesis`; `design --llm` and `search-methods` run `protocol_gen` and `method_search` as the same agent. |
 | `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. Runs as the agent named by `--agent-id`, like `hypothesis`. |
-| `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis, from the claims every reader of the hypothesis may read. Keeps an existing protocol unless `--overwrite` is given. Runs as the agent named by `--agent-id`, like `hypothesis`. |
+| `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis, from the claims every reader of the hypothesis may read. Keeps an existing protocol unless `--overwrite` is given. A hypothesis that is not public needs a file named with `--output`, which only its owner can open. Runs as the agent named by `--agent-id`, like `hypothesis`. |
 
 ## Examples
 

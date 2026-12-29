@@ -262,6 +262,24 @@ const SCOPED_WRITES: &[Row] = &[
     ),
     row(
         "epigraph-cli",
+        "missing_factors_undo.rs",
+        "put_back",
+        &[
+            "DELETE claim_frames",
+            "DELETE mass_functions",
+            "UPDATE claim_frames",
+        ],
+        "maintenance connection; rows of the run's own undo record, each only while it equals what the run wrote",
+    ),
+    row(
+        "epigraph-cli",
+        "missing_factors_undo.rs",
+        "put_beliefs_back",
+        &["UPDATE claims"],
+        "maintenance connection; open_world_mass of the claims in the run's own undo record, each only while it is what the run wrote",
+    ),
+    row(
+        "epigraph-cli",
         "operator/backfill_markers.rs",
         "reverse",
         &["DELETE edges", "UPDATE edges"],

@@ -388,6 +388,41 @@ The nightly sees the parts as new themes of every map that draws them: one
 that does not fit a single leaf is `unbuilt` until an operator builds the map
 (above).
 
+## The first clustering run
+
+A `ClusterGraph` job reads the whole graph. PostgreSQL sorts what does not fit
+in memory in temporary files on the database's own disk, by default without a
+limit, and a full disk stops the database. Before the job runs on a timer, or
+`--enqueue-cluster-graph` is set, do both of these once.
+
+**1. A superuser limits the temporary files of the maintenance login.** The
+setting is superuser-only, and it belongs to the login that
+`MAINTENANCE_DATABASE_URL` names: set on `epigraph_maintenance` it does
+nothing, because a member does not inherit a role's settings.
+
+```sql
+ALTER ROLE <maintenance login> SET temp_file_limit = '<size>';
+-- undo: ALTER ROLE <maintenance login> RESET temp_file_limit;
+```
+
+The limit is per database process, and a parallel query has several, so keep
+the size well under half of the free space on the database's volume. It covers
+temporary files only, not tables or WAL. It applies to connections opened
+afterwards: restart whatever holds one. A statement that reaches it fails with
+`53400` and the job fails: the previous run stays, unless the statement was one
+of the neighbourhood pass, which only logs a warning, or of the clean-up of old
+runs after it.
+
+**2. An operator watches one run.** With the timer stopped, enqueue one job and
+run `drain_jobs` by hand (the first two commands of "After a theme-cap split"
+above). Watch the free space on the volume meanwhile, and stop the drain if it
+falls below what the database needs. The job's output holds the
+`temp_file_limit` it ran under; `-1` means that step 1 did not reach this
+login, and the job logs a warning.
+
+`SELECT temp_files, pg_size_pretty(temp_bytes) FROM pg_stat_database WHERE
+datname = current_database();` before and after shows what the run wrote.
+
 ## Dry run
 
 Every command runs with the maintenance DSN in the environment, never on the

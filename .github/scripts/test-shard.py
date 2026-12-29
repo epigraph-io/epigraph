@@ -317,6 +317,9 @@ WALKERS = {
     # The one repository file it reads is named in full; it lists a temporary
     # directory only.
     "crates/epigraph-cli/tests/atlas_nightly.rs": (),
+    # Its tests list a temporary directory only. The climb is the `#[path]` of
+    # the shared viewer fixture, a file that is found by name.
+    "crates/epigraph-cli/src/bin/protocol_gen.rs": (),
     # Every `<name>.timer` named under crates/*/src must have its unit file in
     # deploy/systemd/, which it also walks (backlog 21be383b).
     "crates/epigraph-cli/tests/maintenance_units.rs": ("crates/*/src/*", "deploy/systemd/*"),

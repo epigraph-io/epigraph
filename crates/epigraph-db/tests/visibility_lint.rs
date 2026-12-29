@@ -1972,6 +1972,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "lock_workflows_for_writes_conn",
+        "`LOCK TABLE workflows` in the mode a plan job's own writes take: it reads no row and returns \
+         nothing.",
+    ),
+    (
+        "privatization.rs",
         "lock_public_plans_of_claims_conn",
         "READ of `workflows` and `edges` ids, then the rows' lock through 545's \
          `epigraph_lock_workflows_for_audience_change`, \
@@ -2134,6 +2140,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "remeet_conn",
         "The statement of `recompute_boundary_meet_conn` and `give_back_boundary_meet_conn`: \
          same table, same maintenance transaction and the same reason.",
+    ),
+    (
+        "plan_kept_link.rs",
+        "lock_edges_for_writes_conn",
+        "`LOCK TABLE edges` in the mode a plan job's own writes take: it reads no row and returns \
+         nothing.",
     ),
     (
         "plan_kept_link.rs",
@@ -5186,6 +5198,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          the stamped principal (AIL01). Returns the link it ended.",
     ),
     (
+        "ingest_author.rs",
+        "correct_name_conn",
+        "WRITE through migration 556's SECURITY DEFINER `epigraph_correct_author_name` on the \
+         caller's STAMPED transaction: the definer admits only a live instance admin read from \
+         the stamped principal (AIL01), and answers one id for a record that is no public author \
+         record and for an unknown one. Returns the two names of the record it corrected.",
+    ),
+    (
         "agent.rs",
         "author_key_refusal",
         "READ of one `agents` row's public key, name and ORCID (`agents_identity` is USING \
@@ -7254,6 +7274,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          table carries no tenancy to filter (a subscription belongs to its `agent_id`). Generic \
          over the executor so `insert_within_limit` can run it in the transaction that counted \
          the principal's subscriptions. SCOPE: executor only; the SQL is unchanged.",
+    ),
+    (
+        "cluster_run.rs",
+        "temp_file_limit",
+        "READ of the server setting `temp_file_limit` of the caller's own session; reads no \
+         table, so there is no row to filter.",
     ),
 ];
 

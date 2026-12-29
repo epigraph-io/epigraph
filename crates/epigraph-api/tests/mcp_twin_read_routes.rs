@@ -1227,7 +1227,8 @@ async fn claim_bbas_twin_lists_a_deduplicated_claims_bbas_alike_for_every_reader
     let team = both_bba_pages(&on, writer, canonical, frame, None, None).await;
     check("the team", &team);
 
-    let token = common::mint_person_token(&["claims:read", "claims:write"], writer);
+    let token =
+        common::mint_person_token(&["claims:read", "claims:write", "evidence:write"], writer);
     let (status, body) = call(
         &on.0,
         Method::POST,
@@ -1272,7 +1273,7 @@ async fn simultaneous_replacements_each_return_the_bba_they_overwrote(pool: PgPo
     let (agent, _) = fixture::seed_agent_with_group(&pool, "bbas-chain").await;
     let claim = fixture::seed_public_claim(&pool, agent, "replaced at once").await;
     let frame = fixture::seed_frame(&pool, &format!("bbas-{}", Uuid::new_v4())).await;
-    let token = bearer(agent, &["claims:read", "claims:write"]);
+    let token = bearer(agent, &["claims:read", "claims:write", "evidence:write"]);
     let path = format!("/api/v1/frames/{frame}/evidence");
     let auth = epigraph_auth::AuthContext {
         client_id: Uuid::new_v4(),

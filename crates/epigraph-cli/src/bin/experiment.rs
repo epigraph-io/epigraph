@@ -63,9 +63,10 @@ enum Command {
         /// Use LLM for full protocol generation (delegates to protocol_gen)
         #[arg(long)]
         llm: bool,
-        /// Output path for LLM-generated protocol
-        #[arg(long, default_value = "docs/protocols/generated-protocol.md")]
-        output: String,
+        /// Output path for LLM-generated protocol. Required with --llm when
+        /// the hypothesis is not public
+        #[arg(long)]
+        output: Option<String>,
         /// With --llm: replace the experiment's stored protocol and the
         /// output file. Without it the run is refused when either exists
         #[arg(long, requires = "llm")]
@@ -182,9 +183,11 @@ async fn run(command: Command, agent: Uuid) -> Result<(), Box<dyn std::error::Er
                 let mut cmd = tokio::process::Command::new("protocol_gen");
                 cmd.arg(hypothesis_id.to_string())
                     .arg("--agent-id")
-                    .arg(agent.to_string())
-                    .arg("--output")
-                    .arg(&output);
+                    .arg(agent.to_string());
+                // Left out, `protocol_gen` decides whether its default may be used.
+                if let Some(output) = &output {
+                    cmd.arg("--output").arg(output);
+                }
                 if overwrite {
                     cmd.arg("--overwrite");
                 }

@@ -1260,7 +1260,8 @@ async fn submit_evidence_attests_its_edges() {
     .fetch_one(&pool)
     .await
     .expect("seed context");
-    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let token =
+        common::mint_token_with_agent(&["claims:read", "claims:write", "evidence:write"], agent);
     let perspective = id_of(
         &post(
             addr,

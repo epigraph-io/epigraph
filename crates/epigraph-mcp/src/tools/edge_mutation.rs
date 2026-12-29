@@ -69,6 +69,11 @@
 //! `retract_by_id`), and the refusal is a coded `INVALID_REQUEST` here, a 403
 //! over HTTP.
 //!
+//! Closing an edge with a workflow at either end (`valid_to`) asks an HTTP
+//! caller for `claims:write` beside the tool's `edges:write`
+//! (`workflow_authority::require_workflow_edge_scope`); the HTTP routes ask the
+//! same.
+//!
 //! # `valid_to: "now"`
 //!
 //! The one deliberate divergence from the HTTP contract. The route takes an
@@ -275,6 +280,19 @@ pub async fn do_patch_edge(
         .await
         .map_err(internal_error)?;
     let valid_to = requested_valid_to.map(|v| v.at(now));
+    // Closing a workflow's edge changes the workflow. Types that are not known
+    // refuse, with the answer an unknown edge gets.
+    if valid_to.is_some() {
+        let (source, target) = EdgeRepository::end_types_for_change(&mut tx, viewer, edge_id)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| invalid_params(format!("edge {edge_id} not found")))?;
+        crate::tools::workflow_authority::require_workflow_edge_scope(
+            auth,
+            "patch_edge",
+            [&source, &target],
+        )?;
+    }
     // Kept for the provenance row: the repo call below consumes the original.
     let patched_properties = params.properties.clone();
     let mut updated = match EdgeRepository::update_valid_to_and_properties(

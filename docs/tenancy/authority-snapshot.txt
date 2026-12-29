@@ -141,6 +141,7 @@ function | epigraph_confirm_admin_act(p_act uuid, p_credential_id bytea, p_new_c
 function | epigraph_confirm_elevation(p_ticket uuid, p_credential_id bytea, p_new_counter bigint, p_backup_eligible boolean, p_evidence jsonb) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=4079c001efa5fbdff58e00acc79eae29 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_consume_admin_act(p_act uuid, p_kind text, p_args_digest bytea, p_actor uuid, p_result jsonb) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=3753f20c5915050fbecf349805005000 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_content_lineage_hull(p_seeds uuid[]) | owner=<migrator> | security=invoker | lang=sql | leakproof=false | md5=800a467f8738e4ffc36d0694d8b14c72 | config=- | public_execute=false
+function | epigraph_correct_author_name(p_agent uuid, p_name text, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=8ce257c25219ab961b48f77cd44f0030 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_correct_paper_doi(p_paper uuid, p_new_doi text, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=43c335b3d59f56dea0695587a364dde5 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_correct_paper_metadata(p_paper uuid, p_title text, p_journal text, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=24c7237ef1e2a26df0ee2593a0646fb3 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_countersign_authorship(p_paper uuid, p_agent uuid, p_decision text, p_ingested_by uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=08811116e54671040ec5c1b0767db06a | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -1350,6 +1351,8 @@ grant | function | epigraph_confirm_elevation(p_ticket uuid, p_credential_id byt
 grant | function | epigraph_confirm_elevation(p_ticket uuid, p_credential_id bytea, p_new_counter bigint, p_backup_eligible boolean, p_evidence jsonb) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_consume_admin_act(p_act uuid, p_kind text, p_args_digest bytea, p_actor uuid, p_result jsonb) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_content_lineage_hull(p_seeds uuid[]) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_correct_author_name(p_agent uuid, p_name text, p_reason text) | epigraph_app | EXECUTE
+grant | function | epigraph_correct_author_name(p_agent uuid, p_name text, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_correct_paper_doi(p_paper uuid, p_new_doi text, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_correct_paper_metadata(p_paper uuid, p_title text, p_journal text, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_countersign_authorship(p_paper uuid, p_agent uuid, p_decision text, p_ingested_by uuid) | epigraph_app | EXECUTE
@@ -1975,7 +1978,7 @@ grant | table | claim_withdrawals | epigraph_maintenance | INSERT,SELECT
 grant | table | claims | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | claims | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | cluster_centroids | epigraph_app | DELETE,INSERT,SELECT,UPDATE
-grant | table | cluster_centroids | epigraph_maintenance | INSERT,SELECT,UPDATE
+grant | table | cluster_centroids | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | cluster_edges | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | cluster_edges | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | cluster_labels | epigraph_app | DELETE,INSERT,SELECT,UPDATE

@@ -2255,6 +2255,26 @@ async fn waiting(pool: &PgPool, n: i64) {
     panic!("{n} sessions never waited");
 }
 
+/// Until a job waits for its claims. A revert waits for a row's lock; an apply asks in
+/// short turns (migration 545) and sleeps between two tries.
+async fn waiting_for_claims(pool: &PgPool) {
+    for _ in 0..500 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() \
+                               AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep'))",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("look for the waiting session");
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("no session waited for its claims");
+}
+
 /// Somebody restates, re-owns or retires private links while a plan's job runs, before
 /// the job reads them or after. The job writes no pair over that decision and
 /// gives no such link back.
@@ -2381,6 +2401,155 @@ async fn a_decision_about_a_link_beside_a_running_plan_stands(pool: PgPool) {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Plans take the same claim one after the other. While they stand a third group's
+/// undeclared link asks for its own groups and for the group that has the claim
+/// now, not for one that had it in between, and it is as it was once the plans are
+/// reverted. A plan for the third group itself asks for nothing more, and one after
+/// it does not take the link from that group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn plans_in_turn_on_one_claim_give_a_third_groups_undeclared_link_back(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let first = fx::World::seed(&pool).await;
+    let second = team_beside(&pool, &first).await;
+    let third = team_beside(&pool, &first).await;
+    let fourth = fx::World::seed(&pool).await.target_group;
+    let nobody = Uuid::from_u128(0xdead);
+    let mut wrong = Vec::new();
+    let turns = [
+        [&first, &second, &third],
+        [&third, &first, &second],
+        [&first, &third, &second],
+    ];
+    let pairs = [None, Some(fourth)].map(|co| (third.target_group, co));
+    for (turn, pair) in (0..turns.len()).flat_map(|t| pairs.map(|p| (t, p))) {
+        let claim = published_claim(&pool, &team, "moves in turn").await;
+        let far = published_claim(&pool, &team, "stays").await;
+        let links = undeclared_links(&pool, team.actor, claim, far, pair).await;
+        let mut before = Vec::new();
+        for (_, link) in &links {
+            before.push(whole(&pool, *link).await);
+        }
+        let mut plans = Vec::new();
+        for (i, world) in turns[turn].into_iter().enumerate() {
+            plans.push(if i == 0 {
+                hold(&pool, &scoped, world, claim).await
+            } else {
+                hold_from_a_plan(&pool, &scoped, world, claim).await
+            });
+        }
+        // While each plan is the last one standing, the newest first.
+        for (world, plan) in turns[turn].into_iter().zip(plans).rev() {
+            let holder = world.target_group;
+            let mut want = match pair.1 {
+                _ if holder == pair.0 => std::iter::once(pair.0).chain(pair.1).collect(),
+                None => vec![pair.0, holder],
+                Some(_) => vec![pair.0, nobody],
+            };
+            want.sort();
+            for (kinds, link) in &links {
+                let now = needs(&whole(&pool, *link).await);
+                if now != want {
+                    wrong.push(format!(
+                        "held, turn {turn}, {pair:?}, {kinds}: {now:?}, want {want:?}"
+                    ));
+                }
+            }
+            fx::run_plan(&pool, world, &scoped, plan, "reverting").await;
+        }
+        for ((kinds, link), was) in links.iter().zip(before) {
+            let now = whole(&pool, *link).await;
+            if now != was {
+                wrong.push(format!(
+                    "reverted, turn {turn}, {pair:?}, {kinds}: {now:?}, was {was:?}"
+                ));
+            }
+        }
+        let ids: Vec<Uuid> = links.iter().map(|l| l.1).collect();
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM plan_kept_links WHERE edge_id = ANY($1)")
+                .bind(&ids)
+                .fetch_one(&pool)
+                .await
+                .expect("count the records");
+        if rows != 0 {
+            wrong.push(format!("turn {turn}, {pair:?}: {rows} records left"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An operator's command locks its claims, then `edges` against writers, then the links
+/// it moves. A plan's job beside it takes those in the same order, so one waits for the
+/// other and neither is ended: where the command is about the claim at a link's other
+/// end, and where it is about the plan's own claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_beside_a_command_that_locks_the_links_table_waits_its_turn(pool: PgPool) {
+    const NO_WRITERS: &str = "LOCK TABLE edges IN SHARE ROW EXCLUSIVE MODE";
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let world = team_beside(&pool, &team).await;
+    let third = fx::World::seed(&pool).await.target_group;
+    for reverting in [false, true] {
+        for on_the_plans_claim in [false, true] {
+            let claim = published_claim(&pool, &team, "moves").await;
+            let far = published_claim(&pool, &team, "stays").await;
+            let links = undeclared_links(&pool, team.actor, claim, far, (third, None)).await;
+            let mut ids: Vec<Uuid> = links.iter().map(|l| l.1).collect();
+            ids.sort();
+            let plan = match reverting {
+                true => Some(hold(&pool, &scoped, &world, claim).await),
+                false => None,
+            };
+            let about = if on_the_plans_claim { claim } else { far };
+            let mut command = pool.begin().await.expect("begin");
+            sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+                .bind(about)
+                .execute(&mut *command)
+                .await
+                .expect("the command's claim");
+            if !on_the_plans_claim {
+                sqlx::query(NO_WRITERS)
+                    .execute(&mut *command)
+                    .await
+                    .expect("no writer of links beside the command");
+            }
+            let job = async {
+                match plan {
+                    Some(plan) => {
+                        fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+                    }
+                    None => {
+                        hold(&pool, &scoped, &world, claim).await;
+                    }
+                }
+            };
+            let rest = async {
+                // The job waits for the plan's claim, or for `edges`.
+                if on_the_plans_claim {
+                    waiting_for_claims(&pool).await;
+                    sqlx::query(NO_WRITERS)
+                        .execute(&mut *command)
+                        .await
+                        .expect("no writer of links beside the command");
+                } else {
+                    waiting(&pool, 1).await;
+                }
+                sqlx::query("SELECT id FROM edges WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+                    .bind(&ids)
+                    .execute(&mut *command)
+                    .await
+                    .expect("the command's links");
+                command.commit().await.expect("the command ends");
+            };
+            tokio::join!(rest, job);
+            let now = fx::tenancy(&pool, claim).await.0;
+            let want = if reverting { "public" } else { "group" };
+            assert_eq!(now, want, "about the plan's claim: {on_the_plans_claim}");
+        }
+    }
 }
 
 /// An apply moves only the rows that still stand where the preview froze them,
