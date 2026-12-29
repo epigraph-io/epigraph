@@ -2171,8 +2171,9 @@ async fn a_signed_link_that_lands_during_the_wait_does_not_refuse_a_take_back(po
 }
 
 /// What still refuses: a signed link that was there when the request came, for the act
-/// and its dry run; and evidence, a challenge or a belief entry, there before or landed
-/// during the wait. Mutation: leave these out of the rule for what lands late.
+/// and its dry run, whichever end the claim is; and evidence, a challenge or a belief
+/// entry, there before or landed during the wait. Mutation: leave these out of the rule
+/// for what lands late, or the links from the claim out of what is read.
 #[sqlx::test(migrations = "../../migrations")]
 async fn what_was_built_on_before_or_is_no_link_still_refuses_a_take_back(pool: PgPool) {
     let p = person(&pool, "545-built").await;
@@ -2183,6 +2184,7 @@ async fn what_was_built_on_before_or_is_no_link_still_refuses_a_take_back(pool: 
         let q = outsider(&pool, &label, (at == "shared").then_some(p.team)).await;
         for (kind, late) in [
             ("signed link", false),
+            ("signed link from the claim", false),
             ("evidence", true),
             ("evidence", false),
             ("challenge", true),
@@ -2201,6 +2203,10 @@ async fn what_was_built_on_before_or_is_no_link_still_refuses_a_take_back(pool: 
                 "signed link" => {
                     let from = an_end(&pool, &q, "public").await;
                     signed_link(Uuid::new_v4(), from, moved, by)
+                }
+                "signed link from the claim" => {
+                    let to = an_end(&pool, &q, "public").await;
+                    signed_link(Uuid::new_v4(), moved, to, by)
                 }
                 "evidence" => Act::Sql(
                     format!(
@@ -2230,9 +2236,13 @@ async fn what_was_built_on_before_or_is_no_link_still_refuses_a_take_back(pool: 
             let mut actor = session(&pool, p.agent).await;
             let pids = (backend(&mut actor).await, backend(&mut writer).await);
             writer.execute("BEGIN").await.expect("begin");
-            run(&mut writer, &built)
-                .await
-                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            if kind == "signed link from the claim" {
+                // As a teammate's link is, signed by the server's own agent.
+                run(&mut pool.acquire().await.expect("acquire"), &built).await
+            } else {
+                run(&mut writer, &built).await
+            }
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
             let said = if late {
                 let task = {
                     let act = act.clone();
@@ -2256,6 +2266,59 @@ async fn what_was_built_on_before_or_is_no_link_still_refuses_a_take_back(pool: 
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// What is no building on it: a signed link older than the act that is taken back, one
+/// signed by somebody who reads the claim afterwards too, and one without a signer. And
+/// the links are read for a caller who reads the claim, not for anybody else. Mutation:
+/// leave out the date, the signer's reading or the caller's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_older_link_or_a_readers_own_does_not_refuse_a_take_back(pool: PgPool) {
+    let p = person(&pool, "545-older").await;
+    let stranger = person(&pool, "545-older-stranger").await;
+    for (name, at) in take_backs() {
+        for (what, signer, age) in [
+            ("older", Some(stranger.agent), "1 day"),
+            ("a reader's", Some(p.agent), "0"),
+            ("unsigned", None, "0"),
+        ] {
+            let moved = an_end(&pool, &p, at).await;
+            let from = an_end(&pool, &stranger, "public").await;
+            let signature = signer.map(|_| vec![0xab_u8; 64]);
+            sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, signature, signer_id, created_at) \
+                 VALUES ($1, 'claim', $2, 'claim', 'supports', $3, $4, \
+                         clock_timestamp() - $5::interval)",
+            )
+            .bind(from)
+            .bind(moved)
+            .bind(signature)
+            .bind(signer)
+            .bind(age)
+            .execute(&pool)
+            .await
+            .expect("the link");
+            let said = alone(&pool, p.agent, act_on(name, moved, p.team)).await;
+            assert_eq!(said, ["narrowed"], "{name}, {what}");
+        }
+    }
+
+    let hidden = an_end(&pool, &p, "home").await;
+    let from = an_end(&pool, &p, "public").await;
+    let id = Uuid::new_v4();
+    alone(&pool, p.agent, signed_link(id, from, hidden, p.agent)).await;
+    for (who, sees) in [(p.agent, 1), (stranger.agent, 0)] {
+        let mut conn = session(&pool, who).await;
+        let links: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT unnest(public.epigraph_links_before_take_back($1, ARRAY[]::uuid[]))",
+        )
+        .bind([hidden].as_slice())
+        .fetch_all(&mut conn)
+        .await
+        .expect("the links");
+        assert_eq!(links.len(), sees, "who reads the claim: {}", who == p.agent);
+    }
 }
 
 /// One request that asks again after `VIS04` judges by the links it found first: one
