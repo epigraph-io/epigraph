@@ -576,6 +576,51 @@ async fn a_move_starts_again_when_its_head_was_replaced(pool: PgPool) {
     );
 }
 
+/// Two duplicates marked in one transaction (`consolidate_claims` in mode `identity`):
+/// the batch waits for a claim linked to the second before it holds the first. Mutation:
+/// `lock_dedup_sources_conn` without `lock_claims_of_retirement_conn`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn marks_in_one_transaction_wait_for_a_linked_claim_before_they_hold_one(pool: PgPool) {
+    let w = Writer::new(&pool).await;
+    let (low, a, b, canonical) = (
+        w.claim(id(1)).await,
+        w.claim(id(5)).await,
+        w.claim(id(6)).await,
+        w.claim(id(9)).await,
+    );
+    w.link(Uuid::new_v4(), low, b).await;
+    let batch = |pool: PgPool, patience: &'static str| async move {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(patience)
+            .execute(&mut *tx)
+            .await?;
+        ClaimRepository::lock_dedup_sources_conn(&mut tx, &[a, b], canonical).await?;
+        for dup in [a, b] {
+            ClaimRepository::mark_duplicate_act_conn(
+                &mut tx,
+                ClaimId::from_uuid(dup),
+                ClaimId::from_uuid(canonical),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok::<_, DbError>(())
+    };
+    let mut other = pool.begin().await.expect("begin");
+    hold(&mut other, "claims", &[low], "FOR UPDATE")
+        .await
+        .expect("hold");
+    let lost = batch(pool.clone(), "200ms").await.expect_err("low is held");
+    assert!(lost.is_lock_conflict(), "{lost}");
+    let marks = tokio::spawn(batch(pool.clone(), "0"));
+    until_waiting(&pool, 1).await;
+    let first_is_free = hold(&mut other, "claims", &[a], "FOR UPDATE NOWAIT").await;
+    other.rollback().await.expect("release");
+    assert_eq!(first_is_free, Ok(()));
+    marks.await.expect("join").expect("the marks go through");
+}
+
 /// A move whose wait runs out fails as a lock conflict, which its callers answer as one
 /// to retry, and has moved nothing; the next one moves the links.
 #[sqlx::test(migrations = "../../migrations")]

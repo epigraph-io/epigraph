@@ -492,8 +492,14 @@ impl ClaimRepository {
     /// once and before the first mark, so the refusal names a change made
     /// since the caller's checks.
     ///
-    /// `FOR NO KEY UPDATE`: it conflicts with every retirement (an `UPDATE` of `supersedes` / `is_current`) and
-    /// not with another writer's foreign-key insert that references the row.
+    /// First the locks of all the acts that follow, in the one id order
+    /// (`EdgeRepository::lock_claims_of_retirement_conn`: each duplicate `FOR UPDATE`,
+    /// the claims of their links `FOR KEY SHARE`). Each act asks for its own again; the
+    /// second would otherwise ask for a claim that sorts before the first duplicate,
+    /// which this transaction holds by then. The re-check's own `FOR NO KEY UPDATE`
+    /// adds the canonical: it conflicts with every retirement (an `UPDATE` of
+    /// `supersedes` / `is_current`) and not with another writer's foreign-key insert
+    /// that references the row.
     ///
     /// Runs on the CALLER's stamped transaction. Under row security a lock
     /// takes the UPDATE policy, so a row the session cannot write is missing
@@ -519,6 +525,10 @@ impl ClaimRepository {
         ordered.dedup();
         let mut lock_ids = ordered.clone();
         lock_ids.push(canonical);
+        crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
+            &mut *conn, &ordered, canonical,
+        )
+        .await?;
         let rows: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this lock is part of the mutation it guards, not a disclosure to a caller.
             SELECT id, supersedes, COALESCE(is_current, true)
