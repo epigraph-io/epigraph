@@ -2255,6 +2255,26 @@ async fn waiting(pool: &PgPool, n: i64) {
     panic!("{n} sessions never waited");
 }
 
+/// Until a job waits for its claims. A revert waits for a row's lock; an apply asks in
+/// short turns (migration 545) and sleeps between two tries.
+async fn waiting_for_claims(pool: &PgPool) {
+    for _ in 0..500 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() \
+                               AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep'))",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("look for the waiting session");
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("no session waited for its claims");
+}
+
 /// Somebody restates, re-owns or retires private links while a plan's job runs, before
 /// the job reads them or after. The job writes no pair over that decision and
 /// gives no such link back.
@@ -2508,12 +2528,14 @@ async fn a_plan_beside_a_command_that_locks_the_links_table_waits_its_turn(pool:
             };
             let rest = async {
                 // The job waits for the plan's claim, or for `edges`.
-                waiting(&pool, 1).await;
                 if on_the_plans_claim {
+                    waiting_for_claims(&pool).await;
                     sqlx::query(NO_WRITERS)
                         .execute(&mut *command)
                         .await
                         .expect("no writer of links beside the command");
+                } else {
+                    waiting(&pool, 1).await;
                 }
                 sqlx::query("SELECT id FROM edges WHERE id = ANY($1) ORDER BY id FOR UPDATE")
                     .bind(&ids)
