@@ -1153,7 +1153,12 @@ impl EdgeRepository {
     /// from it in two statements, and a link between two claims that are retired at once
     /// is in the first statement of one move and the second of the other: without one
     /// order, two such links deadlock the moves. Only another claim's retirement
-    /// moves the same link, so a link to anything else is left out.
+    /// re-points the same link, so a link to anything else is left out.
+    ///
+    /// Two triggers also update links, but leave their ends as they are:
+    /// `epigraph_propagate_tenancy`, when a claim's owner or visibility changes, and
+    /// `workflows_edges_inherit_tenancy`, when a plan's does. They write the link's own
+    /// owner and visibility. The order here is one between retirements, not with them.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
