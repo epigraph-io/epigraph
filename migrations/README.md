@@ -8601,6 +8601,22 @@ the commit that closes it. No block is open.
   ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
   databases only.**
 
+- **555**: `widening_feeders_definer` (follow-up audit row 140, a part of it).
+  `epigraph_unfollowed_feeders(uuid[], uuid[])` (SECURITY DEFINER, owner `epigraph_maintenance`)
+  names, for the claims an act gives new readers, the claims feeding them for which another such act
+  is not followed up yet, so that the act derives those edges' BBAs anew itself. The maintenance
+  session gets every pair; any other session only pairs whose holder it may write and whose source,
+  edge and BBA it may read. 514's policy `security_events_widening_repair_read` gains one arm: a
+  body running as `epigraph_maintenance` reads the `cascade.widening_continued` rows. Refuses
+  (55000) over any policy but 514's. No row changes. The function is in the tenancy backfill's
+  definer register: under an owner that is not a member of `epigraph_maintenance` it raises nothing
+  and an application session misses other acts. Pinned by
+  `epigraph-db/tests/widening_feeders_555.rs` (who is told what, how long an act counts, the owner,
+  the undo). Undo: `docs/runbooks/555-undo.sql`, once the binaries are rolled back, BEFORE
+  `514-undo.sql`. **Deploy order:** after 415 and 514, BEFORE the binaries: without it a publicize,
+  a share and a plan's revert fail (42883, nothing changed), and the operator's commands and the
+  replay work as before 555. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

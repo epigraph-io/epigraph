@@ -33,6 +33,8 @@
 //!   suppress that atom's derivation row.
 //! * evidence on a claim the same transaction inserted takes no lock, and an
 //!   identical second write there is still a duplicate.
+//! * an agent and its human operator filing one body at the same time, under two
+//!   owners, wait for each other, and one row lands.
 //! * no unique index on `evidence` covers `(content_hash, claim_id)` (171's
 //!   effect).
 
@@ -43,7 +45,7 @@ use epigraph_core::{AgentId, ClaimId, Evidence, EvidenceId, EvidenceType};
 use epigraph_db::repos::privatization::PrivatizationRepository;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{DbError, DerivationEvidence, EvidenceRepository};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -127,7 +129,7 @@ async fn rows_with_body(pool: &PgPool, claim: Uuid, body: &str) -> Vec<(Uuid, bo
     .expect("read rows by digest")
 }
 
-fn is_duplicate(res: &Result<Evidence, DbError>) -> bool {
+fn is_duplicate<T>(res: &Result<T, DbError>) -> bool {
     matches!(res, Err(DbError::DuplicateKey { .. }))
 }
 
@@ -676,4 +678,120 @@ async fn evidence_on_a_claim_inserted_in_the_same_transaction_takes_no_lock(pool
     .await
     .expect("evidence on a committed claim");
     assert_eq!(evidence_locks_held(&mut tx).await, 1, "a committed claim's");
+}
+
+/// The agent's row is its operator's group's (114), the operator's the team's it
+/// writes: two owners. The operator's insert waits on the claim row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_and_its_human_at_the_same_time_file_one_row(pool: PgPool) {
+    an_agent_files_while_its_human_writes_the_same_text(pool, false).await;
+}
+
+/// A rewrite takes no claim lock: only the writer group's key makes it wait.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rewrite_to_the_text_ones_agent_is_filing_waits_and_is_refused(pool: PgPool) {
+    an_agent_files_while_its_human_writes_the_same_text(pool, true).await;
+}
+
+/// The operator's write comes between the agent's row and the belief entry that
+/// names the agent: an insert, or a rewrite of a row the team already holds.
+async fn an_agent_files_while_its_human_writes_the_same_text(pool: PgPool, rewrite: bool) {
+    let (author, team) = fixture::seed_agent_with_group(&pool, "dedup-team").await;
+    let (human, _) = fixture::seed_human_operator(&pool, "dedup-human").await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "dedup-agent").await;
+    epigraph_db::AgentRepository::link_operator(
+        &mut pool.acquire().await.expect("acquire"),
+        agent,
+        human,
+    )
+    .await
+    .expect("live link");
+    let claim = seed_public_claim_owned_by(&pool, author, team).await;
+    let frame = epigraph_db::FrameRepository::create(
+        &pool,
+        "dedup_two_hands",
+        None,
+        &["h0".to_string(), "h1".to_string()],
+    )
+    .await
+    .expect("create frame")
+    .id;
+    let body = format!("two hands, one text {}", Uuid::new_v4());
+    let stored = fixture::seed_evidence(&pool, claim, "document").await;
+
+    let (p, b) = (pool.clone(), body.clone());
+    let second = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, &p, agent).await;
+        let mut first = conn.begin().await.expect("begin the agent's write");
+        let row = document(agent, claim, &b);
+        EvidenceRepository::create(&mut *first, &row, epigraph_db::EvidenceEdge::supports(None))
+            .await
+            .expect("the agent's row lands in its open transaction");
+        fixture::seed_membership(&p, human, team, "writer").await;
+        let p2 = p.clone();
+        let mut second = tokio::spawn(async move {
+            fixture::as_role(&p2, "epigraph_app", |mut conn| {
+                let p3 = p2.clone();
+                async move {
+                    stamp(&mut conn, &p3, human).await;
+                    let r = if rewrite {
+                        let viewer = Viewer::resolve(&p3, human).await.expect("viewer");
+                        EvidenceRepository::update_raw_content(
+                            &mut *conn,
+                            &viewer,
+                            EvidenceId::from_uuid(stored),
+                            &b,
+                        )
+                        .await
+                        .map(|written| assert!(written, "the operator may rewrite the row"))
+                    } else {
+                        EvidenceRepository::create(
+                            &mut *conn,
+                            &document(human, claim, &b),
+                            epigraph_db::EvidenceEdge::supports(None),
+                        )
+                        .await
+                        .map(|_| ())
+                    };
+                    (conn, r)
+                }
+            })
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), &mut second)
+                .await
+                .is_err(),
+            "the operator's write must wait for the agent's to commit"
+        );
+        epigraph_db::MassFunctionRepository::store_for_evidence(
+            &mut *first,
+            claim,
+            frame,
+            Some(agent),
+            Some(row.id.as_uuid()),
+            &serde_json::json!({"0": 0.5, "0,1": 0.5}),
+            None,
+            Some("auto_wire"),
+            Some(1.0),
+            None,
+            "unknown",
+            Some(row.id.as_uuid()),
+        )
+        .await
+        .expect("the agent's BBA");
+        first.commit().await.expect("commit the agent's write");
+        let second = tokio::time::timeout(Duration::from_secs(20), second)
+            .await
+            .expect("the second write finishes once the first commits")
+            .expect("join");
+        (conn, second)
+    })
+    .await;
+    assert!(is_duplicate(&second), "one person, one body: {second:?}");
+    let rows = rows_with_body(&pool, claim, &body).await;
+    assert!(
+        rows.len() == 1 && rows[0].1 && rows[0].0 != team,
+        "the agent's row alone: {rows:?}"
+    );
 }

@@ -3933,6 +3933,27 @@ epigraph-operator reown-reverse --manifest restrict-1.jsonl [--apply]
   longer commit public on a restricted claim. Every write to those tables on
   the instance waits for the batch; keep `--batch-size` small on a busy
   instance.
+- **Belief follows, right after the batch.** A public claim stops counting
+  evidence that reached it from a restricted claim, and counts it again after
+  the reversal. Once a batch has committed and let go of its locks, the command
+  refolds the moved claims, the claims their edges feed and those further down,
+  up to 250 per transaction, before it starts the next batch; the output counts
+  the first two (`beliefs refolded`; a dry run refolds nothing and counts
+  `beliefs to refold`), and a `BELIEFS` line follows each part. Until then a
+  reader sees the earlier number, except on a moved claim with new readers: that
+  one is refolded in the batch, from what those readers may see. When the
+  command dies there, or prints `BELIEFS-LEFT` (another writer held a claim for
+  15 seconds, say), the replay (`replay_deferred_cascades`) does it, normally
+  within two minutes; nothing has to be run again. `BELIEFS-CHECK` means that all
+  is refolded and the replay only looks once more, because clients were writing.
+  `RESULT` counts both. A batch that says another session held rows it needs was
+  rolled back whole: run the command again. A stored fold written since
+  the act goes back with its claim. A community's mass override written since is
+  no fold: the reversal holds its claim and names the row and the community,
+  whether or not the community had a stored row before the act. A
+  compound that counted a restricted claim goes to full ignorance (0.5) until
+  it is folded again, and the reversal does not bring its number back. A
+  `truth_value` set by hand stays.
 - **Not covered (outside the reversal contract)**: `claims.updated_at`. Its
   trigger (migration 001, unconditional `BEFORE UPDATE`) stamps `now()` on the
   apply and again on the reverse, so a reversal does not restore it, and both
@@ -4059,6 +4080,11 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
   are not narrowed to the moving claims: every edge and fragment writer
   would have to take the same row or advisory lock, which is a schema
   change.
+- **Belief follows**, as for `restrict-claims`: each moved claim counts what its
+  new readers may read, and a claim that stays stops counting a moved one. A
+  moved claim that shows a number its new readers may not be served is refolded
+  in the batch itself; the rest follows right after it. A moved claim also loses its VOI score, which the reversal does
+  not bring back.
 - **Left as they are**: an outsider's challenge (it is the challenger's; it
   is readable with its claim) and a fragment shared with a claim that stays.
 - **Invariants per batch**: the row census, every row's end state, and
@@ -6302,6 +6328,7 @@ migration and keep them stopped until the last one has applied**
 | 541 | The database's checks on a privatization plan count live admins of the target group (273's roster), as the API route and the dispatch check do: a membership that is stored but has lapsed is neither one of the two other admins nor an approver. Nobody gains a right. **Apply after 271 and 273.** No order against the binaries. **Precondition** (`55000`, nothing changed): `md5(prosrc)` is `b9cdfb9c07968e0da81db33cfcde0d48` for `epigraph_privatization_plan_guard` and `28e19600a25ee2c4455d846bf6eb36c2` for `epigraph_privatization_approver_guard` (081's bodies). **Afterwards** they are `1878e8a3aab5a7ea34b1908cdf43a6fb` and `de7b473aa77efb3434deeb84f3c5fd63`. No row is read or changed, and no table is locked; a stored plan is judged again only when its author, target, mode or approver changes. **Undo:** `docs/runbooks/541-undo.sql`, before `273-undo.sql` and `271-undo.sql`. |
 | 542 | A match candidate is stored without the matcher's words (the rationale, and the text digests in its notes in `features`) when one of its claims is sealed, and the candidates of claims sealed already are cleared of them. That the verifier declined or failed on a pair stays noted, and a promotion of it is refused as before. **No order against the binaries.** An older binary's seal leaves the words that were stored before it: run the migration's last UPDATE again after such a seal. **Locks:** CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `match_candidates` until the migration commits, so the matcher and the review queue's writers wait and readers do not; `lock_timeout` is 3s, so run it while no matcher or rerank run is writing. The UPDATE looks up the candidates of each sealed claim by index. **Undo:** `docs/runbooks/542-undo.sql`; it does not bring the words back. |
 | 543 | Only a writer of a paper's owner group changes the paper's title, journal or source digest (`papers_update`'s `WITH CHECK`); who may read or lock a paper is unchanged. **Install the binaries of this build before it, or together with it**: they work on either policy, and an older binary's ingest or `POST /api/v1/papers` of a public document whose paper belongs to another group is refused (42501, nothing written) once this is in, also when the paper has its title and journal; the caller sees an internal error (HTTP 500). An older binary answers a `wait: false` ingest of such a document `queued` and then writes nothing: only its server log shows it. So replace every process of an older binary, long-lived ones too (a stdio MCP server runs the old binary until its client restarts it), and submit again the ingests that were queued through one after this went in. **Precondition** (`55000`, nothing changed): the policy is 246's. It takes `papers`' exclusive lock for a catalog change only (3 s `lock_timeout`; on 55P03 run it again). A public paper owned by the world group, as every paper older than 246 is, has no writer: an import no longer fills its missing title, journal or digest, and `epigraph_correct_paper_metadata` (376) corrects the first two. No row is changed. **Undo:** `docs/runbooks/543-undo.sql`, before `246-undo.sql`. |
+| 555 | An act that gives claims new readers (publicize, share, a plan's revert, an operator's move), and the maintenance replay, ask `epigraph_unfollowed_feeders(uuid[], uuid[])` which claims feeding theirs another such act has yet to follow up, and derive what those give anew. An application session is told only of holders it writes, over sources, edges and BBAs it reads. 514's `security_events_widening_repair_read` lets bodies running as `epigraph_maintenance` read the `cascade.widening_continued` rows; no application session reads one. **Apply BEFORE the binaries of this build**: without the function a publicize, a share and a plan's revert fail (42883) and change nothing. The operator's commands and the replay look for it first and, without it, work as before 555: a claim they move may show for a while a number that counts what another act has yet to follow up. An older binary does not call it. **After 415 and 514.** An act takes longer with each claim that feeds its claims and is not followed up yet, and holds its locks meanwhile (a publicize of one claim in a debug build: 1.15 s with 200 feeding claims all followed up, 29 s with 200 still open): do not run large moves or publish acts while a big replay is pending. **Precondition** (`55000`, nothing changed): the policy is 514's. It takes `security_events`' exclusive lock for a catalog change only (3 s `lock_timeout`; on 55P03 run it again). No row is read or changed. After it, `epigraph-tenancy-backfill verify` checks the function's owner and EXECUTE. **Undo:** `docs/runbooks/555-undo.sql`, after the binaries are rolled back and before `514-undo.sql`. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
@@ -6694,6 +6721,7 @@ undo, not damage.
 | `541-undo.sql` | 541 (restores 081's two guards on `privatization_plans`) | `273-undo.sql`, `271-undo.sql` | No binary needs rolling back. Refuses over any other body. The database's own check then counts a lapsed admin again; the API route and the dispatch check do not. |
 | `542-undo.sql` | 542 (drops the trigger and its function) | — | No binary needs rolling back. Refuses over any other body. The words that 542 or a seal cleared do not come back. |
 | `543-undo.sql` | 543 (restores 246's `papers_update`) | `246-undo.sql` | No binary needs rolling back. Refuses over any other policy. |
+| `555-undo.sql` | 555 (drops `epigraph_unfollowed_feeders`, restores 514's policy) | `514-undo.sql` | Roll back every binary built with 555 first: its publicize, share and plan revert fail without the function; its operator commands and replay go on without the answer. Refuses over any other body or policy. |
 | `edge-relationship-casefold-undo.sql` | the case-fold data runbook | — | Does not undo 175, and does not need to. |
 
 Chains to keep in order:
@@ -6701,6 +6729,7 @@ Chains to keep in order:
 - **440 → 439 → 389 → 185 → 153 → 123**, with **130** (and 131 before it) also before 123.
 - **541 → 273**, and **541 → 271.**
 - **543 → 246.**
+- **555 → 514.**
 - **523 → 505 → 482 → 455 → 413** (and 456 before 455); **523 → 364**.
   Re-applying 482 alone restores its `epigraph_add_plan_claim_link` body: re-apply 505 after it, then 523.
   Re-applying 505 alone restores its own: re-apply 523 after it.

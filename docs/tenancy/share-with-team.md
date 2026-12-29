@@ -804,6 +804,10 @@ The roles:
       answers the act once a whole walk, begun after every client transaction that could still
       commit a BBA derived from an earlier value had ended, changed nothing. An act that waits for
       such a transaction is counted in `waiting` too (`docs/tenancy.md`, the replay).
+    * A claim that feeds a moved one may itself have been moved by an act whose replay is still
+      to come. The act derives what that claim gives anew as well
+      (`epigraph_unfollowed_feeders`, migration 555), so the moved claim's new readers see a
+      number that counts it as it shows now.
     * The act's answer does not mention claims downstream.
 * **Residual: raw BBA rows.** A `mass_functions` row keyed on a pinned evidence row follows the
   claim, so the team reads its masses but not the hidden evidence text. Hiding is per evidence

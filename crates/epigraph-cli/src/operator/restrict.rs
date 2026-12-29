@@ -127,6 +127,23 @@
 //! reversed restrict manifest likewise, carrying the SHA-256 of the whole
 //! manifest file. A dry run writes none.
 //!
+//! # The belief
+//!
+//! Once a batch has committed, what the claims, and those their edges feed, may
+//! count now is refolded in transactions of its own, which lock no table
+//! (`epigraph_engine::visibility_act`, "The operator commands"); a public claim
+//! stops counting a restricted one. The batch records which claims those are, so
+//! the maintenance replay does what a run cannot finish (`BELIEFS-LEFT`; with
+//! `BELIEFS-CHECK` all is refolded and only a second look is open). The
+//! reversal refolds them the other way, and claims it gives back to readers in
+//! its own transaction, where they show something those may not be served. The
+//! census does not cover these writes: they are made after it, and touch the
+//! belief columns, stored folds and divergence records only. A dry run refolds
+//! nothing else, and counts what would be (`beliefs to refold`). A
+//! stored fold, or an edge's BBA, written since on the claim's own tuple follows
+//! the claim back, as a clustering run's row does. A community's mass override
+//! stored since does not: it is no fold, so its claim is held.
+//!
 //! # What this cannot restore
 //!
 //! `claims.updated_at` (migration 001's unconditional trigger), as for a
@@ -148,6 +165,9 @@ use super::{SEED, WORLD};
 use anyhow::{anyhow, bail, Context};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
+use epigraph_engine::visibility_act::{
+    after_operator_move, before_operator_move, lock_operator_move, MovedReaders, OperatorMoved,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row};
@@ -1060,6 +1080,8 @@ struct Known {
 /// Fixed inputs to every apply batch.
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
+    /// The maintenance session's.
+    viewer: &'a Viewer,
     specs: &'a [TableSpec],
     /// Every table each batch locks (`tables::batch_lock_tables`).
     unkeyed: &'a [String],
@@ -1073,6 +1095,8 @@ struct Ctx<'a> {
 /// What one apply batch did.
 #[derive(Default, Debug)]
 pub struct BatchOutcome {
+    /// Claims whose belief follows the move once the batch has committed.
+    pub beliefs: OperatorMoved,
     pub claims_moved: usize,
     pub moved_by_table: BTreeMap<String, usize>,
     pub held: Vec<(Uuid, Hold)>,
@@ -1113,7 +1137,11 @@ async fn run_batch(
         .execute(&mut *conn)
         .await?;
     let locked = fetch_claims(conn, batch, true).await?;
+    // No claim but the batch's own is locked while it waits for the tables
+    // (`visibility_act`, "The operator commands").
+    let mut belief = lock_operator_move(conn, ctx.viewer, batch, MovedReaders::Fewer).await?;
     tables::lock_unkeyed_tables(conn, ctx.unkeyed).await?;
+    before_operator_move(conn, ctx.viewer, batch, &mut belief).await?;
     let sealed = sealed_of(conn, batch).await?;
 
     // ---- claims, re-classified under the lock ----
@@ -1506,6 +1534,9 @@ async fn run_batch(
         return Err(BatchError::Invariant(v));
     }
 
+    // ---- what the moved claims and those they feed may count now ----
+    out.beliefs = after_operator_move(conn, ctx.viewer, OPERATION, &claim_ids, &belief).await?;
+
     // ---- the audit row, in the first batch that changes anything ----
     if let Some((details, operator)) = audit {
         let mut d = details.clone();
@@ -1572,6 +1603,10 @@ async fn run_batch(
 /// The whole run's result.
 #[derive(Default, Debug)]
 pub struct RunReport {
+    /// Claims whose belief follows the batches, counted per batch.
+    pub beliefs_refolded: usize,
+    /// What of that the maintenance replay has to do.
+    pub beliefs_left: super::BeliefsLeft,
     pub requested: usize,
     pub eligible: usize,
     pub already: usize,
@@ -1632,6 +1667,7 @@ async fn evidence_endpoint_edges(conn: &mut PgConnection, claims: &[Uuid]) -> an
 #[allow(clippy::too_many_lines)]
 pub async fn run(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     opts: &Options,
     requested: &[Uuid],
     out: &mut dyn std::io::Write,
@@ -1806,6 +1842,7 @@ pub async fn run(
         "operator": opts.operator,
         "target_group_id": opts.target,
         "created_at": chrono::Utc::now().to_rfc3339(),
+        "database_time": super::reverse::database_now(conn).await?.to_rfc3339(),
         "ruling": opts.ruling,
         "reason": opts.reason,
         "claims_file_sha256": ids_sha256,
@@ -1852,6 +1889,7 @@ pub async fn run(
 
     // ---- batches ----
     let ctx = Ctx {
+        viewer,
         specs: &specs,
         unkeyed: &unkeyed,
         target: opts.target,
@@ -1884,6 +1922,7 @@ pub async fn run(
             Ok(b) => {
                 report.batches_ok += 1;
                 report.claims_moved += b.claims_moved;
+                report.beliefs_refolded += b.beliefs.to_refold;
                 for (t, n) in &b.moved_by_table {
                     *report.moved_by_table.entry(t.clone()).or_default() += n;
                 }
@@ -1904,6 +1943,10 @@ pub async fn run(
                     i + 1,
                     b.claims_moved
                 )?;
+                if opts.apply {
+                    let left = super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                    report.beliefs_left.add(left);
+                }
             }
             Err(e) => {
                 writeln!(out, "BATCH {}/{total}\tROLLED BACK\t{e}", i + 1)?;
@@ -1932,6 +1975,14 @@ pub async fn run(
     for (t, n) in &report.moved_by_table {
         writeln!(out, "  {t}: rows moved: {n}")?;
     }
+    writeln!(
+        out,
+        "  beliefs {}: {} (claims that may count other evidence than before, moved or fed by a \
+         moved one; those further downstream follow them)",
+        if opts.apply { "refolded" } else { "to refold" },
+        report.beliefs_refolded
+    )?;
+    report.beliefs_left.write(out)?;
     writeln!(out, "  manifest row records: {}", report.manifest_rows)?;
     writeln!(
         out,
@@ -1998,6 +2049,8 @@ pub struct RevOutcome {
     pub held: Vec<(Uuid, String)>,
     pub never_moved: usize,
     pub already: usize,
+    /// Claims whose belief follows the move once the batch has committed.
+    pub beliefs: OperatorMoved,
     /// Clustering rows written since the act that followed their claim.
     pub clustering_followed: usize,
     pub audit_written: bool,
@@ -2018,6 +2071,7 @@ async fn reverse_batch(
     batch: &[(Uuid, Record)],
     lock_timeout: &str,
     unenforced: &BTreeMap<String, Vec<String>>,
+    ran_after: chrono::DateTime<chrono::Utc>,
     audit: Option<(&Value, Uuid)>,
 ) -> Result<RevOutcome, BatchError> {
     let mut out = RevOutcome::default();
@@ -2027,7 +2081,11 @@ async fn reverse_batch(
         .await?;
     let ids: Vec<Uuid> = batch.iter().map(|(id, _)| *id).collect();
     let locked = fetch_claims(conn, &ids, true).await?;
+    // As in the apply: no other claim is locked while it waits for the tables.
+    let mut belief =
+        lock_operator_move(conn, viewer, &ids, MovedReaders::Restored(ran_after)).await?;
     tables::lock_unkeyed_tables(conn, unkeyed).await?;
+    before_operator_move(conn, viewer, &ids, &mut belief).await?;
     let sealed = sealed_of(conn, &ids).await?;
     let now: BTreeMap<Uuid, &ClaimRow> = locked.iter().map(|c| (c.id, c)).collect();
     let prior_claims: BTreeMap<Uuid, &Record> = res.claims.iter().map(|(i, r)| (*i, r)).collect();
@@ -2104,19 +2162,25 @@ async fn reverse_batch(
     // A declared edge goes back by its declaration (see `declared`).
     let decl = declared::Restore::read(conn, attached.keys(), |k| res.prior_of(k).cloned()).await?;
     // A clustering row written since stands on its claim's tuple and goes back
-    // with it (`tables::CLUSTERING_TABLES`).
+    // with it (`tables::CLUSTERING_TABLES`), and so does a row a belief recompute
+    // wrote anew, which is refolded below.
+    // A community may have set its masses on a recorded row since.
+    let recorded = |k: &RowKey| res.rows.contains_key(k);
+    let belief_rows = tables::belief_rows(conn, &attached, recorded, ran_after).await?;
     let follows = |k: &RowKey, a: &Attached| {
         !res.rows.contains_key(k)
-            && now
-                .get(&a.claim)
-                .is_some_and(|c| tables::follows_its_claim(a, (c.owner, &c.visibility)))
+            && now.get(&a.claim).is_some_and(|c| {
+                let claim = (c.owner, c.visibility.as_str());
+                tables::follows_its_claim(a, claim)
+                    || (belief_rows.refolded.contains(k) && tables::stands_with_its_claim(a, claim))
+            })
     };
     let mut drift: BTreeMap<Uuid, String> = BTreeMap::new();
     for (k, a) in &attached {
         let cur = RowState::of(a);
         let why = match res.rows.get(k) {
             Some(_) if decl.contains(k) => decl.refusal(k),
-            Some(prior) => {
+            Some(prior) => belief_rows.set_since(k).or_else(|| {
                 let p = RowState::of_record(prior);
                 let q = res.row_posts.get(k).map(RowState::of_record);
                 (cur != p && q.as_ref() != Some(&cur)).then(|| {
@@ -2129,12 +2193,14 @@ async fn reverse_batch(
                             .map_or_else(|| "unchanged".to_string(), ToString::to_string)
                     )
                 })
-            }
+            }),
             None if follows(k, a) => None,
             None if a.tenancy.visibility != "public" => Some(format!(
                 "{} {} is {cur} and was written after the restriction; restoring the claim would \
-                 copy public visibility onto it, so not reversing",
-                k.0, k.1
+                 copy public visibility onto it, so not reversing{}",
+                k.0,
+                k.1,
+                belief_rows.note(k)
             )),
             None => None,
         };
@@ -2401,7 +2467,7 @@ async fn reverse_batch(
                 if a.tenancy.visibility != "public" && r.visibility == "public" {
                     expect_gained.insert(k.clone());
                 }
-                out.clustering_followed += 1;
+                out.clustering_followed += usize::from(tables::is_clustering_table(&k.0));
             }
             continue;
         };
@@ -2518,6 +2584,7 @@ async fn reverse_batch(
     if !v.is_empty() {
         return Err(BatchError::Invariant(v));
     }
+    out.beliefs = after_operator_move(conn, viewer, "reown-reverse", &claim_ids, &belief).await?;
     if let Some((details, operator)) = audit {
         let mut d = details.clone();
         d["first_batch"] = json!({"claims_restored": claims_updated});
@@ -2557,6 +2624,7 @@ pub async fn reverse_manifest(
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<bool> {
     let res = super::reverse::resolve(m, specs)?;
+    let ran_after = super::reverse::database_time(m, path)?;
     let operator: Uuid = m
         .header
         .get("operator")
@@ -2620,6 +2688,7 @@ pub async fn reverse_manifest(
             batch,
             &opts.lock_timeout,
             &unenforced,
+            ran_after,
             audit,
         )
         .await;
@@ -2638,6 +2707,10 @@ pub async fn reverse_manifest(
                     o.claims_restored,
                     o.edges_deferred
                 )?;
+                if opts.apply {
+                    let left = super::follow_beliefs(conn, viewer, o.beliefs, out).await?;
+                    report.beliefs_left.add(left);
+                }
                 audited |= o.audit_written;
                 report.claims_restored += o.claims_restored;
                 for (t, k) in o.rows_restored {
@@ -2647,6 +2720,7 @@ pub async fn reverse_manifest(
                 report.never_moved += o.never_moved;
                 report.already += o.already;
                 report.clustering_followed += o.clustering_followed;
+                report.beliefs_refolded += o.beliefs.to_refold;
                 for e in &o.settled_ids {
                     still_deferred.remove(e);
                 }

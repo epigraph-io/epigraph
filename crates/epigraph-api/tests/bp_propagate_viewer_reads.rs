@@ -634,3 +634,51 @@ async fn a_retired_alternative_link_no_longer_moves_the_computed_belief(pool: Pg
         "retired and absent links compute alike: {retired} vs {gone}"
     );
 }
+
+/// What a rival out of force does to a belief, in numbers worked by hand.
+///
+/// `v` has no evidence of its own; `s1` and `s2` each hold 0.8 for true and
+/// support it through a factor of strength 0.8, so each sends `v` the mass
+/// 0.8 * 0.8 = 0.64. One round, at the damping of 0.5, keeps half of what
+/// arrives:
+///
+/// * two independent supporters: 1 - 0.36 * 0.36 = 0.8704, half is 0.4352,
+///   BetP = 0.4352 + 0.5648 / 2 = 0.7176;
+/// * two rivals, of which the stronger one counts: 0.64, half is 0.32,
+///   BetP = 0.32 + 0.68 / 2 = 0.66.
+///
+/// `s1` and `s2` are rivals only through `m`, so they stop being rivals when
+/// `m` is retired, whatever else still names `m`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_claim_no_longer_makes_two_supporters_rivals(pool: PgPool) {
+    let (member, _) = seed_agent_with_group(&pool, "e11-rival").await;
+    let frame = binary_frame(&pool).await;
+    let v = seed_public_claim(&pool, member, "e11 rival target").await;
+    let s1 = seed_public_claim(&pool, member, "e11 rival supporter 1").await;
+    let s2 = seed_public_claim(&pool, member, "e11 rival supporter 2").await;
+    let m = seed_public_claim(&pool, member, "e11 rival middle").await;
+    for s in [s1, s2] {
+        bba(&pool, s, frame, member, 0.8).await;
+        factor(&pool, v, s).await;
+        alternative_of(&pool, s, m).await;
+    }
+    let state = bypass_state(&pool, false).await;
+    let body = json!({"claim_ids": [v], "max_hops": 1, "mode": "cdst", "max_iterations": 1});
+
+    let rivals = betps(&run(&pool, &state, member, body.clone()).await)[&v];
+    assert!(
+        (rivals - 0.66).abs() < 1e-9,
+        "two rivals count once: {rivals}"
+    );
+
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(m)
+        .execute(&pool)
+        .await
+        .expect("retire the middle claim");
+    let independent = betps(&run(&pool, &state, member, body).await)[&v];
+    assert!(
+        (independent - 0.7176).abs() < 1e-9,
+        "with the claim between them retired, both count: {independent}"
+    );
+}

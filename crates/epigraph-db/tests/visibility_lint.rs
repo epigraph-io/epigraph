@@ -797,6 +797,29 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "admin_cascade.rs",
+        "record_operator_move",
+        "INSERT INTO `security_events` through `record`, twice: that one batch of an operator \
+         command moved claims, naming the command and no claim, and the claims whose belief is \
+         to follow, with the `truth_value` of those that show it, in a row only the maintenance \
+         connection reads (migration 514). Maintenance connection only.",
+    ),
+    (
+        "admin_cascade.rs",
+        "unfollowed_feeders",
+        "READ of `mass_functions`, `edges`, `security_events` and `privatization_audit`: which of \
+         the edges into the given claims come from a claim whose refold after a widening act is \
+         still to come. Maintenance connection only (the operator CLI and the replay), to derive \
+         those edges' masses anew; it returns pairs of claim ids and no content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "unfollowed_feeders_if_defined",
+        "READ of the catalog (is migration 555's function there), then `unfollowed_feeders` \
+         above; empty without the function. Maintenance connection only (the operator CLI and \
+         the replay).",
+    ),
+    (
         "run.rs",
         "create_conn",
         "WRITE: one `experiments` INSERT and its `provenance_log` row on the caller's stamped \
@@ -1789,10 +1812,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "same_tenancy_duplicate",
         "READ inside an evidence write's own transaction (migration 171, backlog 12b68201): the \
          owner and visibility of the row the caller just wrote, an advisory lock, then whether \
-         another row with the same digest, claim, owner AND visibility exists. Private, and the \
-         match is restricted to the tenancy of the row the caller was allowed to write, so it \
-         can only find a row the caller could read; a viewer predicate would add nothing and \
-         must not widen the match. Returns one boolean.",
+         another row with the same digest, claim, owner AND visibility exists, or, for a public \
+         row, a public one the same person filed under another owner. Private, and the match \
+         is restricted to the tenancy of the row the caller was allowed to write and to public \
+         rows, so it can only find a row the caller could read; a viewer predicate would add \
+         nothing and must not widen the match. Returns one boolean.",
     ),
     (
         "group_key_epoch.rs",
@@ -5152,6 +5176,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          reaches a response. `submit_evidence` folds each community's belief from these ids, \
          and reads the BBAs themselves through its viewer.",
     ),
+    (
+        "community.rs",
+        "lock_members",
+        "The member perspectives of the communities named, locked for the caller's transaction: \
+         the two statements `lock_communities_of_perspective` (above) runs, over `groups` and \
+         `community_members`, ids only, none returned to a client. `epigraph_engine::\
+         scoped_belief` folds a stored community belief from them, after \
+         `CommunityRepository::get_by_id` has gated the community on the caller's viewer, and \
+         reads the BBAs through that viewer.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -5691,8 +5725,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "admin_cascade.rs",
         "unchanged_while_held",
         "READ of `claims` and `privatization_audit`: which of the given claims, those of one \
-         plan's revert, have a cached belief folded before the plan moved them. Maintenance \
-         connection only (the revert job and the replay); it returns ids the caller passed in.",
+         plan's revert or of an operator's reversal, have a cached belief folded before they were \
+         moved. Maintenance connection only (the revert job, the replay and the operator CLI); it \
+         returns ids the caller passed in.",
     ),
     (
         "admin_cascade.rs",
@@ -5704,9 +5739,23 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "showing_their_cache",
+        "READ of `claims`: which of the given claims show their cached belief as `truth_value`, \
+         with that value. Maintenance connection only (the operator CLI and the replay); it \
+         returns ids the caller passed in.",
+    ),
+    (
+        "admin_cascade.rs",
+        "is_operator_move",
+        "READ of `security_events`: whether one row records a batch of an operator command, for \
+         the replay of it. Maintenance connection only, like `pending_replays`; one boolean.",
+    ),
+    (
+        "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
-         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`. \
+         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`; \
+         for one of an operator command, from the progress row written with it. \
          Maintenance connection only, like `pending_replays`; no tenant content.",
     ),
     (
@@ -5900,17 +5949,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          live admin evicts, never the last admin) runs under the roster lock inside the definer, \
          and `community_members` carries no RLS and no tenancy columns to filter. Pinned as \
          `epigraph_app` by `community_membership_integrity.rs`.",
-    ),
-    (
-        "community.rs",
-        "member_perspective_ids",
-        "ONE statement, `SELECT perspective_id FROM community_members WHERE community_id = $1`. \
-         `community_members` carries no RLS and no tenancy columns to filter (see `remove_member` \
-         above), and the ids returned are keys only: the one claim-data read they feed, \
-         `MassFunctionRepository::get_for_claim_frame_perspectives`, takes the viewer and \
-         splices it. Generic so a widening act (`epigraph_engine::scoped_belief`, backlog \
-         4d8df0cf) reads the members on its own stamped transaction, after \
-         `CommunityRepository::get_by_id` has gated the community on the caller's viewer.",
     ),
     (
         "recall_event.rs",
@@ -6860,6 +6898,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          learns whether it has a decomposition it cannot see, the same bit \
          `compound_write_guard` already discloses for a readable claim and migration 193 \
          accepts.",
+    ),
+    (
+        "claim_role.rs",
+        "compounds_among_by_definer",
+        "READ of ids the caller passed in: `is_compound_by_definer` for each of several claims. \
+         Its one caller is a batch of an operator command, on the maintenance connection.",
     ),
     // Backlog 30c84267: the experiment-loop and method-catalog handlers run
     // every statement on the caller's stamped transaction or read, so the repo

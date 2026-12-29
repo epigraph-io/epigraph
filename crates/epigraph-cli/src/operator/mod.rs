@@ -552,6 +552,105 @@ pub async fn refuse_non_maintenance(conn: &mut PgConnection) -> anyhow::Result<S
     Ok(user)
 }
 
+/// What the follow-ups of a run's batches left to the maintenance replay.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct BeliefsLeft {
+    /// Claims to go on from: some beliefs downstream of them are not refolded.
+    pub claims: usize,
+    /// Batches of which every belief is refolded, and that the replay looks at once
+    /// more because clients were writing meanwhile.
+    pub second_looks: usize,
+}
+
+impl BeliefsLeft {
+    fn add(&mut self, more: Self) {
+        self.claims += more.claims;
+        self.second_looks += more.second_looks;
+    }
+
+    /// The lines of a run's `RESULT`, if anything was left.
+    fn write(self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        if self.claims > 0 {
+            let n = self.claims;
+            writeln!(
+                out,
+                "  beliefs left to the maintenance replay: {n} claim(s) to go on from"
+            )?;
+        }
+        if self.second_looks > 0 {
+            writeln!(
+                out,
+                "  beliefs refolded, second look by the maintenance replay open: {} batch(es)",
+                self.second_looks
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Refold what a batch of `restrict-claims`, `regroup-claims` or their reversal
+/// left to refold (`epigraph_engine::admin_cascade::follow_operator_move`). Call
+/// it once the batch has committed. A `BELIEFS` line follows each part. What cannot
+/// be finished now is the maintenance replay's: `BELIEFS-LEFT` says that claims are
+/// left, `BELIEFS-CHECK` that all are refolded and only a second look is open. The
+/// run goes on.
+///
+/// # Errors
+/// The output cannot be written, or what is left cannot be read.
+async fn follow_beliefs(
+    conn: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    batch: epigraph_engine::visibility_act::OperatorMoved,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<BeliefsLeft> {
+    use epigraph_engine::admin_cascade::{follow_operator_move, CascadeState};
+    let mut left = BeliefsLeft::default();
+    let Some(event) = batch.event else {
+        return Ok(left);
+    };
+    writeln!(
+        out,
+        "BELIEFS\t{event}\trefolding what {} claim(s) of the batch feed",
+        batch.to_refold
+    )?;
+    let mut written = Ok(());
+    let done = follow_operator_move(conn, viewer, event, |so_far, more| {
+        if written.is_ok() {
+            written = writeln!(
+                out,
+                "BELIEFS\t{event}\t{} refolded, {more} claim(s) to go on from",
+                so_far.recomputed.len()
+            );
+        }
+    })
+    .await;
+    written?;
+    if done.status == CascadeState::Applied {
+        return Ok(left);
+    }
+    let why = done.reason.as_deref().unwrap_or("no reason given");
+    let progress = epigraph_db::repos::admin_cascade::widening_progress(&mut *conn, event).await?;
+    if progress.as_ref().is_some_and(|p| p.round > 0) {
+        left.second_looks = 1;
+        writeln!(
+            out,
+            "BELIEFS-CHECK\t{event}\tall refolded; the maintenance replay looks once more: {why}"
+        )?;
+        return Ok(left);
+    }
+    // Before the first part has committed, the batch's own claims are.
+    left.claims = progress.map_or(0, |p| p.next.len());
+    if left.claims == 0 {
+        left.claims = batch.to_refold.max(1);
+    }
+    writeln!(
+        out,
+        "BELIEFS-LEFT\t{event}\t{} claim(s) to go on from, to the maintenance replay: {why}",
+        left.claims
+    )?;
+    Ok(left)
+}
+
 /// One UUID per line; blank lines and `#` comments ignored; duplicates dropped
 /// with order kept.
 ///

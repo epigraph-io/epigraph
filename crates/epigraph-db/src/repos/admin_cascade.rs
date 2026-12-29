@@ -28,6 +28,8 @@
 //!   work; it answers nothing, and the next replay goes on from it.
 //! * [`EVENT_PLAN_REVERTED`]: a batch of a privatization plan's revert moved
 //!   claims; the replay follows it up as it does a publicize or a share.
+//! * [`EVENT_OPERATOR_MOVED`]: a batch of an operator's `restrict-claims`,
+//!   `regroup-claims` or `reown-reverse` moved claims; followed up likewise.
 //! * [`EVENT_RETIRED`]: an operator retired a pending cascade that will not
 //!   replay ([`retire_pending`]), or the maintenance connection closed one that
 //!   can never apply (outcome `obsolete`); it answers the pending rows like an
@@ -106,6 +108,32 @@ pub const EVENT_CONTINUED: &str = "cascade.widening_continued";
 /// `item.revert` records of the same transaction.
 pub const EVENT_PLAN_REVERTED: &str = "cascade.plan_reverted";
 
+/// `security_events.event_type` of one batch of an operator command that moved
+/// claims to other readers ([`record_operator_move`]): a widening act for the
+/// replay ([`unwalked_widening_acts`]). Written in the batch's transaction, on
+/// the maintenance connection only. It names the command and no claim, since an
+/// instance admin reads these rows. The claims whose belief is to be refolded
+/// are in an [`EVENT_CONTINUED`] row of the same transaction, which only the
+/// maintenance connection reads: the command and the replay start from them,
+/// and [`widening_act`] reads them there.
+pub const EVENT_OPERATOR_MOVED: &str = "cascade.operator_moved";
+
+/// Since when claims have been away from the readers a reversal gives them back
+/// to ([`unchanged_while_held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldSince {
+    /// Since this privatization plan moved each of them.
+    Plan(Uuid),
+    /// Since this moment, before which no command had moved any of them.
+    Moment(chrono::DateTime<chrono::Utc>),
+}
+
+impl From<Uuid> for HeldSince {
+    fn from(plan_id: Uuid) -> Self {
+        Self::Plan(plan_id)
+    }
+}
+
 /// The plan whose revert the row `event_id` records ([`EVENT_PLAN_REVERTED`]);
 /// `None` for any other event. Maintenance connection only.
 ///
@@ -125,10 +153,11 @@ pub async fn reverted_plan<'e, E: sqlx::PgExecutor<'e>>(
     .await?)
 }
 
-/// Which of `claims`, given back or being given back by `plan_id`, carry the
-/// cached belief they had when the plan took them: its fold time
-/// (`claims.belief_folded_at`, migration 415) is before the plan's own move of
-/// the claim began, and the fold time moves with every changed value.
+/// Which of `claims`, given back or being given back to the readers they were
+/// taken from (`held`: a plan's id, or a moment), carry the cached belief they
+/// had then: its fold time (`claims.belief_folded_at`, migration 415) is before
+/// the plan's own move of the claim began, or before that moment, and the fold
+/// time moves with every changed value.
 ///
 /// A value a further input can leave as it is while the mass on the empty set
 /// changes (nothing left on ignorance, a certain interval included) proves
@@ -139,23 +168,30 @@ pub async fn reverted_plan<'e, E: sqlx::PgExecutor<'e>>(
 /// `DbError::QueryFailed` on a failed query.
 pub async fn unchanged_while_held<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
-    plan_id: Uuid,
+    held: impl Into<HeldSince>,
     claims: &[Uuid],
 ) -> Result<Vec<Uuid>, DbError> {
+    let (plan_id, moment) = match held.into() {
+        HeldSince::Plan(id) => (Some(id), None),
+        HeldSince::Moment(at) => (None, Some(at)),
+    };
     // belief-profile: allow-literal (rounding tolerance for no mass on ignorance)
     Ok(sqlx::query_scalar(
         "SELECT c.id FROM claims c \
           WHERE c.id = ANY($2) \
             AND c.pignistic_prob IS NOT NULL \
             AND c.plausibility - c.belief > 1e-9 \
-            AND c.belief_folded_at < (SELECT min(a.created_at) FROM privatization_audit a \
-                                       WHERE a.plan_id = $1 AND a.entity_id = c.id \
-                                         AND a.kind = 'claim' \
-                                         AND a.action IN ('item.apply', 'item.reassign')) \
+            AND c.belief_folded_at < CASE WHEN $1::uuid IS NULL THEN $3::timestamptz \
+                                     ELSE (SELECT min(a.created_at) FROM privatization_audit a \
+                                            WHERE a.plan_id = $1 AND a.entity_id = c.id \
+                                              AND a.kind = 'claim' \
+                                              AND a.action IN ('item.apply', 'item.reassign')) \
+                                     END \
           ORDER BY 1",
     )
     .bind(plan_id)
     .bind(claims)
+    .bind(moment)
     .fetch_all(executor)
     .await?)
 }
@@ -199,6 +235,87 @@ pub async fn record_plan_revert<'e, E: sqlx::PgExecutor<'e>>(
 ) -> Result<Uuid, DbError> {
     let details = serde_json::json!({ "plan_id": plan_id });
     record(executor, EVENT_PLAN_REVERTED, None, true, &details).await
+}
+
+/// Record that the caller's transaction, a batch of the operator command
+/// `command`, moved claims ([`EVENT_OPERATOR_MOVED`]), and what follows it in
+/// later ones: the belief of `refold`, and the stored folds of `rescope`, whose
+/// cache stays. Which of `refold` show their cache as `truth_value` now is
+/// recorded with them, so call it before anything else changes either.
+/// Maintenance connection only. Returns the row's id.
+///
+/// # Errors
+/// `DbError::QueryFailed` if a query is refused or fails.
+pub async fn record_operator_move(
+    conn: &mut sqlx::PgConnection,
+    command: &str,
+    refold: &[Uuid],
+    rescope: &[Uuid],
+) -> Result<Uuid, DbError> {
+    let details = serde_json::json!({ "command": command });
+    let id = record(&mut *conn, EVENT_OPERATOR_MOVED, None, true, &details).await?;
+    let progress = WideningProgress {
+        next: refold.to_vec(),
+        refold: refold.to_vec(),
+        rescope: rescope.to_vec(),
+        shown: showing_their_cache(&mut *conn, refold, &[]).await?,
+        ..WideningProgress::default()
+    };
+    let details = serde_json::json!({
+        "cause": "widening",
+        "trigger": { "subject_id": id },
+        "progress": progress,
+    });
+    record(&mut *conn, EVENT_CONTINUED, None, true, &details).await?;
+    Ok(id)
+}
+
+/// Whether the row `event_id` records a batch of an operator command
+/// ([`EVENT_OPERATOR_MOVED`]). Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn is_operator_move<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    event_id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM security_events e \
+                         WHERE e.id = $1 AND e.success AND e.event_type = $2)",
+    )
+    .bind(event_id)
+    .bind(EVENT_OPERATOR_MOVED)
+    .fetch_one(executor)
+    .await?)
+}
+
+/// Which of `among` show their cached belief as `truth_value`, with that value.
+/// One of `recorded` counts too while its `truth_value` is the recorded one: its
+/// cache was written since, and nobody has set another truth. Maintenance
+/// connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn showing_their_cache<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    among: &[Uuid],
+    recorded: &[(Uuid, f64)],
+) -> Result<Vec<(Uuid, f64)>, DbError> {
+    let (ids, truths): (Vec<Uuid>, Vec<f64>) = recorded.iter().copied().unzip();
+    // belief-profile: allow-literal (rounding tolerance when comparing a copy)
+    Ok(sqlx::query_as(
+        "SELECT c.id, c.truth_value FROM claims c \
+           LEFT JOIN unnest($2::uuid[], $3::float8[]) AS r(id, truth) ON r.id = c.id \
+          WHERE c.id = ANY($1) \
+            AND (abs(c.truth_value - c.pignistic_prob) <= 1e-9 \
+                 OR abs(c.truth_value - r.truth) <= 1e-9) \
+          ORDER BY 1",
+    )
+    .bind(among)
+    .bind(ids)
+    .bind(truths)
+    .fetch_all(executor)
+    .await?)
 }
 
 /// Record a deferred cascade on the CALLER's session, through 117's
@@ -495,7 +612,7 @@ fn unwalked_from() -> String {
     format!(
         "FROM security_events e \
           WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team', \
-                                 '{EVENT_PLAN_REVERTED}') \
+                                 '{EVENT_PLAN_REVERTED}', '{EVENT_OPERATOR_MOVED}') \
             AND e.success \
             AND e.created_at >= '{WIDENING_ACTS_FROM}'::timestamptz \
             AND NOT EXISTS (SELECT 1 FROM security_events a \
@@ -507,7 +624,7 @@ fn unwalked_from() -> String {
 }
 
 /// The audit rows of the widening acts (publicize, share with a team, a batch
-/// of a plan's revert) that no cascade of cause `widening` has answered or
+/// of a plan's revert, a batch of an operator's move) that no cascade of cause `widening` has answered or
 /// failed yet, `(id, agent)`, from [`WIDENING_ACTS_FROM`] on: those with the
 /// fewest passes behind them
 /// ([`EVENT_CONTINUED`]) first, then oldest first, so a long repair holds no
@@ -540,8 +657,8 @@ pub async fn unwalked_widening_acts<'e, E: sqlx::PgExecutor<'e>>(
         .await?)
 }
 
-/// The claims widening act `event_id` moved, sorted, and when it ran; `None`
-/// when no such row exists. Maintenance connection only.
+/// The claims widening act `event_id` moved (of an operator's batch: those whose
+/// belief follows it), sorted, and when it ran; `None` when no such row exists. Maintenance connection only.
 ///
 /// # Errors
 /// `DbError::QueryFailed` on a failed query.
@@ -557,6 +674,14 @@ pub async fn widening_act<'e, E: sqlx::PgExecutor<'e>>(
                               AND a.kind = 'claim' AND a.action = 'item.revert' \
                               AND a.created_at = e.created_at \
                             ORDER BY 1) \
+                     WHEN e.event_type = $3 THEN \
+                     ARRAY(SELECT DISTINCT n.id::uuid \
+                             FROM security_events p, \
+                                  jsonb_array_elements_text(p.details->'progress'->'next') AS n(id) \
+                            WHERE p.event_type = $4 \
+                              AND p.details->'trigger'->>'subject_id' = e.id::text \
+                              AND p.details->'progress'->>'pass' = '0' \
+                            ORDER BY 1) \
                 ELSE ARRAY(SELECT DISTINCT c.id::uuid \
                              FROM jsonb_array_elements_text( \
                                   CASE WHEN jsonb_typeof(e.details->'claim_ids') = 'array' \
@@ -565,17 +690,19 @@ pub async fn widening_act<'e, E: sqlx::PgExecutor<'e>>(
                 e.created_at \
            FROM security_events e \
           WHERE e.id = $1 AND e.success \
-            AND e.event_type IN ('claim.publicized', 'claim.shared_with_team', $2)",
+            AND e.event_type IN ('claim.publicized', 'claim.shared_with_team', $2, $3)",
     )
     .bind(event_id)
     .bind(EVENT_PLAN_REVERTED)
+    .bind(EVENT_OPERATOR_MOVED)
+    .bind(EVENT_CONTINUED)
     .fetch_optional(executor)
     .await?)
 }
 
 /// How far the repair of a widening act has come: the part of an
 /// [`EVENT_CONTINUED`] row's `details` the next pass reads.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct WideningProgress {
     /// The passes so far.
@@ -597,6 +724,13 @@ pub struct WideningProgress {
     pub writers: Option<Vec<i64>>,
     /// Whether the next pass waits until `writers` have ended.
     pub waiting: bool,
+    /// An operator's batch only ([`record_operator_move`]), what is left of it:
+    /// the claims of `next` to refold before their edges are derived anew.
+    pub refold: Vec<Uuid>,
+    /// Claims whose stored folds are to be written anew, and nothing else.
+    pub rescope: Vec<Uuid>,
+    /// Those of `refold` that showed their cache as `truth_value`, with it.
+    pub shown: Vec<(Uuid, f64)>,
 }
 
 /// What the latest [`EVENT_CONTINUED`] row of widening act `event_id` holds;
@@ -623,6 +757,63 @@ pub async fn widening_progress<'e, E: sqlx::PgExecutor<'e>>(
         .map_err(|e| DbError::InvalidData {
             reason: format!("the progress of widening act {event_id} is unreadable: {e}"),
         })
+}
+
+/// The claims that give one of `holders` a BBA over an edge while a widening act
+/// has yet to derive that edge anew, as `(source, holder)`: the BBA is of the
+/// value the source had for other readers. `except` are sources to leave out.
+/// An act has claims to follow until its repair is recorded as applied, also
+/// where it failed or was retired: those it moved and those a record of its
+/// progress names, which an operator's batch begins with. A claim a plan's revert
+/// gave back as the plan had taken it ([`unchanged_while_held`]) is none of them.
+/// A walk that is only to be repeated counts too, since a client may have
+/// committed a BBA of the earlier value meanwhile.
+///
+/// The rule is the database's (`epigraph_unfollowed_feeders`, migration 555). The
+/// maintenance connection gets every pair; a caller's own session those of the
+/// holders it writes, over sources and edges it reads.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unfollowed_feeders(
+    conn: &mut sqlx::PgConnection,
+    holders: &[Uuid],
+    except: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT source_id, holder_id FROM public.epigraph_unfollowed_feeders($1, $2) ORDER BY 1, 2",
+    )
+    .bind(holders)
+    .bind(except)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// [`unfollowed_feeders`] for an operator's batch and the maintenance replay;
+/// empty on a database without migration 555, where they do what they did before
+/// it: the act that moved such a source derives its edges anew when it is
+/// followed up. An act of a caller's own session asks [`unfollowed_feeders`],
+/// and fails there.
+///
+/// `to_regprocedure` names the function to a login that may not execute it too:
+/// such a login fails here, and does not pass for a database without 555.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unfollowed_feeders_if_defined(
+    conn: &mut sqlx::PgConnection,
+    holders: &[Uuid],
+    except: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+    let defined: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('public.epigraph_unfollowed_feeders(uuid[], uuid[])') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !defined {
+        return Ok(Vec::new());
+    }
+    unfollowed_feeders(conn, holders, except).await
 }
 
 /// `opn AS (...)`: the open client transactions that can have written a claim or

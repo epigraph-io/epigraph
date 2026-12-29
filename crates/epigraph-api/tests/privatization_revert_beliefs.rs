@@ -1335,3 +1335,152 @@ async fn no_application_session_reads_the_claims_a_repair_names(pool: PgPool) {
         "CALIBRATION: the policy is what keeps the records"
     );
 }
+
+/// `n` more claims like `first`, each fed by the source of `edge`, copied in SQL.
+async fn copy_fed(pool: &PgPool, first: Uuid, edge: Uuid, n: i32) -> Vec<Uuid> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "CREATE TEMP TABLE fanout AS SELECT gen_random_uuid() AS c, gen_random_uuid() AS e \
+           FROM generate_series(1, $1)",
+    )
+    .bind(n)
+    .execute(&mut *tx)
+    .await
+    .expect("fanout");
+    for (table, over, on, key) in [
+        (
+            "claims",
+            "jsonb_build_object('id', f.c, 'content', 'fed ' || f.c, \
+                                'content_hash', sha256(f.c::text::bytea))",
+            "t.id = $1",
+            first,
+        ),
+        (
+            "edges",
+            "jsonb_build_object('id', f.e, 'target_id', f.c)",
+            "t.id = $1",
+            edge,
+        ),
+        (
+            "mass_functions",
+            "jsonb_build_object('id', gen_random_uuid(), 'claim_id', f.c, 'slot_id', f.e)",
+            "t.slot_id = $1 AND t.slot_kind = 'edge'",
+            edge,
+        ),
+    ] {
+        let cols: Vec<String> = sqlx::query_scalar(
+            "SELECT quote_ident(attname) FROM pg_attribute \
+              WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped \
+                AND attgenerated = '' AND attidentity <> 'a' ORDER BY attnum",
+        )
+        .bind(table)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("columns");
+        sqlx::query(&format!(
+            "INSERT INTO {table} ({}) SELECT r.{} FROM {table} t, fanout f, \
+             LATERAL jsonb_populate_record(NULL::{table}, to_jsonb(t) || {over}) r WHERE {on}",
+            cols.join(","),
+            cols.join(",r.")
+        ))
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .expect(table);
+    }
+    let ids = sqlx::query_scalar("SELECT c FROM fanout")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("the copies");
+    sqlx::query("DROP TABLE fanout")
+        .execute(&mut *tx)
+        .await
+        .expect("drop");
+    tx.commit().await.expect("commit");
+    ids
+}
+
+/// `x` supports `y` and more claims than one batch of a revert repairs. A plan
+/// holds each of the two, and `x` gets evidence meanwhile that stays with the
+/// target group. `x` comes back first, and `y` is one of the claims left to the
+/// replay. When `y` comes back too, its readers must see it count what they may
+/// read of `x`: 1 - 0.4 * (1 - 0.56 * 0.6) / 2 = 0.8672, not the 0.9075 it showed
+/// the target group with all of `x` (0.96).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_does_not_count_what_an_earlier_one_has_yet_to_follow(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let fed_by = |x: f64| 1.0 - 0.4 * (1.0 - 0.56 * x) / 2.0;
+
+    let x = claim(&pool, agent, "feeds").await;
+    let first = claim(&pool, agent, "fed").await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(x)
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("supports");
+    let (_scoped, bypass) = viewer_fixture::bypass(&pool).await;
+    let wire = |edge, fed| {
+        let (pool, bypass) = (&pool, &bypass);
+        async move {
+            let mut conn = pool.acquire().await.expect("acquire");
+            let wired =
+                auto_wire_ds_for_edge(&mut conn, bypass, edge, agent, x, fed, "supports").await;
+            assert_eq!(wired.expect("wire"), EdgeFactorOutcome::Wired, "PREMISE");
+        }
+    };
+    wire(edge, first).await;
+    // A batch takes the claims downstream in id order, up to its limit.
+    let mut fed = copy_fed(
+        &pool,
+        first,
+        edge,
+        epigraph_engine::retraction_cascade::MAX_ACT_DOWNSTREAM as i32 + 1,
+    )
+    .await;
+    fed.sort();
+    let y = *fed.last().expect("a claim");
+    evidence(&pool, y, agent, "0", 0.6, false).await;
+
+    // `y` is held first, so that its revert gives the edge back to everyone.
+    let of_y = hold(&pool, &world, &scoped, &[y]).await;
+    let of_x = hold(&pool, &world, &scoped, &[x]).await;
+    evidence(&pool, x, agent, "0", 0.9, true).await;
+    refold(&pool, x).await;
+    let to_y: Uuid = sqlx::query_scalar("SELECT id FROM edges WHERE target_id = $1")
+        .bind(y)
+        .fetch_one(&pool)
+        .await
+        .expect("the edge from `x`");
+    wire(to_y, y).await;
+    refold(&pool, y).await;
+    let held = numbers(&pool, y).await;
+    assert!(
+        close(held.0.expect("BetP"), fed_by(0.96)),
+        "PREMISE: {held:?}"
+    );
+
+    revert(&pool, &world, &scoped, of_x, &[x], 100).await;
+    let shown = numbers(&pool, x).await;
+    assert!(close(shown.0.expect("BetP"), 0.8), "PREMISE: {shown:?}");
+    let left = numbers(&pool, y).await;
+    assert!(same(&left, &held), "PREMISE: not repaired yet: {left:?}");
+
+    revert(&pool, &world, &scoped, of_y, &[y], 100).await;
+    for when in ["at once", "after the replay"] {
+        if when != "at once" {
+            replay(&pool).await;
+        }
+        let n = numbers(&pool, y).await;
+        assert!(
+            close(n.0.expect("BetP"), fed_by(0.6)) && close(n.3, fed_by(0.6)),
+            "{when}: expected {}, got {n:?}",
+            fed_by(0.6)
+        );
+    }
+}
