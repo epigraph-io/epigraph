@@ -626,7 +626,7 @@ impl CandidateStateRepository {
 
     /// One page of the review queue: candidate claims and edges the viewer
     /// can read, oldest first, at most `limit`, after `after`; one kind only
-    /// when `kind` names it.
+    /// when `kind` names it. An edge retired while it waited is not listed.
     ///
     /// Each arm carries the keyset, the order and the limit itself, and names
     /// the state as a literal, so a partial index `(created_at, id) WHERE
@@ -665,6 +665,7 @@ impl CandidateStateRepository {
                              NULL::uuid, e.owner_group_id, e.created_at \
                         FROM edges e \
                        WHERE e.candidate_state = 'candidate' \
+                         AND {in_force} \
                          AND ($4::text IS NULL OR $4 = 'edge') \
                          AND (e.created_at, e.id) > \
                              (COALESCE($2::timestamptz, '-infinity'::timestamptz), \
@@ -672,7 +673,8 @@ impl CandidateStateRepository {
                              /* {{EDGE_VISIBILITY:e}} */ \
                        ORDER BY e.created_at, e.id LIMIT $1)) q \
               ORDER BY q.created_at, q.id \
-              LIMIT $1"
+              LIMIT $1",
+                in_force = crate::repos::edge::EDGE_IN_FORCE,
             ),
             5,
         );

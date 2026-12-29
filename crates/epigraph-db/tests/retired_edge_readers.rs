@@ -1611,6 +1611,43 @@ async fn a_claim_whose_decomposition_was_retired_returns_to_the_queue(pool: PgPo
     assert_eq!(got, want, "by ids");
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_review_queue_leaves_out_a_retired_link(pool: PgPool) {
+    let (author, _) = seed_agent_with_group(&pool, "queue-author").await;
+    let viewer = Viewer::resolve(&pool, author).await.expect("resolve");
+    let mut want = BTreeSet::new();
+    for offset in STATES {
+        let a = seed_public_claim(&pool, author, "a").await;
+        let b = seed_public_claim(&pool, author, "b").await;
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state, valid_to) \
+             VALUES ($1, 'claim', $2, 'claim', 'supports', 'candidate', now() + $3::interval) \
+             RETURNING id",
+        )
+        .bind(a)
+        .bind(b)
+        .bind(offset)
+        .fetch_one(&pool)
+        .await
+        .expect("seed a candidate link");
+        if offset != RETIRED {
+            want.insert(id);
+        }
+    }
+    let mut conn = pool.acquire().await.expect("acquire");
+    for kind in [None, Some(CandidateKind::Edge)] {
+        let got: BTreeSet<Uuid> =
+            CandidateStateRepository::list_queue(&mut conn, &viewer, kind, None, 100)
+                .await
+                .expect("list_queue")
+                .iter()
+                .map(|r| r.id)
+                .collect();
+        assert_eq!(got, want);
+    }
+}
+
 /// The option that includes retired links follows them and marks each: a link
 /// that a live edge gives as well stays unmarked, and without the option no
 /// mark is returned.
