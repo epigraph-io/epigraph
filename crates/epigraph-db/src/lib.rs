@@ -183,7 +183,7 @@ pub use repos::{
     OAuthClientRow, OperatorLink, OperatorLinkOutcome, OwnRecallFilter, PaperRepository, PaperRow,
     PatchClaimDiff, PatchClaimInput, PerspectiveRepository, ProfileVisibility,
     ProfileVisibilitySet, PromotionStanding, ProvenanceChain, ProvenanceChainRepository,
-    ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository, PublishedProtocol,
+    ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository, PublishedExperiment,
     ReasoningTraceRepository, RecallEventRepository, RecallEventRow, RefreshCheck,
     RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository, RefreshTokenRow,
     RegisteredSpace, ReportByAnother, ReporterStanding, ResolutionPlan, ResolutionRepository,

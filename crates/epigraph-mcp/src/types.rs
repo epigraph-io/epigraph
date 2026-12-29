@@ -3598,7 +3598,7 @@ pub struct PublicizeClaimsParams {
     pub workflow_ids: Vec<String>,
 
     #[schemars(
-        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, protocols_published, workflows, revisions_left_behind, undo), measured by running it and rolling it back. protocols_published names the experiments whose protocol text becomes public with their hypothesis: read each one first, it may restate claims that stay private. false: do it. Show the person the preview before you send false."
+        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, experiments_published, workflows, revisions_left_behind, undo), measured by running it and rolling it back. experiments_published names every experiment that becomes public with its hypothesis, how many results go with it, and whether it has a protocol (has_protocol): read each protocol first, it may restate claims that stay private. false: do it. Show the person the preview before you send false."
     )]
     #[serde(default)]
     pub dry_run: Option<bool>,
@@ -3792,7 +3792,7 @@ pub struct VisibilityActResponse {
     pub changed: bool,
     /// On a dry run, how to go ahead or why the call would be refused.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_step: Option<&'static str>,
+    pub next_step: Option<String>,
     /// The `narrow_claims` call that takes the act back
     /// (`epigraph_engine::visibility_act::Undo`).
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -266,7 +266,7 @@ pub struct VisibilityActResponse {
     pub changed: bool,
     /// On a dry run, how to go ahead or why the call would be refused.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_step: Option<&'static str>,
+    pub next_step: Option<String>,
     /// The `POST /api/v1/claims/narrow` body (less its reason) that takes the
     /// act back (`epigraph_engine::visibility_act::Undo`).
     #[serde(skip_serializing_if = "Option::is_none")]

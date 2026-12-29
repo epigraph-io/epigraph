@@ -442,7 +442,7 @@ use epigraph_db::repos::claim_role;
 use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::{
     AuthorOutcome, ClaimRepository, DbError, DivergenceRepository, EdgeRepository,
-    EvidenceRepository, ExperimentRepository, HypothesisRepository, PublishedProtocol,
+    EvidenceRepository, ExperimentRepository, HypothesisRepository, PublishedExperiment,
     ScopedBeliefRepository, VisibilityActOutcome, WorkflowRepository, WorkflowRowOutcome,
 };
 pub use epigraph_db::{NarrowOutcome, NarrowRun, NarrowTo};
@@ -2113,13 +2113,14 @@ pub struct PlanEffects {
     /// Evidence rows that stay where they are (pinned private, migration
     /// 110).
     pub evidence_kept: Vec<PlannedEvidence>,
-    /// A publicize only: the experiments whose protocol becomes public with
-    /// their hypothesis, among those the caller reads. A protocol is text of
-    /// its own, which may restate claims that stay private.
+    /// A publicize only: the experiments that become public with their
+    /// hypothesis, and their results with them, among those the caller reads.
+    /// The ones with a protocol come first: it is text of its own, which may
+    /// restate claims that stay private.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub protocols_published: Vec<PublishedProtocol>,
+    pub experiments_published: Vec<PublishedExperiment>,
     /// More than [`MAX_EFFECT_ROWS`] incident edges, evidence rows or
-    /// protocols: the lists cover the first of them by id only.
+    /// experiments: the lists cover the first of them only.
     pub truncated: bool,
     /// Saved revisions of the planned claims, among those the caller reads,
     /// that would stay in their group, so the new audience could not open
@@ -2197,23 +2198,35 @@ pub struct ActReport {
     publishes: bool,
 }
 
-/// The parts of a publicize preview's next step, whichever apply.
-macro_rules! publish_step {
-    (protocols) => {
-        "Publishing also publishes the protocols of the experiments in \
-         plan.effects.protocols_published. A protocol may restate claims that stay private: \
-         read each one first. "
-    };
-    (rows) => {
-        "It also publishes the workflows marked publicized in plan.effects.workflows: their \
-         names, goals, run records and outcome reports, other people's reports included \
-         (reports_by_others_named). narrow_claims does not take a published workflow back; an \
-         operator does. "
-    };
-    () => {
+/// What a publicize preview says before the caller goes ahead.
+fn publish_notice(effects: Option<&PlanEffects>) -> String {
+    let mut said = String::from("Nothing was changed: this is a preview. ");
+    let experiments = effects.map_or(&[][..], |e| &e.experiments_published);
+    if !experiments.is_empty() {
+        said.push_str(
+            "Publishing also publishes the experiments in plan.effects.experiments_published, \
+             with their results. ",
+        );
+    }
+    if experiments.iter().any(|x| x.has_protocol) {
+        said.push_str(
+            "Where has_protocol is true, the protocol becomes public too. It may restate claims \
+             that stay private: read each one first. ",
+        );
+    }
+    if effects.is_some_and(|e| e.workflows.iter().any(WorkflowRowOutcome::publicized)) {
+        said.push_str(
+            "It also publishes the workflows marked publicized in plan.effects.workflows: their \
+             names, goals, run records and outcome reports, other people's reports included \
+             (reports_by_others_named). narrow_claims does not take a published workflow back; \
+             an operator does. ",
+        );
+    }
+    said.push_str(
         "Everyone will be able to read what is published, its earlier values included, not only \
-         the current text. To go ahead, make the same call with dry_run: false."
-    };
+         the current text. To go ahead, make the same call with dry_run: false.",
+    );
+    said
 }
 
 impl ActReport {
@@ -2233,43 +2246,16 @@ impl ActReport {
 
     /// On a dry run, what to do next, in words; `None` after an act.
     #[must_use]
-    pub fn next_step(&self, dry_run: bool) -> Option<&'static str> {
+    pub fn next_step(&self, dry_run: bool) -> Option<String> {
         if !dry_run {
             return None;
         }
         let workflow = self.plan.as_ref().is_some_and(|p| p.workflow.is_some());
-        let protocols = self
-            .plan
-            .as_ref()
-            .and_then(|p| p.effects.as_ref())
-            .is_some_and(|e| !e.protocols_published.is_empty());
-        let rows = self
-            .plan
-            .as_ref()
-            .and_then(|p| p.effects.as_ref())
-            .is_some_and(|e| e.workflows.iter().any(WorkflowRowOutcome::publicized));
-        Some(if self.would_act && self.publishes && rows && protocols {
-            concat!(
-                "Nothing was changed: this is a preview. ",
-                publish_step!(protocols),
-                publish_step!(rows),
-                publish_step!()
-            )
-        } else if self.would_act && self.publishes && rows {
-            concat!(
-                "Nothing was changed: this is a preview. ",
-                publish_step!(rows),
-                publish_step!()
-            )
-        } else if self.would_act && self.publishes && protocols {
-            concat!(
-                "Nothing was changed: this is a preview. ",
-                publish_step!(protocols),
-                publish_step!()
-            )
-        } else if self.would_act && self.publishes {
-            concat!("Nothing was changed: this is a preview. ", publish_step!())
-        } else if self.would_act && workflow {
+        if self.would_act && self.publishes {
+            let effects = self.plan.as_ref().and_then(|p| p.effects.as_ref());
+            return Some(publish_notice(effects));
+        }
+        let said = if self.would_act && workflow {
             "Nothing was changed: this is a preview. Before sharing with a team, know that it \
              will be able to read the earlier values of everything shared, not only the \
              current text. A workflow is always shared with the earlier versions of its steps. \
@@ -2301,7 +2287,8 @@ impl ActReport {
         } else {
             "Nothing was changed, and the call would be refused as it stands: plan.boundaries \
              lists each claim in the way and why."
-        })
+        };
+        Some(said.to_string())
     }
 }
 
@@ -2925,7 +2912,7 @@ async fn trial(
         workflows,
         authors,
         undo_ids,
-        mut protocols,
+        mut experiments,
     } = ran?;
 
     let mut out = PlanEffects {
@@ -2935,11 +2922,11 @@ async fn trial(
         workflows,
         truncated: edges_before.len() > MAX_EFFECT_ROWS
             || evidence_before.len() > MAX_EFFECT_ROWS
-            || protocols.len() > MAX_EFFECT_ROWS,
+            || experiments.len() > MAX_EFFECT_ROWS,
         ..PlanEffects::default()
     };
-    protocols.truncate(MAX_EFFECT_ROWS);
-    out.protocols_published = protocols;
+    experiments.truncate(MAX_EFFECT_ROWS);
+    out.experiments_published = experiments;
     // Classified on the stored values, THEN stripped of every group id the
     // caller is not in.
     let own = own_groups(viewer);
@@ -3016,7 +3003,7 @@ struct Trial {
     workflows: Vec<WorkflowRowOutcome>,
     authors: Vec<AuthorOutcome>,
     undo_ids: Vec<Uuid>,
-    protocols: Vec<PublishedProtocol>,
+    experiments: Vec<PublishedExperiment>,
 }
 
 /// [`trial`]'s act on `ids` and its reads of `movers` after, inside the
@@ -3040,8 +3027,8 @@ async fn trial_body(
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, movers, true).await?;
     let undo_ids = undo_claims(&mut *conn, viewer, movers, &applied.workflows).await?;
-    let protocols = if act == WideningAct::Publicize {
-        ExperimentRepository::public_protocols_of(&mut *conn, viewer, movers, limit).await?
+    let experiments = if act == WideningAct::Publicize {
+        ExperimentRepository::public_of(&mut *conn, viewer, movers, limit).await?
     } else {
         Vec::new()
     };
@@ -3052,7 +3039,7 @@ async fn trial_body(
         workflows: applied.workflows,
         authors: applied.authors,
         undo_ids,
-        protocols,
+        experiments,
     })
 }
 

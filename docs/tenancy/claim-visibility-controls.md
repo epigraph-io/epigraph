@@ -610,12 +610,12 @@ claims' edges and evidence, as far as the caller can read them (`plan.effects`):
 declared edge), each with its `before` and `after` tenancy (`after` is `null` for an edge the
 caller can no longer read after the act, reported kept); `evidence_moved` (a count) and
 `evidence_kept` (rows that stay behind, such as evidence pinned private by migration 110). A
-publicize's preview also has `protocols_published` (`{experiment_id, hypothesis_id}`) when it
-publishes a hypothesis whose experiments have a protocol: an experiment has its hypothesis's
-visibility (migration 426), and a protocol is text that may restate claims that stay private. It
-names them without their text, and `next_step` asks to read them first. Their results become public
-too. The
-act's own cascade decides all of it, so the report cannot drift from the act. Lists stop at
+publicize's preview also has `experiments_published` (`{experiment_id, hypothesis_id,
+has_protocol, results}`) when it publishes a hypothesis that has experiments: an experiment has its
+hypothesis's visibility, and its results have the experiment's (migration 426), so both become
+public. `results` counts them. A protocol is text that may restate claims that stay private: the
+list names those experiments first, without the text, and `next_step` asks to read them. The act's
+own cascade decides all of it, so the report cannot drift from the act. Lists stop at
 5,000 rows each (`truncated`).
 
 The effects name no group the caller is not in. They cover only the claims the act would **move**
