@@ -2541,6 +2541,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          no act merges them again; REVOKE ALL from epigraph_app, written by the merge revert",
     ),
     (
+        "plan_kept_links",
+        "migration 546: what a privatization plan's job found a private link to be before it moved \
+         an end of it, for the revert; it names the groups of links their readers alone may know \
+         of. REVOKE ALL from epigraph_app, read and written by the job's maintenance session",
+    ),
+    (
         "paper_key_unresolved",
         "migration 376 (backlog 8173292a): the papers whose key an operator marked \
          unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \

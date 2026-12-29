@@ -44,6 +44,8 @@ mod common;
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use epigraph_api::state::{ApiConfig, AppState};
@@ -954,8 +956,9 @@ async fn a_claim_no_workflow_executes_is_unaffected(pool: PgPool) {
 // An `executes` edge in flight (backlog bf2e9aa6)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Whether a backend of this test's database is waiting on an advisory lock,
-/// polled until one is or `task` finishes (deadline 30 s).
+/// Whether a backend of this test's database is waiting for a lock (the
+/// lineage's, or the step's row, which an open link to it holds: 544), polled
+/// until one is or `task` finishes (deadline 30 s).
 async fn evolve_waits_on_the_lineage_lock<T>(
     pool: &PgPool,
     task: &tokio::task::JoinHandle<T>,
@@ -965,7 +968,7 @@ async fn evolve_waits_on_the_lineage_lock<T>(
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
               WHERE datname = current_database() \
-                AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                AND wait_event_type = 'Lock'",
         )
         .fetch_one(pool)
         .await
@@ -1826,4 +1829,153 @@ async fn a_claim_write_behind_a_large_ingest_answers_a_retryable_409(pool: PgPoo
         assert!(status.is_success(), "{uri}, retried: {status} {answer}");
         assert_eq!(claims_with_content(&pool, content).await, 1, "{uri}");
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The evolve and the writers of `executes` edges
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A curator's public one-step plan whose step was evolved once, so that the head
+/// carries the lineage and the plan's edge is on the frozen step.
+async fn plan_with_an_evolved_step(pool: &PgPool, api: &Api, name: &str) -> (Uuid, Uuid, Uuid) {
+    let (curator, g) = fixture::seed_agent_with_group(pool, name).await;
+    let wf = api
+        .ingest(&token(curator), &public_in(extraction(name, 1), g))
+        .await;
+    let (step, _) = first_step(pool, wf).await;
+    let (status, body) = api
+        .evolve(
+            &token(curator),
+            step,
+            &format!("{name}, evolved"),
+            "revises",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let head: Uuid = sqlx::query_scalar(
+        "SELECT h.id FROM claims h JOIN claims s ON s.step_lineage_id = h.step_lineage_id \
+          WHERE s.id = $1 AND h.id <> s.id AND h.is_current",
+    )
+    .bind(step)
+    .fetch_one(pool)
+    .await
+    .expect("the head of the lineage");
+    (curator, wf, head)
+}
+
+/// The writer of an `executes` edge: it takes the lineage's key, then the INSERT
+/// locks the plan and the step.
+async fn write_executes(
+    conn: &mut sqlx::PgConnection,
+    wf: Uuid,
+    step: Uuid,
+) -> Result<Uuid, epigraph_db::DbError> {
+    epigraph_db::EdgeRepository::create_signed_conn(
+        conn,
+        None,
+        wf,
+        "workflow",
+        step,
+        "claim",
+        "executes",
+        Some(json!({"level": 2, "plan_index": 7})),
+        None,
+        None,
+    )
+    .await
+}
+
+/// A writer that holds the lineage's key and has not written its edge yet goes
+/// through an evolve that waits for the key, although the evolve holds the plan's
+/// row: the plan edit's lock does not stop a writer of links. Mutation: let 237's
+/// `epigraph_workflow_lock_readable` lock `FOR UPDATE` again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_executes_writer_goes_through_an_evolve_that_waits_for_it(pool: PgPool) {
+    let api = Api::prod_shaped(&pool).await;
+    let (curator, wf, head) = plan_with_an_evolved_step(&pool, &api, "acme-evolve-through").await;
+    let mut writer = pool.begin().await.expect("the writer's transaction");
+    epigraph_db::WorkflowRepository::lock_step_lineage_shared(&mut writer, head)
+        .await
+        .expect("the lineage's key");
+    let (evolver, bearer) = (api.clone(), token(curator));
+    let task = tokio::spawn(async move {
+        evolver
+            .evolve(&bearer, head, "evolved beside a writer", "revises")
+            .await
+    });
+    assert!(
+        evolve_waits_on_the_lineage_lock(&pool, &task).await,
+        "the evolve waits for the key"
+    );
+    // The writer would be the one to find the circle.
+    sqlx::query("SET LOCAL deadlock_timeout = '100ms'")
+        .execute(&mut *writer)
+        .await
+        .expect("deadlock_timeout");
+    write_executes(&mut writer, wf, head)
+        .await
+        .expect("the edge is written while the evolve waits");
+    writer.commit().await.expect("commit the edge");
+    let (status, body) = task.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Evolves of one step and writers of `executes` edges onto it, all through the calls
+/// the product makes: none is ended by a deadlock or refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evolves_and_executes_writers_of_one_plan_never_deadlock(pool: PgPool) {
+    const EVOLVES: usize = 40;
+    let api = Api::prod_shaped(&pool).await;
+    let (curator, wf, head) = plan_with_an_evolved_step(&pool, &api, "acme-evolve-crowd").await;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for _ in 0..4 {
+        let (pool, done) = (pool.clone(), done.clone());
+        writers.push(tokio::spawn(async move {
+            let (mut wrote, mut refused) = (0, Vec::new());
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut tx = pool.begin().await.expect("begin");
+                match write_executes(&mut tx, wf, head).await {
+                    Ok(_) => {
+                        tx.rollback().await.expect("end");
+                        wrote += 1;
+                    }
+                    Err(e) => refused.push(e.to_string()),
+                }
+            }
+            (wrote, refused)
+        }));
+    }
+    let mut evolvers = Vec::new();
+    for who in 0..2 {
+        let (api, bearer) = (api.clone(), token(curator));
+        evolvers.push(tokio::spawn(async move {
+            let mut refused = Vec::new();
+            for n in 0..EVOLVES {
+                let text = format!("a crowded revision {who} {n}");
+                let (status, body) = api.evolve(&bearer, head, &text, "revises").await;
+                if status != StatusCode::OK {
+                    refused.push(format!("{status}: {body}"));
+                }
+            }
+            refused
+        }));
+    }
+    let mut refused = Vec::new();
+    for e in evolvers {
+        refused.extend(e.await.expect("an evolver"));
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut wrote = 0;
+    for w in writers {
+        let (n, bad) = w.await.expect("a writer");
+        wrote += n;
+        refused.extend(bad);
+    }
+    println!("evolve crowd: {wrote} edges beside {} evolves", 2 * EVOLVES);
+    assert_eq!(refused, Vec::<String>::new());
+    assert!(
+        wrote >= EVOLVES,
+        "PREMISE: the writers ran beside them: {wrote}"
+    );
 }

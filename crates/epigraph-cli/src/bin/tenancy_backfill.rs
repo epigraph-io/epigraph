@@ -3587,6 +3587,22 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `groups`; under a non-member owner it returns NULL and the gauge shows
     // -1, not measured (no request is affected).
     ("epigraph_groups_reseal_overdue", 504),
+    // 544: makes a change of a row's owner or visibility wait for the links
+    // being written to that row. Under a non-member owner the row can be hidden
+    // from it by row security: it locks nothing and raises nothing (fails OPEN,
+    // silently: such a link can keep the audience its end had before).
+    ("epigraph_audience_change_waits_for_links", 544),
+    // 545: locks the plan rows the session reads for a share, a take-back or a
+    // privatization batch, as 237's lock does for a plan edit. Refuses an elevated
+    // session (WFO01); returns nothing.
+    ("epigraph_lock_workflows_for_audience_change", 545),
+    // 545: the links a take-back judges by, read before it waits. Refuses
+    // (42501, loud) unless its owner reads every row.
+    ("epigraph_links_before_take_back", 545),
+    // 545: 396's built-on question with those links given. Under a non-member
+    // owner it sees only the rows the caller reads and can answer "not built
+    // on" (fail OPEN, quiet), as `epigraph_narrowing_built_on` above.
+    ("epigraph_take_back_built_on", 545),
     // 538: the two answers about the whole FORCEd event log. Under a non-member
     // owner both read only the rows about no private claim or edge, with no
     // error: the latest version comes out too low, so the snapshot route refuses
@@ -3602,6 +3618,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // unsealed and the words are stored with no error (fails OPEN, silently). The
     // owner is the control here.
     ("epigraph_match_candidate_sealed_words", 542),
+    // 546: whether a publish may make a link public for the group of its source.
+    // It reads the FORCEd `group_memberships` and `groups`: under a non-member
+    // owner it finds no writer and leaves the link private with no error (fails
+    // CLOSED, silently; the source team's own links then stay private).
+    ("epigraph_edges_source_link_hold", 546),
     // 555: which claims feeding others an act has yet to follow up. It reads the
     // FORCEd `security_events`: under a non-member owner an application session's
     // publicize or share is told only of its caller's own acts, with no error, and
@@ -5597,6 +5618,26 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_narrow_claims(uuid[], text, text)",
         true,
     ),
+    // 545: share_claims_with_team and narrow_claims (MCP and REST) lock the plans
+    // that run their claims through it.
+    (
+        "epigraph_lock_workflows_for_audience_change",
+        "public.epigraph_lock_workflows_for_audience_change(uuid[])",
+        true,
+    ),
+    // 545: narrow_claims (MCP and REST) reads the links it judges by before it
+    // waits for a lock. It answers hashed ids, for ends the session reads.
+    (
+        "epigraph_links_before_take_back",
+        "public.epigraph_links_before_take_back(uuid[], uuid[])",
+        true,
+    ),
+    // 545: asked by epigraph_narrow_claims only.
+    (
+        "epigraph_take_back_built_on",
+        "public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[])",
+        false,
+    ),
     // 524: share_claims_with_team and narrow_claims (MCP and REST) call the two
     // acts, and read the plan, on the request DSN. The plan function reads as
     // its caller.
@@ -6732,11 +6773,23 @@ mod definer_register_tests {
         "epigraph_workflow_plan_claims",
         // 517: the same for a paper merge, read by 406's revert definer.
         "epigraph_paper_merge_reasons",
+        // 544: the lock on a link's ends, taken inside `epigraph_edges_tenancy`
+        // (registered above), and the trigger that asks whether the session that
+        // makes a private link public is a privileged one, which is its purpose.
+        "epigraph_lock_edge_ends",
+        "epigraph_edges_no_widening",
+        // 545: the locks of the acts that change who reads a claim. Called by
+        // those definers and by a maintenance session; no other role holds EXECUTE.
+        "epigraph_lock_claims_for_audience_change",
+        "epigraph_lock_claims_for_narrowing",
         // 538: the rule of the `events` read policies. It runs as the session
         // that reads; what each uuid names it asks the tenancy lookups by ids,
         // which are registered above.
         "epigraph_event_subjects_readable",
         "epigraph_event_edge_exists",
+        // 547: numbers the audit event of a publish, share or take back, as the
+        // session that writes the event (the act's definer body). It reads nothing.
+        "epigraph_visibility_act_order",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
@@ -7928,8 +7981,12 @@ mod definer_register_tests {
         "epigraph_sealed_claim_owner_guard",
         // 488: the community-membership trigger that clears stale folds.
         "epigraph_community_member_clear_folds",
+        // 544: the lock of a change of a row's audience against its links.
+        "epigraph_audience_change_waits_for_links",
         // 542: no matcher words about a sealed claim.
         "epigraph_match_candidate_sealed_words",
+        // 546: a publish asks who states a claim's or a workflow's link.
+        "epigraph_edges_source_link_hold",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

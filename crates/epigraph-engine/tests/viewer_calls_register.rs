@@ -785,12 +785,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: 396's definer decides which of the claims the stamped session may
     // take back; the revisions left behind are read through the viewer. Then the
     // transaction setting migration 516's step leaves its author report in, as
-    // `apply` above.
+    // `apply` above. The links it judges by are read by 545's definer, at ends the
+    // session reads, and answer nothing to the caller.
     (
         "visibility_act.rs",
         "narrow_claims",
         &[
             "ClaimRepository::narrow_conn",
+            "ClaimRepository::note_links_before_take_back_conn",
             "WorkflowRepository::return_rows_conn",
             "lock_plans",
             "ClaimRepository::narrowed_author_outcomes_conn",

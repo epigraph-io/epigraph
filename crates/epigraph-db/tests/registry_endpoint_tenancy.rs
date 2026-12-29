@@ -507,10 +507,12 @@ async fn the_one_time_re_meet_narrows_stale_edges_onto_private_registry_rows(poo
 /// the edge was written.
 async fn dangling_edge(pool: &PgPool, registry: (Uuid, &str)) -> Uuid {
     let mut tx = pool.begin().await.expect("begin");
-    sqlx::query("ALTER TABLE edges DISABLE TRIGGER edges_validate_refs")
-        .execute(&mut *tx)
-        .await
-        .expect("disable edges_validate_refs");
+    sqlx::query(
+        "ALTER TABLE edges DISABLE TRIGGER edges_validate_refs, DISABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("disable edges_validate_refs");
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
          VALUES ($1, $2, $3, 'agent', 'relates_to') RETURNING id",
@@ -521,10 +523,12 @@ async fn dangling_edge(pool: &PgPool, registry: (Uuid, &str)) -> Uuid {
     .fetch_one(&mut *tx)
     .await
     .expect("insert a dangling edge");
-    sqlx::query("ALTER TABLE edges ENABLE TRIGGER edges_validate_refs")
-        .execute(&mut *tx)
-        .await
-        .expect("re-enable edges_validate_refs");
+    sqlx::query(
+        "ALTER TABLE edges ENABLE TRIGGER edges_validate_refs, ENABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("re-enable edges_validate_refs");
     tx.commit().await.expect("commit");
     id
 }
@@ -557,10 +561,12 @@ async fn the_one_time_re_meet_skips_an_edge_with_a_dangling_endpoint(pool: PgPoo
     // The pre-258 stamp (the registry row counted as public). Written with
     // edges_validate_refs off too: the dangling rows would trip it.
     let mut tx = pool.begin().await.expect("begin");
-    sqlx::query("ALTER TABLE edges DISABLE TRIGGER edges_validate_refs")
-        .execute(&mut *tx)
-        .await
-        .expect("disable edges_validate_refs");
+    sqlx::query(
+        "ALTER TABLE edges DISABLE TRIGGER edges_validate_refs, DISABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("disable edges_validate_refs");
     sqlx::query(
         "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL \
           WHERE id = ANY($1)",
@@ -570,10 +576,12 @@ async fn the_one_time_re_meet_skips_an_edge_with_a_dangling_endpoint(pool: PgPoo
     .execute(&mut *tx)
     .await
     .expect("restore the pre-258 public edges");
-    sqlx::query("ALTER TABLE edges ENABLE TRIGGER edges_validate_refs")
-        .execute(&mut *tx)
-        .await
-        .expect("re-enable edges_validate_refs");
+    sqlx::query(
+        "ALTER TABLE edges ENABLE TRIGGER edges_validate_refs, ENABLE TRIGGER edges_ends_exist",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("re-enable edges_validate_refs");
     tx.commit().await.expect("commit");
 
     sqlx::raw_sql(section_4())

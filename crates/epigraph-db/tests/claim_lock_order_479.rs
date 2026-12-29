@@ -248,8 +248,9 @@ struct Raced {
     waited: bool,
 }
 
-/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or is
-/// done; true if it was seen blocked.
+/// Waits until `task`, on the backend `waiter`, is blocked by `holder`, or sleeps
+/// between two looks at a claim (an act, migration 545), or is done; true if it was
+/// seen waiting.
 async fn blocked<T>(
     pool: &PgPool,
     task: &tokio::task::JoinHandle<T>,
@@ -258,12 +259,16 @@ async fn blocked<T>(
 ) -> bool {
     let mut waited = false;
     while !task.is_finished() && !waited {
-        waited = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
-            .bind(holder)
-            .bind(waiter)
-            .fetch_one(pool)
-            .await
-            .expect("blocking pids");
+        waited = sqlx::query_scalar(
+            "SELECT $1 = ANY (pg_blocking_pids($2)) \
+                 OR EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE pid = $2 AND wait_event = 'PgSleep')",
+        )
+        .bind(holder)
+        .bind(waiter)
+        .fetch_one(pool)
+        .await
+        .expect("blocking pids");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     waited
@@ -684,8 +689,7 @@ async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPo
         let mut a = session(&pool, q.agent).await;
         let mut b = session(&pool, owner.agent).await;
         let mut c = session(&pool, p.agent).await;
-        let (pid_a, pid_b) = (backend(&mut a).await, backend(&mut b).await);
-        let pid_c = backend(&mut c).await;
+        let (pid_a, pid_c) = (backend(&mut a).await, backend(&mut c).await);
         a.execute("BEGIN").await.expect("begin");
         run(&mut a, &Act::Evidence(joined))
             .await
@@ -708,7 +712,14 @@ async fn a_claim_joined_while_the_share_waits_and_held_makes_it_retry(pool: PgPo
         let said = run(&mut b, &Act::Narrow(vec![late], "group")).await;
         assert_eq!(said.expect("narrow the late claim"), ["narrowed"]);
         a.execute("COMMIT").await.expect("commit");
-        let waited = blocked(&pool, &task, pid_c, pid_b).await;
+        let answered = async {
+            while !task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(3), answered)
+            .await
+            .is_err();
         b.execute("COMMIT").await.expect("commit");
         let said = task.await.expect("the share");
         let (is, meet) = edge_and_meet(&pool, e).await;
@@ -790,8 +801,19 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
 
 type Said = Result<Vec<String>, sqlx::Error>;
 
+/// What an act answers when it did not get its claims within its limit (545).
+const IN_USE: &str = "VIS04: other writes are using these claims or links to them; \
+                      nothing was changed, retry";
+/// That limit, counted from the act's first look at a claim.
+const LIMIT: Duration = Duration::from_secs(5);
+
 /// `first` runs until it is about to update the row `at` of a table; `second`
 /// starts and is given until it waits for the first; `hold` later both go on.
+///
+/// How long the first then takes is up to the machine, so the second may reach its
+/// limit. Only that answer is let pass, and only after the whole limit; nothing has
+/// moved then, and the second is asked once more when the first is done. Whatever the
+/// machine, the second never keeps the first waiting.
 async fn overlap(
     pool: &PgPool,
     at: (&str, Uuid),
@@ -817,6 +839,10 @@ async fn overlap(
         backend(&mut a).await,
         backend(&mut b).await,
     );
+    let (Act::Narrow(moving, _) | Act::Share(moving, ..)) = second.1.clone() else {
+        panic!("the second act moves claims");
+    };
+    let before = tenancies(pool, &moving).await;
     gate.execute("BEGIN; SELECT pg_advisory_xact_lock(4790)")
         .await
         .expect("shut the gate");
@@ -825,24 +851,53 @@ async fn overlap(
         blocked(pool, &task_a, pid_a, pid_g).await,
         "PREMISE: the first act stops at the gate"
     );
-    let task_b = tokio::spawn(async move { run(&mut b, &second.1).await });
+    let task_b = tokio::spawn(async move {
+        let from = std::time::Instant::now();
+        let out = run(&mut b, &second.1).await;
+        (out, from.elapsed(), b, second.1)
+    });
     assert!(
         blocked(pool, &task_b, pid_b, pid_a).await,
         "PREMISE: the second act waits for the first"
     );
     tokio::time::sleep(hold).await;
     gate.execute("COMMIT").await.expect("open the gate");
-    let limit = Duration::from_secs(60);
-    let a = tokio::time::timeout(limit, task_a).await.expect("in time");
-    let b = tokio::time::timeout(limit, task_b).await.expect("in time");
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !task_a.is_finished() && tokio::time::Instant::now() < end {
+        let held_up: bool = sqlx::query_scalar("SELECT $1 = ANY (pg_blocking_pids($2))")
+            .bind(pid_b)
+            .bind(pid_a)
+            .fetch_one(pool)
+            .await
+            .expect("blocking pids");
+        assert!(!held_up, "the second act keeps the first waiting");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a = tokio::time::timeout_at(end, task_a).await.expect("in time");
+    let b = tokio::time::timeout_at(end, task_b).await.expect("in time");
+    let (mut out, took, mut b, act) = b.expect("the second session");
+    if let Err(e) = &out {
+        let db = e.as_database_error().expect("a database error");
+        let answer = (db.code().unwrap_or_default(), db.message());
+        assert_eq!(answer, ("40001".into(), IN_USE), "after {took:?}");
+        assert!(took >= LIMIT, "it gave up after {took:?}");
+        assert_eq!(tenancies(pool, &moving).await, before, "nothing moved");
+        println!("479 overlap: the second reached its limit and is asked again");
+        out = run(&mut b, &act).await;
+    }
     sqlx::raw_sql(&format!("DROP TRIGGER aaa_t479_pause ON public.{}", at.0))
         .execute(pool)
         .await
         .expect("remove the pause");
-    (
-        a.expect("the first session"),
-        b.expect("the second session"),
-    )
+    (a.expect("the first session"), out)
+}
+
+async fn tenancies(pool: &PgPool, claims: &[Uuid]) -> Vec<(String, Uuid)> {
+    let mut all = Vec::new();
+    for c in claims {
+        all.push(tenancy(pool, *c).await);
+    }
+    all
 }
 
 fn said(r: Said) -> String {
@@ -880,31 +935,53 @@ async fn two_shares_to_one_team_around_an_authors_public_claim(pool: PgPool) {
 }
 
 /// A team's public claim goes back to the team while a draft by an author of
-/// it is shared to that team, whichever starts first and however long the
-/// first is held. Both complete.
+/// it is shared to that team, whichever starts first. Both complete, and all of it
+/// is the team's. Without a hold the first is done and has only to commit, and the
+/// second goes through at its first try; with one, much of the first is still to run.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_share_and_a_narrowing_to_the_same_team_both_complete(pool: PgPool) {
     let p = person(&pool, "479-same-team").await;
     let mut ends = Vec::new();
-    for (narrowing_first, hold) in [(true, 0), (true, 1500), (false, 0), (false, 1500)] {
+    for (narrowing_first, hold) in [
+        (true, None),
+        (false, None),
+        (true, Some(0)),
+        (true, Some(1500)),
+        (false, Some(0)),
+        (false, Some(1500)),
+    ] {
         let work = published(&pool, p.agent, p.team, "the team's work").await;
         let draft = draft_by_an_author_of(&pool, &p, work).await;
         let ev = fixture::seed_evidence(&pool, draft, "document").await;
         let narrow = (p.agent, Act::Narrow(vec![work], "group"));
         let share = (p.agent, Act::Share(vec![draft], p.team, true));
-        let hold = Duration::from_millis(hold);
         // The share is stopped once its claim has moved.
-        let (narrow, share) = if narrowing_first {
-            overlap(&pool, ("claims", work), narrow, share, hold).await
+        let (at, first, second) = if narrowing_first {
+            (("claims", work), narrow, share)
         } else {
-            let (s, n) = overlap(&pool, ("evidence", ev), share, narrow, hold).await;
-            (n, s)
+            (("evidence", ev), share, narrow)
+        };
+        let (first, second) = if let Some(hold) = hold {
+            overlap(&pool, at, first, second, Duration::from_millis(hold)).await
+        } else {
+            let r = race(&pool, first, second).await;
+            assert!(r.waited, "PREMISE: the second act waits for the first");
+            (Ok(r.first), r.second)
+        };
+        let (narrow, share) = if narrowing_first {
+            (first, second)
+        } else {
+            (second, first)
         };
         ends.push((said(narrow), said(share)));
-        println!("479 same team, narrowing first {narrowing_first}: {ends:?}");
+        println!("479 same team, narrowing first {narrowing_first}, {hold:?}: {ends:?}");
+        let team = ("group".to_string(), p.team);
+        let mut now = tenancies(&pool, &[work, draft]).await;
+        now.extend(rows_of(&pool, "evidence", draft).await);
+        assert_eq!(now, vec![team; 3]);
     }
     let both = ("narrowed".to_string(), "shared".to_string());
-    assert_eq!(ends, vec![both; 4]);
+    assert_eq!(ends, vec![both; 6]);
 }
 
 /// The author is recorded only on the team's row of the draft's document, the
@@ -1198,10 +1275,18 @@ async fn a_share_and_the_claims_downstream_of_it_are_locked_in_one_order(pool: P
                 blocked(&pool, &task, pid_c, pid_h).await,
                 "the share waits for claim {k}"
             );
-            let free = free(&pool, &ids).await;
+            // 545: it waits in turns and holds nothing between two of them.
+            let mut in_order = false;
+            for _ in 0..40 {
+                in_order = free(&pool, &ids).await == ids[k + 1..];
+                if in_order {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             holder.execute("COMMIT").await.expect("commit");
             let said = task.await.expect("the share");
-            seen.push((hull, k, free == ids[k + 1..], said));
+            seen.push((hull, k, in_order, said));
         }
     }
     println!("479 one order: {seen:?}");
@@ -1211,16 +1296,18 @@ async fn a_share_and_the_claims_downstream_of_it_are_locked_in_one_order(pool: P
     }
 }
 
-/// A claim joined to the draft after its locks were taken and before the
-/// share: held by another session, the share asks for a retry and does not
-/// wait; free, it goes on.
+/// A claim joined to the draft after its locks were taken and before the share, by
+/// a credit of the draft's author (a link to the draft itself waits, since 544): held
+/// by another session, the share asks for a retry and does not wait; free, it goes on.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claim_joined_between_the_locks_and_the_share_is_not_waited_for(pool: PgPool) {
     let p = person(&pool, "479-between").await;
     let mut said = Vec::new();
     for held in [true, false] {
         let draft = fixture::seed_group_claim(&pool, p.agent, p.home, "draft").await;
-        let late = fixture::seed_group_claim(&pool, p.agent, p.home, "late").await;
+        let node = author(&pool, p.home).await;
+        edge(&pool, (node, "agent"), (draft, "claim"), "asserts").await;
+        let late = published(&pool, p.agent, p.home, "late").await;
         let mut c = session(&pool, p.agent).await;
         c.execute("SET lock_timeout = '20s'").await.expect("set");
         c.execute("BEGIN").await.expect("begin");
@@ -1228,7 +1315,7 @@ async fn a_claim_joined_between_the_locks_and_the_share_is_not_waited_for(pool: 
             .await
             .expect("the locks");
         assert_eq!(free(&pool, &[draft, late]).await, [late], "PREMISE");
-        let e = edge(&pool, (draft, "claim"), (late, "claim"), "supports").await;
+        let e = edge(&pool, (node, "agent"), (late, "claim"), "AUTHORED").await;
         let mut holder = pool.begin().await.expect("begin");
         if held {
             sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")

@@ -1407,6 +1407,11 @@ impl ClaimRepository {
     /// nothing to a narrower one, so no `epigraph_engine` step follows the
     /// definer here.
     ///
+    /// It waits for the links being written to the claims. One that lands
+    /// during the wait does not count as built on and is narrowed with the
+    /// claim; the next request finds it. A caller that waits for something
+    /// else first calls [`Self::note_links_before_take_back_conn`] before that.
+    ///
     /// The author records a publicize or share had opened go back with the
     /// claims, unless something else names them (migration 516):
     /// [`Self::narrowed_author_outcomes_conn`].
@@ -1444,6 +1449,29 @@ impl ClaimRepository {
         .await
         .map_err(map_vis_error)?;
         narrow_outcomes_or_refusal(rows)
+    }
+
+    /// Read the links a take-back of `claim_ids` and of the lineages of `plans`
+    /// judges by (migration 545, `epigraph_links_before_take_back`), and keep
+    /// them for this transaction: a link that lands from here on does not
+    /// refuse it. Called before the act waits for a lock. Every later try of
+    /// the same transaction uses the same links, also after a savepoint it made
+    /// since is rolled back.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` for faults.
+    pub async fn note_links_before_take_back_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+        plans: &[Uuid],
+    ) -> Result<(), DbError> {
+        let rows = crate::WorkflowRepository::rows_of_lineages(&mut *conn, plans).await?;
+        sqlx::query("SELECT public.epigraph_links_before_take_back($1, $2)")
+            .bind(claim_ids)
+            .bind(rows)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
     }
 
     /// How `epigraph_publicize_claims` would classify each of `claim_ids` for
