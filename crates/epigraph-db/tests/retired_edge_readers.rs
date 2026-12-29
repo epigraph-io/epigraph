@@ -1557,6 +1557,60 @@ async fn cited_evidence_skips_a_retired_link(pool: PgPool) {
     assert_eq!(got, want);
 }
 
+/// A claim whose decomposition was retired waits for a new one, as compound and
+/// as atom alike; one whose decomposition is in force does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_whose_decomposition_was_retired_returns_to_the_queue(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let agent = agent(&pool).await;
+    let (mut every, mut want) = (Vec::new(), BTreeSet::new());
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let whole = seed_public_claim(&pool, agent, &format!("the compound, {name}")).await;
+        let part = seed_public_claim(&pool, agent, &format!("the atom of it, {name}")).await;
+        edge(&pool, whole, part, "decomposes_to", offset).await;
+        edge(&pool, part, whole, "contradicts", LIVE).await;
+        edge(&pool, whole, part, "contradicts", LIVE).await;
+        every.extend([whole, part]);
+        if offset == RETIRED {
+            want.extend([whole, part]);
+        }
+    }
+    let listed: BTreeSet<Uuid> = ClaimRepository::list_undecomposed(&pool, &viewer, 100, 0)
+        .await
+        .expect("list_undecomposed")
+        .iter()
+        .map(|c| Uuid::from(c.id))
+        .collect();
+    assert_eq!(listed, want, "list_undecomposed");
+    for order in [UndecomposedOrder::Oldest, UndecomposedOrder::Recent] {
+        let got: BTreeSet<Uuid> = DecompositionPriorityRepository::list_undecomposed_ordered(
+            &pool, &viewer, order, 100, 0,
+        )
+        .await
+        .expect("list_undecomposed_ordered")
+        .iter()
+        .map(|c| c.id)
+        .collect();
+        assert_eq!(got, want, "ordered");
+    }
+    let got: BTreeSet<Uuid> =
+        DecompositionPriorityRepository::list_undecomposed_conflict_targets(&pool, &viewer, 100, 0)
+            .await
+            .expect("list_undecomposed_conflict_targets")
+            .iter()
+            .map(|c| c.id)
+            .collect();
+    assert_eq!(got, want, "conflict targets");
+    let got: BTreeSet<Uuid> =
+        DecompositionPriorityRepository::list_undecomposed_by_ids(&pool, &viewer, &every)
+            .await
+            .expect("list_undecomposed_by_ids")
+            .iter()
+            .map(|c| c.id)
+            .collect();
+    assert_eq!(got, want, "by ids");
+}
+
 /// The option that includes retired links follows them and marks each: a link
 /// that a live edge gives as well stays unmarked, and without the option no
 /// mark is returned.

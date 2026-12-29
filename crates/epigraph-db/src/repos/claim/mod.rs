@@ -7256,7 +7256,8 @@ impl ClaimRepository {
         // they are exclusion tests, so filtering them would make a
         // decomposes_to edge the viewer cannot see stop excluding its claim —
         // widening the result set, not narrowing it. The `claims` alias carries
-        // the predicate.
+        // the predicate. They count only edges in force: a claim whose
+        // decomposition was retired waits for a new one.
         let sql = viewer.splice(
             concat!(
                 "SELECT ",
@@ -7271,10 +7272,12 @@ impl ClaimRepository {
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
                   WHERE e.source_id = c.id AND e.relationship = 'decomposes_to'
+                    AND (e.valid_to IS NULL OR e.valid_to > now())
               )
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
                   WHERE e.target_id = c.id AND e.relationship = 'decomposes_to'
+                    AND (e.valid_to IS NULL OR e.valid_to > now())
               )
               /* {VISIBILITY:c} */
             ORDER BY c.created_at ASC
