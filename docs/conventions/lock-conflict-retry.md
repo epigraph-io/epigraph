@@ -62,9 +62,10 @@ revisions along unless `hull` is false.
   (`crates/epigraph-api/src/middleware/attach_conflict.rs`, `ATTACH_ROUTES`)
   and every such tool (`crates/epigraph-mcp/src/errors.rs`, `ATTACH_TOOLS`),
   for a deadlock and for a wait that passed the session's `lock_timeout`;
-- every route and tool that writes a link, marks or un-marks a duplicate or supersedes a claim
-  (`LINK_ROUTES` and `LINK_TOOLS` in the same two files), for the same two: a link
-  locks its ends (544), so it can meet an act on one of them;
+- every route and tool that writes a link, marks or un-marks a duplicate, supersedes a claim
+  or consolidates claims (`LINK_ROUTES` and `LINK_TOOLS` in the same two files), for the
+  same two: a link locks its ends (544), so it can meet an act on one of them;
+- a promote or reject of a match candidate, over REST and MCP, for the same two;
 - an evolve of a step whose row or lineage other writers kept for ten seconds;
 - the acts that settle a dispute (resolve or withdraw a challenge, resolve a
   conflict) and those that publish, share or narrow claims, for a deadlock;
