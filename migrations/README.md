@@ -8601,7 +8601,8 @@ the commit that closes it. No block is open.
   `pg_get_functiondef` at 545, not from the text of 479, 482, 516 or 524. Refuses (55000) over any other body.
   Pinned by `epigraph-db/tests/edge_visibility_lock_544.rs` and `author_take_back_516.rs`. Undo:
   `docs/runbooks/545-undo.sql`, first of all. **Deploy order:** before the binaries of the same build.
-  **Validated on throwaway databases only.**
+  Apply 546 in the same run: it holds the rule for the links of a claim's experiments, results and
+  analyses. **Validated on throwaway databases only.**
 
 - **541**: `privatization_guards_count_live_admins` (follow-up audit row 4). 081's two guards on
   `privatization_plans` (`epigraph_privatization_plan_guard`, `epigraph_privatization_approver_guard`)

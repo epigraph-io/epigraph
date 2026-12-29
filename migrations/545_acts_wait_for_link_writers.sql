@@ -56,6 +56,8 @@
 --
 -- DEPLOY: after 544, in the same run; BEFORE the binaries, whose shares,
 -- take-backs and privatization batches call its functions. An older binary runs unchanged on it.
+-- Apply 546 in the same run: it holds the rule for the links of a claim's experiments,
+-- results and analyses.
 -- UNDO: `docs/runbooks/545-undo.sql`, before `544-undo.sql` and the undo of any of the
 -- five; roll the binaries back first.
 SET LOCAL lock_timeout = '3s';
