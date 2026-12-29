@@ -402,6 +402,8 @@ everything in terms of that set.
     and the claims at the other end of the edges it recomputes, and the public claims that the
     authors 476 takes along are credited on, as a narrowing or a publicize locks its own claims.
     The claims downstream of the share (section 4.6) are locked in that same statement.
+    Since 545 the claims that move are locked against links being written to them too, in
+    short turns: one that stays in use is answered `VIS04`, retry.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 
@@ -672,7 +674,12 @@ The roles:
     nobody outside the narrower audience has built on the claim since (R8: a writer-owned
     evidence row, BBA, trace or challenge, or a BBA, challenge or signed edge by an agent that
     does not read the target); `admitted_by: undo_window`. Inside the window but built on, the
-    refusal is `SHR13 built on: maintenance only`. Residual: an unsigned edge, or an evidence row
+    refusal is `SHR13 built on: maintenance only`. The act first waits for the links being
+    written to the claim (545). A signed edge that lands during that wait does not count: the
+    links are read before the request takes a lock, and kept for all its tries. The act goes
+    through and the edge takes the claim's new audience. A new request made later sees the edge
+    and is refused. Evidence, a BBA, a trace or a challenge that lands during the wait refuses,
+    as one from before does. Residual: an unsigned edge, or an evidence row
     or trace a member of the source group wrote through its membership, is not seen by R8.
   * Those audit rows are written by the definers only (a restrictive policy on
     `security_events`, whose privileged arms also pin `created_at = now()`), so an app session

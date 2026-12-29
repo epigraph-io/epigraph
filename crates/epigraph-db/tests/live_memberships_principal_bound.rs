@@ -464,6 +464,11 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
     assert_eq!(
         callers("%epigraph\\_live\\_memberships\\_unbound(%").await,
         vec![
+            // 546: whether the person who publishes, or the one who stated a
+            // link, writes for the group of its source; a trigger body on
+            // `edges`, maintenance-owned, no application EXECUTE, and its answer
+            // is only whether that one link goes public.
+            "epigraph_edges_source_link_hold()".to_string(),
             "epigraph_live_memberships(uuid)".to_string(),
             "epigraph_readable_teams(uuid)".to_string(),
             // 396: whether ANOTHER agent reads a group (the narrowing act's

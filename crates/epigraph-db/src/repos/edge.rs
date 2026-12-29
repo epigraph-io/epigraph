@@ -938,6 +938,10 @@ async fn lock_symmetric_link(
     Ok(())
 }
 
+/// How often a mark or an un-mark takes its locks, at most, while the links it will move
+/// go on naming more claims. After the last round it goes on with what it holds.
+const MARK_LOCK_ROUNDS: usize = 5;
+
 impl EdgeRepository {
     /// The per-link lock of a create-or-get (`lock_link_fact`) on each of
     /// `links` (claim source, claim target, relationship), in one order for
@@ -1068,6 +1072,202 @@ impl EdgeRepository {
             .bind(claim)
             .execute(&mut *conn)
             .await?;
+        Ok(())
+    }
+
+    /// The claims that `claims`' links in force name at either end (an evidence
+    /// end's claim with them), and `claims` themselves, locked `FOR KEY SHARE` in
+    /// id order. For a writer that is about to re-point those links: the tenancy
+    /// trigger locks the ends of each link after the link's own row (544), and an
+    /// act that changes who reads one of the claims holds the claim before it
+    /// writes its links. Taken here first, the two wait for each other instead of
+    /// deadlocking. The workflows those links name come before the claims, as the
+    /// trigger and every act take them; a writer that locks a claim before it calls
+    /// this has called [`Self::lock_plans_of_links_conn`] before that.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_claims_of_links_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        Self::lock_plans_of_links_conn(&mut *conn, claims).await?;
+        Self::lock_claims_of_links_between_conn(conn, claims, None, None).await
+    }
+
+    /// The workflows `claims`' links in force name at either end, locked `FOR KEY
+    /// SHARE` in id order: a writer that will re-point such a link takes them
+    /// before its first claim row.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_plans_of_links_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT 1 FROM workflows w \
+              WHERE w.id = ANY(ARRAY( \
+                    SELECT e.source_id FROM edges e \
+                     WHERE e.target_id = ANY($1) AND e.target_type = 'claim' \
+                       AND e.source_type = 'workflow' AND e.valid_to IS NULL \
+                    UNION \
+                    SELECT e.target_id FROM edges e \
+                     WHERE e.source_id = ANY($1) AND e.source_type = 'claim' \
+                       AND e.target_type = 'workflow' AND e.valid_to IS NULL)) \
+              ORDER BY w.id FOR KEY SHARE",
+        )
+        .bind(claims)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// The locks a writer that retires `retired` onto `onto` needs, before it
+    /// writes anything: the workflows and the claims of
+    /// [`Self::lock_claims_of_links_conn`], with `retired`'s own row `FOR UPDATE` at
+    /// its place in the one id order. Two retirements of claims that are linked to
+    /// each other then wait for each other instead of deadlocking.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_claims_of_retirement_conn(
+        conn: &mut sqlx::PgConnection,
+        retired: Uuid,
+        onto: Uuid,
+    ) -> Result<(), DbError> {
+        Self::lock_claims_of_links_around_conn(conn, &[retired, onto], retired, &[]).await
+    }
+
+    /// The locks an un-mark of `dup` needs before it writes anything, as
+    /// [`Self::lock_claims_of_retirement_conn`] for the mark: `dup`'s row `FOR
+    /// UPDATE` and each claim of `chain` (its canonical, then what replaced it) `FOR
+    /// SHARE`, each at its place in the one id order. The links of `chain` name every
+    /// other duplicate of the same canonical, so two un-marks of one canonical need
+    /// each other's row.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_claims_of_unmark_conn(
+        conn: &mut sqlx::PgConnection,
+        dup: Uuid,
+        chain: &[Uuid],
+    ) -> Result<(), DbError> {
+        let claims = [chain, &[dup]].concat();
+        Self::lock_claims_of_links_around_conn(conn, &claims, dup, chain).await
+    }
+
+    /// The workflows of `claims`' links, then their claims and `claims` in id order:
+    /// `whole` `FOR UPDATE`, `kept` `FOR SHARE`, every other one `FOR KEY SHARE`. A
+    /// statement has one lock strength, so there is one for each of the two and one
+    /// for the claims between them.
+    ///
+    /// While this waits, another mark can bring `claims` a link to a claim with a lower
+    /// id. The act asks for the claims of the links again and would lock that one out of
+    /// order, so when the links name more than before, the locks are given back (a
+    /// savepoint) and taken anew.
+    async fn lock_claims_of_links_around_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+        whole: Uuid,
+        kept: &[Uuid],
+    ) -> Result<(), DbError> {
+        use sqlx::Acquire;
+        let mut known = Self::ends_of_links_conn(&mut *conn, claims).await?;
+        for again in (0..MARK_LOCK_ROUNDS).rev() {
+            let mut tx = conn.begin().await?;
+            Self::lock_claims_of_links_around_once_conn(&mut tx, claims, whole, kept).await?;
+            let now = Self::ends_of_links_conn(&mut tx, claims).await?;
+            if again == 0 || now.is_subset(&known) {
+                tx.commit().await?;
+                break;
+            }
+            tx.rollback().await?;
+            known = now;
+        }
+        Ok(())
+    }
+
+    /// The claims, evidence and workflows `claims`' links in force name at either end.
+    async fn ends_of_links_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        let ends: Vec<Uuid> = sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path (which rows to lock); no caller is told the ids.
+            SELECT e.target_id FROM edges e
+             WHERE e.source_id = ANY($1) AND e.source_type = 'claim' AND e.valid_to IS NULL
+               AND e.target_type IN ('claim', 'evidence', 'workflow')
+            UNION
+            SELECT e.source_id FROM edges e
+             WHERE e.target_id = ANY($1) AND e.target_type = 'claim' AND e.valid_to IS NULL
+               AND e.source_type IN ('claim', 'evidence', 'workflow')"#,
+        )
+        .bind(claims)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(ends.into_iter().collect())
+    }
+
+    /// One round of [`Self::lock_claims_of_links_around_conn`].
+    async fn lock_claims_of_links_around_once_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+        whole: Uuid,
+        kept: &[Uuid],
+    ) -> Result<(), DbError> {
+        Self::lock_plans_of_links_conn(&mut *conn, claims).await?;
+        let mut named: Vec<Uuid> = kept.iter().copied().filter(|id| *id != whole).collect();
+        named.push(whole);
+        named.sort_unstable();
+        named.dedup();
+        let mut after = None;
+        for id in named {
+            Self::lock_claims_of_links_between_conn(&mut *conn, claims, after, Some(id)).await?;
+            let sql = if id == whole {
+                "-- VISIBILITY-EXEMPT: WRITE path (a lock); it returns nothing about a row.\n\
+                 SELECT 1 FROM claims c WHERE c.id = $1 FOR UPDATE"
+            } else {
+                "-- VISIBILITY-EXEMPT: WRITE path (a lock); it returns nothing about a row.\n\
+                 SELECT 1 FROM claims c WHERE c.id = $1 FOR SHARE"
+            };
+            sqlx::query(sql).bind(id).execute(&mut *conn).await?;
+            after = Some(id);
+        }
+        Self::lock_claims_of_links_between_conn(conn, claims, after, None).await
+    }
+
+    /// `claims` and the claims their links in force name at either end, `FOR KEY
+    /// SHARE` in id order: those with an id above `after` and below `before`.
+    async fn lock_claims_of_links_between_conn(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+        after: Option<Uuid>,
+        before: Option<Uuid>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"-- VISIBILITY-EXEMPT: WRITE path (locks); it returns nothing about a row.
+            WITH far AS (
+                SELECT e.target_id AS id, e.target_type::text AS kind FROM edges e
+                 WHERE e.source_id = ANY($1) AND e.source_type = 'claim' AND e.valid_to IS NULL
+                UNION
+                SELECT e.source_id, e.source_type::text FROM edges e
+                 WHERE e.target_id = ANY($1) AND e.target_type = 'claim' AND e.valid_to IS NULL
+            )
+            SELECT 1 FROM claims c
+             WHERE c.id = ANY($1 || ARRAY(
+                       SELECT f.id FROM far f WHERE f.kind = 'claim'
+                       UNION
+                       SELECT v.claim_id FROM far f JOIN evidence v ON v.id = f.id
+                        WHERE f.kind = 'evidence'))
+               AND ($2::uuid IS NULL OR c.id > $2) AND ($3::uuid IS NULL OR c.id < $3)
+             ORDER BY c.id FOR KEY SHARE"#,
+        )
+        .bind(claims)
+        .bind(after)
+        .bind(before)
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 

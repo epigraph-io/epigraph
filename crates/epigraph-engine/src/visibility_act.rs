@@ -369,7 +369,8 @@
 //! 2. the rows of every workflow it concerns, all generations, in id order and
 //!    in one pass: the named workflow's, and those whose plans hold a claim it
 //!    takes. Every plan edit, and an ingest that adds a generation, takes them
-//!    before its claims too;
+//!    before its claims too, and so does a writer of a link to or from a workflow
+//!    (544). The act asks for them in short turns, for at most 5 s (545);
 //! 3. the claims, in id order (for a share, 479's one statement);
 //! 4. their edges;
 //! 5. the membership of the communities the claims have a stored belief for,
@@ -407,7 +408,9 @@
 //! it only when the act removes no current reader (`readers_losing = 0`) or
 //! when it falls inside the undo window of the caller's own publicize or
 //! share of those claims, and nobody outside the narrower audience has built
-//! on them since (R8). The window alone also admits a claim someone else
+//! on them since (R8). A link written while the narrowing waits for its locks
+//! does not count: it is narrowed with the claims, and the next request finds
+//! it (545). The window alone also admits a claim someone else
 //! wrote, while the caller's act is still the latest (migration 455); every
 //! other narrowing is refused with `SHR11` and stays an operator act
 //! (`docs/tenancy/share-with-team.md` section 4.5). Taking back a share or a
@@ -709,7 +712,7 @@ async fn lock_plans(
     plans: &[Uuid],
 ) -> Result<(), VisibilityActError> {
     if !plans.is_empty() {
-        WorkflowRepository::lock_lineages_for_deprecation(&mut *conn, plans).await?;
+        WorkflowRepository::lock_lineages_for_audience_change(&mut *conn, plans).await?;
     }
     Ok(())
 }
@@ -791,9 +794,12 @@ pub async fn narrow_claims(
     }
     let plans = if to == NarrowTo::Private {
         let plans = plans_concerned(&mut *conn, viewer, claim_ids, workflow_ids).await?;
+        // Before the first wait: a link that lands during it does not refuse.
+        ClaimRepository::note_links_before_take_back_conn(&mut *conn, claim_ids, &plans).await?;
         lock_plans(&mut *conn, &plans).await?;
         plans
     } else {
+        // The definer reads the links itself, before the only wait there is.
         Vec::new()
     };
     let results = if claim_ids.is_empty() && !workflow_ids.is_empty() {

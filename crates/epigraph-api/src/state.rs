@@ -1609,6 +1609,41 @@ const MIGRATION_494_MARKERS: &[&str] = &[
     "epigraph_run_revision_recorded",
 ];
 
+/// The tenancy triggers **migration 544** (backlog wave e9) adds, as
+/// `(relation, trigger)`: a change of audience of a row that can be the end of a
+/// link waits for the links being written to it, and an application session
+/// makes no private link public. Dropped, each errors nowhere: a link can stay
+/// readable to those its end no longer admits.
+///
+/// Required **only when one of [`MIGRATION_544_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_544: &[(&str, &str)] = &[
+    ("agents", "zz_waits_for_links"),
+    ("analyses", "zz_waits_for_links"),
+    ("claims", "zz_waits_for_links"),
+    ("communities", "zz_waits_for_links"),
+    ("contexts", "zz_waits_for_links"),
+    ("evidence", "zz_waits_for_links"),
+    ("experiment_results", "zz_waits_for_links"),
+    ("experiments", "zz_waits_for_links"),
+    ("frames", "zz_waits_for_links"),
+    ("papers", "zz_waits_for_links"),
+    ("perspectives", "zz_waits_for_links"),
+    ("workflows", "zz_waits_for_links"),
+    ("edges", "edges_ends_exist"),
+    ("edges", "edges_tenancy_no_widening"),
+];
+
+/// The markers that migration 544 has run: its functions. Its documented undo
+/// (`docs/runbooks/544-undo.sql`) drops them with the triggers.
+#[cfg(feature = "db")]
+const MIGRATION_544_MARKERS: &[&str] = &[
+    "epigraph_lock_edge_ends",
+    "epigraph_audience_change_waits_for_links",
+    "epigraph_edges_no_widening",
+];
+
 /// The tenancy triggers **migration 426** (backlog 75d6dd3c) adds, as
 /// `(relation, trigger)`: the stamps that give an `experiments` row its
 /// hypothesis claim's pair and an `experiment_results` row its experiment's
@@ -2653,6 +2688,8 @@ impl AppState {
     ///     functions — is present.
     ///   * [`TENANCY_TRIGGERS_494`] is required only once any of
     ///     [`MIGRATION_494_MARKERS`] — 494's run guards — is present.
+    ///   * [`TENANCY_TRIGGERS_544`] is required only once any of
+    ///     [`MIGRATION_544_MARKERS`] — 544's lock functions — is present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2683,7 +2720,10 @@ impl AppState {
                                      'claims_resolution_width_guard', \
                                      'claims_resolution_not_retired', \
                                      'challenges_resolution_withdrawn', \
-                                     'claim_encryption_scrubs_resolutions')) \
+                                     'claim_encryption_scrubs_resolutions', \
+                                     'zz_waits_for_links', \
+                                     'edges_ends_exist', \
+                                     'edges_tenancy_no_widening')) \
               ORDER BY c.relname, t.tgname",
         )
         .fetch_all(pool)
@@ -2722,6 +2762,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_471.iter())
                 .chain(TENANCY_TRIGGERS_472.iter())
                 .chain(TENANCY_TRIGGERS_494.iter())
+                .chain(TENANCY_TRIGGERS_544.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2737,8 +2778,8 @@ impl AppState {
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
         // One read for every marker-gated tier (210's, 240's, 363's, 368's,
-        // 420's, 421's, 426's, 449's, 452's, 457's, 472's and 494's), so the boot check keeps a
-        // single catalog probe.
+        // 420's, 421's, 426's, 449's, 452's, 457's, 472's, 494's and 544's), so the boot check
+        // keeps a single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
                JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -2760,6 +2801,7 @@ impl AppState {
                 .chain(MIGRATION_471_MARKERS.iter().copied())
                 .chain(MIGRATION_472_MARKERS.iter().copied())
                 .chain(MIGRATION_494_MARKERS.iter().copied())
+                .chain(MIGRATION_544_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2804,6 +2846,9 @@ impl AppState {
         let migration_494_applied = markers
             .iter()
             .any(|m| MIGRATION_494_MARKERS.contains(&m.as_str()));
+        let migration_544_applied = markers
+            .iter()
+            .any(|m| MIGRATION_544_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2861,6 +2906,9 @@ impl AppState {
         }
         if migration_494_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_494);
+        }
+        if migration_544_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_544);
         }
 
         let mut missing: Vec<String> = Vec::new();

@@ -497,7 +497,10 @@ async fn every_world_admitting_table_has_a_restrictive_update_policy(pool: PgPoo
 /// assigns `NEW.owner_group_id` from the endpoints, and 470's
 /// `edges_tenancy_declared_guard`, which assigns the tuple the edge's
 /// declaration and its endpoints allow). 117's WITH CHECK judges the row both
-/// leave. A second table that did would re-own a row without naming the owner
+/// leave. 546's `edges_tenancy_source_link_hold` is on the list because it
+/// assigns the column too, but it can only undo the first one's restamp: every
+/// column it sets takes the value the row had before the update, so it never
+/// names an owner of its own. The test reads that off its body. A second table that did would re-own a row without naming the owner
 /// column, which 115's guard does not see; it must get 117's policy first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn no_other_table_restamps_its_owner_on_update(pool: PgPool) {
@@ -517,9 +520,28 @@ async fn no_other_table_restamps_its_owner_on_update(pool: PgPool) {
     .expect("catalog");
     assert_eq!(
         rows,
-        ["edges_tenancy", "edges_tenancy_declared_guard"]
-            .map(|trigger| ("edges".to_string(), trigger.to_string())),
+        [
+            "edges_tenancy",
+            "edges_tenancy_declared_guard",
+            "edges_tenancy_source_link_hold"
+        ]
+        .map(|trigger| ("edges".to_string(), trigger.to_string())),
         "a BEFORE UPDATE trigger that restamps an owner appeared or moved"
+    );
+
+    let hold_sets: Vec<(String, String)> = sqlx::query_as(
+        "SELECT m[1], m[2] FROM pg_proc p, \
+                LATERAL regexp_matches(p.prosrc, 'NEW\\.(\\w+)\\s*:=\\s*([^;]+);', 'g') m \
+          WHERE p.oid = 'public.epigraph_edges_source_link_hold()'::regprocedure ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the hold's assignments");
+    assert_eq!(
+        hold_sets,
+        ["co_owner_group_id", "owner_group_id", "visibility"]
+            .map(|column| (column.to_string(), format!("OLD.{column}"))),
+        "the hold puts something other than the old tuple back"
     );
 }
 

@@ -24,8 +24,11 @@
 //! `edges_missing_factor`.
 //! `/ingest/document/spine` has no such step.
 //!
-//! An `/edges` or workflow write is not on the list: its belief wiring is
-//! best-effort, after the row it reports has committed.
+//! [`LINK_ROUTES`] write a link, or retire a claim in favour of another or undo that. The
+//! database locks what such a write names (migration 544), so it can lose the
+//! same conflict. Each answers a failure only for what it does before its one
+//! commit; the belief wiring of `/edges` and the cascade of a retirement come
+//! after it, are best-effort, and never end the request.
 
 use axum::{
     extract::{MatchedPath, Request},
@@ -64,9 +67,19 @@ pub const ATTACH_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/api/v1/submit/packet"),
 ];
 
+/// Every route that writes a link, or retires a claim in favour of another or
+/// undoes that, by method and route pattern.
+pub const LINK_ROUTES: &[(Method, &str)] = &[
+    (Method::POST, "/api/v1/claims/:id/dedup"),
+    (Method::POST, "/api/v1/claims/:id/supersede"),
+    (Method::POST, "/api/v1/claims/:id/undedup"),
+    (Method::POST, "/api/v1/edges"),
+    (Method::POST, "/api/v1/edges/hierarchical"),
+];
+
 /// Answers a fault whose cause was a lost lock conflict ([`LockConflict`]) as
-/// the retryable refusal, on [`ATTACH_ROUTES`] only. Any other response, and
-/// any other route's, passes through.
+/// the retryable refusal, on [`ATTACH_ROUTES`] and [`LINK_ROUTES`] only. Any other
+/// response, and any other route's, passes through.
 pub async fn answer_lock_conflict_as_retry(request: Request, next: Next) -> Response {
     let attaches = request
         .extensions()
@@ -74,6 +87,7 @@ pub async fn answer_lock_conflict_as_retry(request: Request, next: Next) -> Resp
         .is_some_and(|path| {
             ATTACH_ROUTES
                 .iter()
+                .chain(LINK_ROUTES)
                 .any(|(method, route)| method == request.method() && *route == path.as_str())
         });
     let response = next.run(request).await;

@@ -103,6 +103,7 @@ pub mod passkey;
 pub mod passkey_ceremony;
 pub mod person_team_group;
 pub mod perspective;
+pub mod plan_kept_link;
 pub mod policy;
 pub mod privatization;
 pub mod provenance;

@@ -564,7 +564,7 @@ async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
     let t = team(&pool, "team").await;
     let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
     let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
-    let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-stranger").await;
+    let (carol, carols) = fixture::seed_agent_with_group(&pool, "vis-stranger").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
 
@@ -594,6 +594,13 @@ async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("edge");
+    // Carol stated it, so it goes public with the claim (migration 546).
+    sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(carols)
+        .execute(&pool)
+        .await
+        .expect("the writer of the edge");
     assert_eq!(
         tenancy(&pool, "edges", edge).await.0,
         "group",
@@ -1042,11 +1049,14 @@ async fn a_temp_table_planted_by_the_caller_cannot_steer_publicize_or_share(pool
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Waits until some backend is blocked by `holder` (the test's own open
-/// transaction, so nothing else can match), or panics.
+/// transaction, so nothing else can match), or sleeps between two looks at a claim
+/// (an act, migration 545), or panics.
 async fn wait_until_blocked_by(pool: &PgPool, holder: i32) {
     for _ in 0..400 {
         let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 OR (datname = current_database() AND wait_event = 'PgSleep')",
         )
         .bind(holder)
         .fetch_one(pool)
@@ -1991,12 +2001,12 @@ async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
     }
 }
 
-/// An act PostgreSQL aborts to break a deadlock with another change answers
-/// as a refusal that says to retry, not as a server fault; nothing moved, and
-/// the retry then goes through.
+/// A share whose claim another transaction keeps in use answers, after its
+/// bounded wait, as a refusal that says to retry, not as a server fault; nothing
+/// moved, and the retry then goes through. Mutation: leave the sentence out of
+/// `lock_conflict::is_answer`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
-    deadlock::slow_check(&pool).await;
+async fn a_share_of_a_claim_in_use_asks_for_a_retry(pool: PgPool) {
     let s = app_role(&pool).await;
     let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
     let t = team(&pool, "a team").await;
@@ -2019,9 +2029,13 @@ async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
             Some(&own),
         )
     };
-    let err = deadlock::as_victim(&pool, [a, b], share())
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM claims WHERE id = $1 FOR KEY SHARE")
+        .bind(b)
+        .execute(&mut *other)
         .await
-        .expect_err("the act was the victim");
+        .expect("what a link to it holds");
+    let err = share().await.expect_err("the claim is in use");
     assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
     assert!(err.message.contains("retry"), "{err:?}");
     let data = err.data.clone().expect("the refusal's data");
@@ -2033,7 +2047,41 @@ async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
             ("group".to_string(), home)
         );
     }
+    other.rollback().await.expect("rollback");
     share().await.expect("the retry shares both");
+}
+
+/// A share that another change of the same two claims, taken in the opposite
+/// order, would deadlock with gives way to it and then goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_gives_way_to_another_change_of_its_claims(pool: PgPool) {
+    deadlock::slow_check(&pool).await;
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let a = fixture::seed_group_claim(&pool, alice, home, "one").await;
+    let b = fixture::seed_group_claim(&pool, alice, home, "the other").await;
+    let v = viewer(&pool, alice).await;
+    let own = token(alice);
+    let share = share_claims_with_team(
+        &s.server,
+        &v,
+        ShareClaimsWithTeamParams {
+            claim_ids: vec![a.to_string(), b.to_string()],
+            dry_run: Some(false),
+            group_id: t.to_string(),
+            reason: "test".to_string(),
+            ..Default::default()
+        },
+        Some(&own),
+    );
+    deadlock::in_a_circle(&pool, [a, b], share)
+        .await
+        .expect("neither is ended");
+    for id in [a, b] {
+        assert_eq!(tenancy(&pool, "claims", id).await, ("group".to_string(), t));
+    }
 }
 
 /// The stored VOI score of `claim`, if it has one.
