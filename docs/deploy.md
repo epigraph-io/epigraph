@@ -1889,6 +1889,17 @@ receives nothing.
   `experiment search-methods` run `protocol_gen` and `method_search` as the same
   agent, so those three are deployed together: an `experiment` of this version
   passes `--agent-id`, which an older `protocol_gen` or `method_search` refuses.
+- **The protocol of a hypothesis that is not public needs a named file.**
+  `protocol_gen` and `experiment design --llm` stop before the model call when
+  such a hypothesis comes without `--output`. The file, and each folder made for
+  it, is readable by its owner alone. `--overwrite` puts a new file in the place
+  of the old one, so the run needs write access to the folder, and the new file
+  belongs to the user who runs it. A link, or anything else that is not a
+  regular file, is refused at that path. Install the two programs together: only
+  `protocol_gen` decides whether its default path may be used.
+- **`POST /api/v1/reasoning-traces` refuses inputs it cannot read** with `400`;
+  it used to store the trace without them. `inputs` is a list of
+  `{"type": "claim" | "evidence", "id": <uuid>}`; absent or null is none.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
   in evidence on the hypothesis. A `source` that is a claim id (bare or as

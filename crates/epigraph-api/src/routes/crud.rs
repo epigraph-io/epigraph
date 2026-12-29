@@ -656,7 +656,9 @@ pub struct CreateReasoningTraceRequest {
     pub confidence: f64,
     /// Human-readable explanation
     pub explanation: String,
-    /// Structured inputs (parent claim IDs, evidence IDs, etc.)
+    /// What the reasoning used: a list of `{"type": "claim", "id": <uuid>}` and
+    /// `{"type": "evidence", "id": <uuid>}`. Absent or null is no inputs;
+    /// anything else that is not such a list is refused.
     pub inputs: Option<serde_json::Value>,
 }
 
@@ -741,10 +743,15 @@ pub async fn create_reasoning_trace(
     };
 
     // Parse inputs
-    let inputs: Vec<TraceInput> = if let Some(ref inputs_json) = request.inputs {
-        serde_json::from_value(inputs_json.clone()).unwrap_or_default()
-    } else {
-        vec![]
+    let inputs: Vec<TraceInput> = match request.inputs {
+        // The parser's own message can repeat what was sent, so it is not passed on.
+        Some(inputs) => serde_json::from_value(inputs).map_err(|_| ApiError::ValidationError {
+            field: "inputs".to_string(),
+            reason: "inputs must be a list of {\"type\": \"claim\", \"id\": <uuid>} or \
+                     {\"type\": \"evidence\", \"id\": <uuid>}; nothing was stored"
+                .to_string(),
+        })?,
+        None => vec![],
     };
 
     let refused = |e: &epigraph_db::DbError| {

@@ -87,7 +87,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. Runs as the agent named by `--agent-id` (or `EPIGRAPH_AGENT_ID`) on `DATABASE_URL`, and reads and writes only what that agent may. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. Runs as the agent named by `--agent-id`, like `hypothesis`; `design --llm` and `search-methods` run `protocol_gen` and `method_search` as the same agent. |
 | `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. Runs as the agent named by `--agent-id`, like `hypothesis`. |
-| `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis, from the claims every reader of the hypothesis may read. Keeps an existing protocol unless `--overwrite` is given. Runs as the agent named by `--agent-id`, like `hypothesis`. |
+| `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis, from the claims every reader of the hypothesis may read. Keeps an existing protocol unless `--overwrite` is given. A hypothesis that is not public needs a file named with `--output`, which only its owner can open. Runs as the agent named by `--agent-id`, like `hypothesis`. |
 
 ## Examples
 
