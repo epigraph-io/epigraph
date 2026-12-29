@@ -17,10 +17,11 @@
 -- keeps 284's rule. A private link with NO declaration takes the meet of its ends
 -- when each of its groups was one of theirs before the move. When it has a group
 -- neither end was private to, it keeps its own groups and is asked for its ends'
--- too, as if it had declared them (396 does the same for the links of a claim's
--- evidence); where that is more than two groups, the pair is recorded as its
--- declaration and the link is held (470). So a link of a third group stays that
--- group's, and a move opens it to nobody else.
+-- too, as if it had declared them (284); where that is more than two groups, the
+-- pair is recorded as its declaration and the link is held (470). So this trigger
+-- leaves a link of a third group that group's, and opens it to nobody else. That
+-- is said of the links named above, which this trigger re-meets. The links of a
+-- claim's evidence are not among them: they have a rule of their own (396, 516).
 --
 -- The rows that follow a claim have their new pair by then: 472's and 426's
 -- follows are row triggers, and this is a statement trigger. Locks: the rows
@@ -31,8 +32,9 @@
 -- (`PrivatizationRepository::give_back_boundary_meet_conn`). What a link with
 -- a group of its own was cannot be told from it afterwards, so a privatization
 -- plan's job notes it in `plan_kept_links` before it moves an end, and the revert
--- gives it back from there (`PlanKeptLink`). The job's maintenance session alone
--- reads the table.
+-- gives it back from there (`PlanKeptLink`). After two plans on one claim, both
+-- reverted, such a link can stay narrower than it was. The job's maintenance
+-- session alone reads the table.
 --
 -- ===================================================================
 -- 2. A PUBLISH AND THE GROUP THAT STATES THE LINK
@@ -524,7 +526,7 @@ COMMENT ON TABLE public.plan_kept_links IS
     'Migration 546: the private links with no declaration that belonged to a group neither end was '
     'private to when a privatization plan moved an end. `origin` is (owner, co-owner) before the first '
     'move, `ends` the meet of the ends then, `stands` (owner, co-owner, declared owner, declared '
-    'co-owner) as the plans'' job last wrote it. A revert reads it to give the link back exactly, '
+    'co-owner) as the plans'' job last wrote it. A revert reads it to give the link back, '
     'and passes a link that has another tuple by now. Read and written by the job alone.';
 
 REVOKE ALL ON public.plan_kept_links FROM PUBLIC;

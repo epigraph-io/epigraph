@@ -126,7 +126,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-cli/src/operator/hallucination_screen.rs", Maintenance, "contradictions orphans snowballs*3", "operator act: screen of stored claims for an operator to review"),
     ("crates/epigraph-cli/src/operator/legacy_dedup_residue.rs", Maintenance, "census_sql strip_batch", "operator act: strips markers an old dedup left"),
     ("crates/epigraph-cli/src/operator/reciprocal_edges.rs", Maintenance, "claim_facts on_retired_claim", "operator act: repairs edges written twice"),
-    ("crates/epigraph-cli/src/operator/regroup.rs", Maintenance, "claim_followers reverse_batch", "operator act: moves claims between groups"),
+    ("crates/epigraph-cli/src/operator/regroup.rs", Maintenance, "claim_followers reverse_batch states_after", "operator act: moves claims between groups; states_after predicts where the triggers move an analysis, and 472 counts its conclusions in every state"),
     ("crates/epigraph-cli/src/operator/reown_linked.rs", Maintenance, "candidates retired_left_behind", "operator act: moves claims to their owning team"),
     ("crates/epigraph-cli/src/operator/reown_seed.rs", Maintenance, "orphaned_seed_runs seed_claims", "operator act: moves seeded claims to their owning team"),
     ("crates/epigraph-cli/src/operator/reown_workflows.rs", Maintenance, "plan reverse_tx still_public", "operator act: moves workflows to their owning team"),
