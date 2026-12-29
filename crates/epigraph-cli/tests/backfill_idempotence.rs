@@ -1792,8 +1792,8 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// so its runbook goes before both; 430 re-states 406's share (whose body 406's undo
 /// checks), so its runbook goes before 426's; 455 re-states 430's share and
 /// 413's publicize, so its runbook goes before those; 456 re-states
-/// 455's share, 479 re-states 456's and 484 re-states 479's attach trigger, so
-/// theirs go first of all: 484's, 479's, 456's. 457's INSERT trigger
+/// 455's share, 479 re-states 456's, 484 re-states 479's attach trigger and 554
+/// 484's, so theirs go first of all: 554's, 484's, 479's, 456's. 457's INSERT trigger
 /// reads a column 421's undo drops, so its runbook goes before 421's. 449
 /// re-states none of them, but its vector store references 420's
 /// `embedding_spaces`, so its runbook goes before 420's.
@@ -1824,6 +1824,7 @@ async fn undo_to_below_258(pool: &PgPool) {
         "../../docs/runbooks/516-undo.sql",
         "../../docs/runbooks/503-undo.sql",
         "../../docs/runbooks/491-undo.sql",
+        "../../docs/runbooks/554-undo.sql",
         "../../docs/runbooks/484-undo.sql",
         "../../docs/runbooks/482-undo.sql",
         "../../docs/runbooks/479-undo.sql",

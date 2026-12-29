@@ -1529,6 +1529,15 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("516's undo applies first");
+    let undo_554 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/554-undo.sql"
+    ))
+    .expect("read 554's undo");
+    sqlx::raw_sql(&undo_554)
+        .execute(&pool)
+        .await
+        .expect("554's undo applies next");
     let undo_484 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/484-undo.sql"

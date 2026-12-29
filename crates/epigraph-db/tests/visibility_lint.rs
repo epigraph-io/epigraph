@@ -5902,6 +5902,16 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_with_source_url",
         "INSERT INTO `evidence`: the body of `evidence.rs::create` above, moved verbatim (the `query!` text is unchanged; only the `source_url` bind is now a parameter) so a caller can store a URL the evidence type has no slot for (MCP `empirical`, backlog 43ab8c73) and the combine step can key same-source re-observations on it (backlog 4c42c0bf). `create` delegates to it. Same argument as `create`: a write authorized by the table's `WITH CHECK` on the stamped connection, not an in-query predicate.",
     ),
+    (
+        "evidence.rs",
+        "create_for_owner",
+        "INSERT INTO `evidence` under a group the caller names (migration 554): the same insert as `create_with_source_url`, through the private `insert_with_edge`. A write; whether the session may store evidence for that group on that claim is decided by the trigger and the table's `WITH CHECK` on the stamped connection, so there is no viewer to take. Its one read is the owner of the row it has just written.",
+    ),
+    (
+        "evidence.rs",
+        "insert_with_edge",
+        "The private body of `create_with_source_url` and `create_for_owner`: the INSERT INTO `evidence`, its owner read back when one was named, the same-tenancy de-duplication and the claim edge. Same argument as `create_with_source_url`.",
+    ),
     // Backlog c7b9d39f / 74c48eb9: the edge reads that report `retired` judge
     // `valid_to` on the database clock, as `EDGE_IN_FORCE` does.
     (

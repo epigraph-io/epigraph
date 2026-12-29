@@ -1712,6 +1712,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_476 = repo_file("docs/runbooks/476-undo.sql");
     let undo_479 = repo_file("docs/runbooks/479-undo.sql");
     let undo_484 = repo_file("docs/runbooks/484-undo.sql");
+    let undo_554 = repo_file("docs/runbooks/554-undo.sql");
     let undo_516 = repo_file("docs/runbooks/516-undo.sql");
     let undo_503 = repo_file("docs/runbooks/503-undo.sql");
     // 517 re-states functions of 503, 476 and 406, so its undo runs first.
@@ -1733,6 +1734,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         (&undo_476, "516"),
         (&undo_516, ""),
         (&undo_476, "479"),
+        (&undo_554, ""),
         (&undo_484, ""),
         (&undo_479, ""),
         (&undo_476, "503"),

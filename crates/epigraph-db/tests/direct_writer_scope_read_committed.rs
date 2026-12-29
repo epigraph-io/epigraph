@@ -921,7 +921,8 @@ async fn writer_scope_catalog(
     .expect("catalog row")
 }
 
-/// After `docs/runbooks/484-undo.sql` (484 re-states 479's attach trigger),
+/// After `docs/runbooks/554-undo.sql` (554 re-states 484's attach trigger),
+/// `docs/runbooks/484-undo.sql` (484 re-states 479's attach trigger),
 /// `docs/runbooks/479-undo.sql` (479 re-states 456's share),
 /// `docs/runbooks/476-undo.sql` (476 re-states 406's paper step),
 /// `docs/runbooks/475-undo.sql` (475 re-states 406's edge follower),
@@ -957,6 +958,10 @@ async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("503's undo applies next (503 re-states 476's merge functions)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/554-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("554's undo applies next (554 re-states 484's attach trigger)");
     sqlx::raw_sql(&repo_text("docs/runbooks/484-undo.sql"))
         .execute(&pool)
         .await
