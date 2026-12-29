@@ -530,6 +530,29 @@ async fn fan(
     edges
 }
 
+/// Makes the edge `id` private to the other group, whatever its ends are; with
+/// triggers off. With `beside` it also takes that edge's place in either order.
+async fn make_theirs(pool: &PgPool, c: &Cast, id: Uuid, beside: Option<Uuid>) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    let made = sqlx::query(
+        "UPDATE edges e SET visibility = 'group', owner_group_id = $2, \
+                created_at = b.created_at, valid_from = b.valid_from \
+           FROM edges b WHERE e.id = $1 AND b.id = COALESCE($3, $1)",
+    )
+    .bind(id)
+    .bind(c.theirs)
+    .bind(beside)
+    .execute(&mut *tx)
+    .await
+    .expect("make the edge private");
+    assert_eq!(made.rows_affected(), 1);
+    tx.commit().await.expect("commit");
+}
+
 /// The readable edges of a [`fan`] in the order `instant` gives them, ties by id.
 fn in_order(edges: &[(Uuid, bool)], instant: impl Fn(usize) -> usize) -> Vec<Uuid> {
     let mut keyed: Vec<(usize, Uuid)> = edges
@@ -545,7 +568,8 @@ fn in_order(edges: &[(Uuid, bool)], instant: impl Fn(usize) -> usize) -> Vec<Uui
 /// A page is full and in order whatever share of the edges the viewer may not
 /// be shown: an unreadable end takes no place on it. In the first fan the first
 /// 200 edges of either order are hidden, so nothing near the start of a read can
-/// fill a page; in the second one edge in ten is.
+/// fill a page; in the second one edge in ten is. Among the readable edges of
+/// each is another group's private edge between two public claims: no page has it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_page_is_full_and_in_order_past_edges_that_are_not_shown(pool: PgPool) {
     for (n, most) in [(460, true), (300, false)] {
@@ -565,6 +589,14 @@ async fn a_page_is_full_and_in_order_past_edges_that_are_not_shown(pool: PgPool)
                 }
             })
             .await;
+            let open = c.node(&pool, "claim", Who::Public).await;
+            let (from, to) = match end {
+                EdgeEnd::Source => (c.hub, open),
+                EdgeEnd::Target => (open, c.hub),
+            };
+            let private = c.edge(&pool, (from, "claim"), (to, "claim"), false).await;
+            let beside = edges.iter().filter(|(_, readable)| *readable).nth(20);
+            make_theirs(&pool, &c, private, beside.map(|(id, _)| *id)).await;
             let newest_created = in_order(&edges, |k| k);
             let newest_valid = in_order(&edges, |k| n - k);
             let mut conn = pool.acquire().await.expect("acquire");
@@ -746,6 +778,15 @@ async fn the_retired_count_and_the_node_types_follow_the_ends(pool: PgPool) {
     // type whose other end is readable.
     c.edge(&pool, (c.hub, "span"), mine, false).await;
     c.edge(&pool, theirs, (c.hub, "node"), false).await;
+    assert_eq!(types(c.hub).await.expect("types"), ["claim", "span"]);
+    // Nor does another group's private edge name a type, though both of its ends
+    // are readable: "node" and "task" have no other edge with two such ends.
+    let open = (c.node(&pool, "paper", Who::Public).await, "paper");
+    c.edge(&pool, (c.hub, "task"), theirs, false).await;
+    for (source, target) in [(open, (c.hub, "node")), ((c.hub, "task"), open)] {
+        let private = c.edge(&pool, source, target, false).await;
+        make_theirs(&pool, &c, private, None).await;
+    }
     assert_eq!(types(c.hub).await.expect("types"), ["claim", "span"]);
     c.edge(&pool, mine, (c.hub, "node"), false).await;
     assert_eq!(
