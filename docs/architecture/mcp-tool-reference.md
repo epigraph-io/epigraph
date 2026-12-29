@@ -2647,6 +2647,7 @@ invalid params before anything is read.
 | Edges walked | supports, elaborates, decomposes_to (incoming); supersedes to the predecessor | supports, corroborates, elaborates, decomposes_to (incoming); supersedes (outgoing) |
 | `max_depth` | default 5, clamped to 1..=20 | default 4, clamped to 1..=8 |
 | `relationships` | refused (invalid params): the bundle walks a fixed set | optional filter over the set above; the direction per relationship is fixed |
+| `include_retired` | default false: a retired link (`edges.valid_to` reached) is not followed. True: it is, and the claim it leads from lists the parent in `retired_parent_ids` as well | default false, as for the bundle. True: such an edge carries `retired: true` |
 | `max_nodes`, `max_content_chars`, `max_output_chars` | applied | ignored; the chain walk has its own 500-node cap and returns full claim content |
 
 **Record ids in the bundle.** The bundle is JSON-LD with an inline `@context`,
@@ -2672,8 +2673,8 @@ with the same output. Cycles are reported in `cycles`, not raised as errors,
 and superseded ancestors are included with `is_current: false`.
 
 **`get_provenance_chain` (deprecated alias).** It keeps its own parameters
-(`claim_id`, `max_depth` default 4 clamped to 1..=8, `relationships`) and
-returns the chain shape plus
+(`claim_id`, `max_depth` default 4 clamped to 1..=8, `relationships`,
+`include_retired`) and returns the chain shape plus
 `deprecated: {"use": "get_provenance with shape=\"chain\"", "refuses_from": "2027-01-31"}`.
 From 2027-01-31 (the server's UTC date) it is refused before the caller is
 resolved, so nothing is read or written: JSON-RPC `-32600` (invalid request)

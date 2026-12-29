@@ -184,6 +184,7 @@ pub async fn get_provenance(
                 claim_id: params.claim_id,
                 max_depth: Some(max_depth),
                 relationships: params.relationships,
+                include_retired: params.include_retired,
             },
         )
         .await;
@@ -193,12 +194,13 @@ pub async fn get_provenance(
     let context = bundle_context(server.public_base_url.as_deref());
 
     let mut read = server.read_as(viewer, "get_provenance").await?;
-    let lineage = LineageRepository::get_lineage_conn(
+    let lineage = LineageRepository::get_lineage_marked_conn(
         &mut read,
         viewer,
         claim_id,
         Some(limits.max_depth),
         Some(limits.max_nodes),
+        params.include_retired.unwrap_or(false),
     )
     .await
     .map_err(internal_error)?;
@@ -267,6 +269,8 @@ struct Group {
     /// Deduplicated parents that are in the lineage; pruned to the emitted
     /// claims in the closure pass.
     parents: Vec<Uuid>,
+    /// The `parents` that only a retired link gives, pruned with them.
+    retired_parents: Vec<Uuid>,
     claim_entity: serde_json::Value,
     evidence_entities: Vec<serde_json::Value>,
     /// `(trace id, its parent_trace_ids that are in the lineage, entity)`;
@@ -274,6 +278,11 @@ struct Group {
     trace_entities: Vec<(Uuid, Vec<Uuid>, serde_json::Value)>,
     /// Some of this claim's evidence or traces were left out by the per-claim caps.
     capped: bool,
+}
+
+/// The `claim:<uuid>` references of `ids`.
+fn claim_refs(ids: &[Uuid]) -> Vec<String> {
+    ids.iter().map(|id| format!("claim:{id}")).collect()
 }
 
 /// Compact-JSON length of `v` plus one separating comma.
@@ -332,7 +341,7 @@ fn bundle_scaffold(
 ///   string fits the budget. The one exception is a target claim whose group
 ///   alone overruns it: the target is always emitted, and the bundle then
 ///   reports `budget_exhausted`.
-/// * Closure: `parent_ids`, `evidence_ids`, `parent_trace_ids` and
+/// * Closure: `parent_ids`, `retired_parent_ids`, `evidence_ids`, `parent_trace_ids` and
 ///   `topological_order` name only emitted entities.
 ///
 /// A claim among `uncommitted` carries its `candidate_state`; its siblings do
@@ -404,7 +413,7 @@ fn build_bundle(
             "content_chars": content_chars,
             "truth_value": lc.truth_value,
             "depth": lc.depth,
-            "parent_ids": parents.iter().map(|p| format!("claim:{p}")).collect::<Vec<_>>(),
+            "parent_ids": claim_refs(&parents),
             "evidence_ids": evidence.iter().map(|e| format!("evidence:{}", e.id)).collect::<Vec<_>>(),
             "evidence_count": evidence_count,
             "evidence_truncated": evidence_truncated,
@@ -413,6 +422,14 @@ fn build_bundle(
         });
         if let Some(state) = uncommitted.state_of(*id) {
             claim_entity["candidate_state"] = state.into();
+        }
+        let retired_parents: Vec<Uuid> = parents
+            .iter()
+            .copied()
+            .filter(|p| lineage.retired_links.contains(&(*id, *p)))
+            .collect();
+        if !retired_parents.is_empty() {
+            claim_entity["retired_parent_ids"] = claim_refs(&retired_parents).into();
         }
         let evidence_entities: Vec<serde_json::Value> = evidence
             .iter()
@@ -475,6 +492,7 @@ fn build_bundle(
         groups.push(Group {
             claim_id: *id,
             parents,
+            retired_parents,
             claim_entity,
             evidence_entities,
             trace_entities,
@@ -496,13 +514,15 @@ fn build_bundle(
     for g in groups {
         capped |= g.capped;
         let mut claim_entity = g.claim_entity;
-        claim_entity["parent_ids"] = g
-            .parents
-            .iter()
-            .filter(|p| emitted_claims.contains(p))
-            .map(|p| format!("claim:{p}"))
-            .collect::<Vec<_>>()
-            .into();
+        let emitted = |ids: Vec<Uuid>| -> Vec<Uuid> {
+            ids.into_iter()
+                .filter(|p| emitted_claims.contains(p))
+                .collect()
+        };
+        claim_entity["parent_ids"] = claim_refs(&emitted(g.parents)).into();
+        if !g.retired_parents.is_empty() {
+            claim_entity["retired_parent_ids"] = claim_refs(&emitted(g.retired_parents)).into();
+        }
         entities.push(claim_entity);
         evidence_entity_count += g.evidence_entities.len();
         entities.extend(g.evidence_entities);
@@ -714,7 +734,12 @@ mod tests {
         refs.extend(bundle["topological_order"].as_array().unwrap());
         for e in bundle["entities"].as_array().unwrap() {
             refs.push(&e["claim_id"]);
-            for f in ["parent_ids", "evidence_ids", "parent_trace_ids"] {
+            for f in [
+                "parent_ids",
+                "retired_parent_ids",
+                "evidence_ids",
+                "parent_trace_ids",
+            ] {
                 refs.extend(e[f].as_array().into_iter().flatten());
             }
         }
@@ -971,6 +996,7 @@ mod tests {
             shape: None,
             max_depth,
             relationships: None,
+            include_retired: None,
             max_nodes,
             max_content_chars,
             max_output_chars,

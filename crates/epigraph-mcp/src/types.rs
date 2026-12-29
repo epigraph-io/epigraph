@@ -666,6 +666,15 @@ pub struct GetProvenanceParams {
     pub relationships: Option<Vec<String>>,
 
     #[schemars(
+        description = "Also follow retired links (edges whose valid_to has passed). Default \
+                       false: a retired link is not part of the provenance. When true, each is \
+                       marked: bundle claims list `retired_parent_ids`, chain edges carry \
+                       `retired: true`."
+    )]
+    #[serde(default)]
+    pub include_retired: Option<bool>,
+
+    #[schemars(
         description = "Maximum number of claim nodes kept in the bundle. Default 50, \
                        clamped to 1..=500. The target claim plus its nearest ancestors \
                        are kept; `truncated: true` when the cap bit."
@@ -846,6 +855,14 @@ pub struct GetProvenanceChainParams {
     )]
     #[serde(default)]
     pub relationships: Option<Vec<String>>,
+
+    #[schemars(
+        description = "Also follow retired links (edges whose valid_to has passed). Default \
+                       false: a retired link is not part of the provenance. When true, such an \
+                       edge carries `retired: true`."
+    )]
+    #[serde(default)]
+    pub include_retired: Option<bool>,
 }
 
 // ── Memory ──
