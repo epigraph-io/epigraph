@@ -455,8 +455,9 @@ impl MatchCandidateRepo {
     /// rationale, [`VERDICT_BASIS_KEY`], and the digest of the claims' text in
     /// [`DECLINED_BASIS_KEY`] and [`FAILED_BASIS_KEY`]. Those two notes stay, so
     /// [`Self::promote_if_pending_conn`] refuses the pair as before. The verdict,
-    /// the score, the status and the scorer's features stay. The number of
-    /// candidates that held any; none on a second call.
+    /// the score, the status and the scorer's features stay. Then the same words
+    /// from the links the matcher wrote ([`clear_link_words_conn`]). The number of
+    /// candidates and links that held any; none on a second call.
     ///
     /// For the seal, on its connection, after it locked the claims. The
     /// candidates are locked in id order, so two seals that share some do not
@@ -498,7 +499,7 @@ impl MatchCandidateRepo {
         .bind(FAILED_BASIS_KEY)
         .execute(&mut *conn)
         .await?;
-        Ok(done.rows_affected())
+        Ok(done.rows_affected() + clear_link_words_conn(conn, sealed).await?)
     }
 
     /// Which of `pairs` (each `(least, greatest)`, as the table stores them)
@@ -1397,6 +1398,44 @@ impl MatchCandidateRepo {
         }
         q.fetch_all(&mut *conn).await
     }
+}
+
+/// Take the verifier's rationale and the three notes in `features` off every link
+/// of `sealed` that carries the matcher's `source`, a retracted one included. The
+/// ids, the scores, the verdict and `decided_by` stay. How many links held any.
+///
+/// The links are locked in id order, after the candidates, as a retirement takes
+/// them. The matcher writes its link in the transaction that stored the words on
+/// the candidate, under the claims' lock that migration 542's trigger took, and
+/// copies them from that row. So a link is here to be cleared or has no words.
+async fn clear_link_words_conn(
+    conn: &mut sqlx::PgConnection,
+    sealed: &[Uuid],
+) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "WITH held AS MATERIALIZED (
+             SELECT e.id FROM edges e
+             WHERE ((e.source_type = 'claim' AND e.source_id = ANY($1))
+                    OR (e.target_type = 'claim' AND e.target_id = ANY($1)))
+               AND e.properties ->> 'source' = 'cross_source_matcher'
+               AND (e.properties ->> 'verifier_rationale' IS NOT NULL
+                    OR (jsonb_typeof(e.properties -> 'features') = 'object'
+                        AND e.properties -> 'features' ?| $2))
+             ORDER BY e.id FOR UPDATE
+         )
+         UPDATE edges e
+            SET properties = (e.properties - 'verifier_rationale')
+                    || CASE WHEN jsonb_typeof(e.properties -> 'features') = 'object'
+                            THEN jsonb_build_object('features',
+                                    (e.properties -> 'features') - $2)
+                            ELSE '{}'::jsonb END
+           FROM held WHERE e.id = held.id",
+    )
+    .bind(sealed)
+    .bind([VERDICT_BASIS_KEY, DECLINED_BASIS_KEY, FAILED_BASIS_KEY].map(str::to_string))
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// The candidate's committed status and verdict, and whether the verifier

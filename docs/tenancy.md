@@ -3083,18 +3083,23 @@ plaintext is one `pg_dump` away.
   later seal leaves that row as it is, readable to the admin who made the edit
   and to instance admins (where admin scopes are armed, only while elevated). The
   seal preview says so in `side_effects.stays_plaintext`.
-- **The cross-source matcher's words go from its candidates, not from its links.**
+- **The cross-source matcher's words go from its candidates and from its links.**
   A seal clears the verifier's rationale, and what its notes hold that is made
   from the text, from every `match_candidates` row of the claims it seals, and
   migration 542's trigger stores none while a claim of the pair is sealed. That
   the verifier declined or failed on the pair stays noted, and a promotion is
   refused for it as before. A sealed claim is not offered to the matcher or to a
   rerank run. An unseal does not bring the words back.
-  A link the matcher wrote before the seal keeps its properties, as every link of
-  the claim does; the preview says so.
+  The seal takes the same words off the links the matcher wrote to the claims it
+  seals (those with `source: "cross_source_matcher"`), retracted ones too; their
+  ids, scores, verdict and `decided_by` stay. A signed link that loses words this
+  way reports that it changed since it was signed. A link that somebody else wrote
+  before the seal keeps its properties. A claim sealed by an older binary keeps
+  the words on its links.
 - **Belief inputs and edge properties are not sealed.** The numbers, evidence type
   and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
-  and the properties its edges had before the seal stay readable. The seal preview
+  and the properties its edges had before the seal, but for the matcher's words
+  (above), stay readable. The seal preview
   says so in `side_effects.stays_plaintext`.
 - **A link a caller writes to a sealed claim keeps no words of its properties.**
   `link_epistemic`, `batch_link_epistemic`, `stage_candidate_edge`,

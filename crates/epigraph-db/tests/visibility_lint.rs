@@ -4118,9 +4118,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "match_candidate.rs",
         "clear_words_of_sealed_conn",
-        "WRITE: clears the verifier's words from the candidates of the claims a seal covers, and \
-         returns a count. Called only by `seal_claims_conn`, bounded to the claims it sealed, in \
-         its maintenance transaction.",
+        "WRITE: clears the verifier's words from the candidates of the claims a seal covers and \
+         from the links the matcher wrote to them, and returns a count. Called only by \
+         `seal_claims_conn`, bounded to the claims it sealed, in its maintenance transaction.",
+    ),
+    (
+        "match_candidate.rs",
+        "clear_link_words_conn",
+        "WRITE: the part of `clear_words_of_sealed_conn` that covers the links, for the same \
+         claims, in the same transaction; it returns a count.",
     ),
     (
         "match_candidate.rs",
