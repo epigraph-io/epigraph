@@ -10,6 +10,8 @@
 --    from the claim's group opened to exactly that audience. An act counts once: a
 --    `paper.narrowed` row names, for each document that went back, the act it undid, so a
 --    document somebody opens again later in another way is not taken back for the old one.
+--    An operator's own narrowing writes no such row: a document narrowed by hand and
+--    opened again in another way is still taken back for the first act.
 --    A document that was public from the start is neither moved nor listed. So is one that
 --    was merged into another group's row of the same document (`epigraph_revert_paper_merge`
 --    undoes that).
@@ -26,6 +28,8 @@
 --    `processed_by` stamp from before the act or by a reader of the group, without which no
 --    ingested document would ever go back. A document whose group has meanwhile stored a
 --    row of the same key stays too: `kept`, `newer_copy`. The claims go back either way.
+--    An ingest is dated by the start of its transaction: one that began before the act and
+--    ended after it does not count, only the public claims it linked do.
 --    When a share is taken back, 406's guard is told of the move and does not count, so the
 --    count is made after it; the credit of an author the same share opened does not count,
 --    as that record goes back in the next step.
