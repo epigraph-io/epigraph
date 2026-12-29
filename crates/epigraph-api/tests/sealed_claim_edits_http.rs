@@ -17,6 +17,9 @@
 //! `POST /api/v1/claims/:id/challenge`, and a conflict decided against a sealed
 //! claim, are for a member who can open it; anyone else is the same 409.
 //!
+//! The link routes write a link to a sealed claim, and patch one, without the
+//! words of its properties, and the answer says so.
+//!
 //! `POST /api/v1/claims/:id/dedup` and `/retract` stand on a sealed claim; the
 //! text of their reason is then kept in no table and no log line, and the
 //! answer says so.
@@ -30,6 +33,7 @@
 //! `refuse_unlisted_words_on_sealed_claim` answering `Ok(())`
 //! (`epigraph-engine/src/sealed_bba.rs`) the belief-input test fails. With
 //! `refuse_challenge_of_unopened_conn` answering `Ok(())` the challenge test
+//! fails. With `withhold_link_words_conn` answering `Ok(false)` the link test
 //! fails.
 
 mod viewer_fixture;
@@ -40,7 +44,7 @@ use axum::routing::{patch, post};
 use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::{
-    assess, bba_retract, belief, challenge, claims, conflicts, versioning, workflows,
+    assess, bba_retract, belief, challenge, claims, conflicts, edges, versioning, workflows,
 };
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::repos::mass_function::SEALED_RETRACT_REASON;
@@ -105,6 +109,17 @@ async fn app(pool: &PgPool) -> axum::Router {
             "/api/v1/mass-functions/:id/unretract",
             post(bba_retract::unretract_bba),
         )
+        .route("/api/v1/edges", post(edges::create_edge))
+        .route(
+            "/api/v1/edges/hierarchical",
+            post(edges::create_hierarchical_edge),
+        )
+        .route("/api/v1/edges/:id", patch(edges::patch_edge))
+        .route(
+            "/api/v1/candidates/edges",
+            post(edges::stage_candidate_edge),
+        )
+        .route("/api/v1/claims/:id/relate", post(edges::relate_claims))
         .route(
             "/api/v1/workflows/:id/outcome",
             post(workflows::report_outcome),
@@ -815,5 +830,106 @@ async fn a_sealed_claim_is_challenged_by_a_key_holder_only(pool: PgPool) {
         let (status, answer) = send(&app, &token(who, who, &scopes), "POST", &uri, &body).await;
         assert!((200..300).contains(&status), "{route}: {status} {answer}");
         assert_eq!(challenges().await.expect("count"), n as i64 + 1, "{route}");
+    }
+}
+
+/// Every route that writes a caller's properties on a link between two claims:
+/// one to a sealed claim stands, from either end, with its number and without
+/// its words, in the row, its event and its ledger entry alike, and the answer
+/// says so. Between open claims the same call keeps them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_to_a_sealed_claim_carries_no_word(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-link").await;
+    let scopes = ["claims:read", "edges:write"];
+    oauth_client(&pool, agent, &scopes).await;
+    let auth = token(agent, agent, &scopes);
+    let properties = json!({ "strength": 0.4, "note": WORD, WORD: 1 });
+    // Open claims last: from then on the word is on record.
+    for sealed in [Some(0), Some(1), None] {
+        for route in ["create", "stage", "hierarchical", "relate", "patch"] {
+            let what = format!("{route}, sealed {sealed:?}");
+            let a = seed_group_claim(&pool, agent, group, &format!("{what} a")).await;
+            let b = seed_group_claim(&pool, agent, group, &format!("{what} b")).await;
+            if let Some(which) = sealed {
+                seal(&pool, [a, b][which], group).await;
+            }
+            let create = |properties: &Value| {
+                json!({
+                    "source_id": a, "source_type": "claim", "target_id": b, "target_type": "claim",
+                    "relationship": "supports", "properties": properties,
+                })
+            };
+            let (method, uri, body) = match route {
+                "create" => ("POST", "/api/v1/edges".to_string(), create(&properties)),
+                "stage" => (
+                    "POST",
+                    "/api/v1/candidates/edges".to_string(),
+                    json!({
+                        "source_id": a, "target_id": b, "relationship": "supports",
+                        "properties": properties,
+                    }),
+                ),
+                "hierarchical" => (
+                    "POST",
+                    "/api/v1/edges/hierarchical".to_string(),
+                    json!({
+                        "source_claim_id": a, "target_claim_id": b,
+                        "relationship": "section_follows", "properties": properties,
+                    }),
+                ),
+                "relate" => (
+                    "POST",
+                    format!("/api/v1/claims/{a}/relate"),
+                    json!({ "target_claim_id": b, "properties": properties }),
+                ),
+                _ => {
+                    let made = create(&json!({}));
+                    let (status, made) = send(&app, &auth, "POST", "/api/v1/edges", &made).await;
+                    assert_eq!(status, 201, "the link to patch: {made}");
+                    let id = made["id"].as_str().expect("the link's id");
+                    (
+                        "PATCH",
+                        format!("/api/v1/edges/{id}"),
+                        json!({ "properties": properties }),
+                    )
+                }
+            };
+            let (status, answer) = send(&app, &auth, method, &uri, &body).await;
+            assert!((200..300).contains(&status), "{what}: {status} {answer}");
+            let stored: Vec<Value> = sqlx::query_scalar(
+                "SELECT properties FROM edges WHERE source_id = ANY($1) AND target_id = ANY($1)",
+            )
+            .bind(vec![a, b])
+            .fetch_all(&pool)
+            .await
+            .expect("the links");
+            assert_eq!(stored.len(), 1 + usize::from(route == "relate"), "{what}");
+            for stored in &stored {
+                if sealed.is_some() {
+                    assert_eq!(
+                        *stored,
+                        json!({ "strength": 0.4, "properties_withheld": "claim_sealed" }),
+                        "{what}"
+                    );
+                } else {
+                    assert_eq!(*stored, properties, "CONTROL {what}");
+                }
+            }
+            if ["hierarchical", "relate"].contains(&route) {
+                let said = answer.get("properties_withheld").and_then(Value::as_str);
+                let notice = epigraph_db::PROPERTIES_WITHHELD_NOTICE;
+                assert_eq!(said, sealed.map(|_| notice), "{what}: {answer}");
+            } else {
+                assert_eq!(answer["properties"], stored[0], "{what}: {answer}");
+            }
+            if sealed.is_some() {
+                assert_eq!(
+                    tables_with_word(&pool).await,
+                    Vec::<String>::new(),
+                    "{what}"
+                );
+            }
+        }
     }
 }

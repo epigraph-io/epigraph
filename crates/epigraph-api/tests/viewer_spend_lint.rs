@@ -927,6 +927,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // binding records, identity data every session reads). write: the
     // `edge.added` event and the edge's `provenance_log` row, appended on that
     // transaction (`WriteRecord`, backlogs 8fcc36a0, 49efaec1).
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "edges.rs",
         "create_edge_core",
@@ -953,15 +956,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "is_valid_entity_type",
             "valid_entity_type_names",
             "valid_entity_type_names",
+            "epigraph_db::withhold_link_words_conn",
         ],
     ),
     // gated (both claims through the viewer) then write.
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "edges.rs",
         "create_hierarchical_edge",
         &[
             "EdgeRepository::create_if_not_exists_signed_conn",
             "EdgeRepository::owned_by_session",
+            "epigraph_db::withhold_link_words_conn",
         ],
     ),
     // gated (`EdgeRepository::refusal_for`) then write; the `edge.deleted`
@@ -980,6 +988,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `provenance_log` row are appended on the patch's transaction (backlogs
     // 8fcc36a0, 49efaec1). stamped: the response's author record, as in
     // `list_edges`; no SQL: `slice::from_mut`.
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "edges.rs",
         "patch_edge",
@@ -988,10 +999,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "WriteRecord::edge_patched",
+            "epigraph_db::withhold_patched_link_words_conn",
             "slice::from_mut",
         ],
     ),
     // gated (both claims through the viewer) then write.
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "edges.rs",
         "relate_claims",
@@ -999,6 +1014,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
             "WriteRecord::edge_created",
+            "epigraph_db::withhold_link_words_conn",
         ],
     ),
     // gated (`require_writable_targets`) then write.

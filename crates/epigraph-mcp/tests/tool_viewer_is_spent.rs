@@ -963,6 +963,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped: `EdgeRepository::owned_by_session`, `screen_compound_target` (over a target
     // read through the viewer just before); audit: `record_link_edge`. As
     // `link_epistemic`'s own entries.
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "candidates.rs",
         "stage_candidate_edge",
@@ -974,6 +977,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_link_edge",
             "screen_compound_target",
             "upsert_link_edge",
+            "withhold_link_words",
         ],
     ),
     // write: `ChallengeRepository::create`; opener: `claim_helper::begin_author_stamped_tx`;
@@ -1410,6 +1414,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the database clock a
     // `valid_to: "now"` resolves to; it reads no row); stamped:
     // `AgentDisclosureRepository::redact_authored_edges`, on the patch's transaction.
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "edge_mutation.rs",
         "do_patch_edge",
@@ -1420,6 +1427,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::withdraw_edge_bbas_conn",
             "WriteRecord::edge_patched",
             "claim_helper::begin_author_stamped_tx",
+            "epigraph_db::withhold_patched_link_words_conn",
         ],
     ),
     // opener: `scoped`.
@@ -1777,12 +1785,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "GroupMembershipRepository::session_can_write_group_conn",
         ],
     ),
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "link_alternative.rs",
         "do_link_alternative",
         &[
             "EdgeRepository::create_symmetric_if_absent_returning_signed_conn",
             "claim_helper::begin_author_stamped_tx",
+            "epigraph_db::withhold_link_words_conn",
             "workflow_authority::record_workflow_write",
         ],
     ),
@@ -1794,6 +1806,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `lock_symmetric_pairs_conn`, advisory locks on the rows' claims, links and
     // symmetric pairs before the first row; they read nothing. Its endpoint
     // reads take the viewer.
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "batch_link_epistemic.rs",
         "batch_link_epistemic",
@@ -1803,6 +1818,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::lock_symmetric_pairs_conn",
             "claim_helper::begin_author_stamped_tx",
             "screen_compound_target",
+            "withhold_link_words",
         ],
     ),
     // One batch row, the same steps as `do_link_epistemic`: write:
@@ -1825,6 +1841,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // author-stamped transaction before any write; the text it screens is the target the caller
     // already read through the viewer); audit: `record_link_edge`
     // (`WriteRecord::edge_created`).
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "link_epistemic.rs",
         "do_link_epistemic",
@@ -1834,6 +1853,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_link_edge",
             "screen_compound_target",
             "upsert_link_edge",
+            "withhold_link_words",
         ],
     ),
     // stamped: `EdgeRepository::is_in_force`, a boolean about the edge the caller just
@@ -1863,6 +1883,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // 0239f852: whether the stamped session writes a non-public workflow endpoint's owner group,
     // and a public source end's (migration 413: the reference is its source end's group's), read
     // from the session's own writable set; one boolean each, no row).
+    // no words: on a sealed end only the listed wordless properties stay; the
+    // helper reads which end is sealed, on the write's transaction, and answers
+    // a boolean.
     (
         "link_hierarchical.rs",
         "do_link_hierarchical",
@@ -1882,6 +1905,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::workflows_executing_step_lineage",
             "WorkflowRepository::workflows_executing_step_lineage",
             "claim_helper::begin_author_stamped_tx",
+            "epigraph_db::withhold_link_words_conn",
             "workflow_authority::record_workflow_write",
         ],
     ),

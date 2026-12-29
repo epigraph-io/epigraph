@@ -26,6 +26,9 @@
 //! the record says that a reason was given and withheld
 //! ([`REASON_WITHHELD_KEY`]), and the answer says so
 //! ([`REASON_WITHHELD_NOTICE`]). [`either_sealed_conn`] decides it.
+//!
+//! A link a caller draws to a sealed claim, or patches, stands too, without the
+//! words of its properties ([`withhold_link_words_conn`]).
 
 use super::*;
 
@@ -250,6 +253,135 @@ pub async fn refuse_challenge_of_unopened_conn(
     })
 }
 
+/// The key a link's properties carry when some of them were not kept; its value
+/// is [`CLAIM_SEALED`].
+pub const PROPERTIES_WITHHELD_KEY: &str = "properties_withheld";
+
+/// What the answer of a tool that does not return the stored link says when
+/// some of its properties were not kept.
+pub const PROPERTIES_WITHHELD_NOTICE: &str =
+    "only listed keys with a number, a boolean or an id were kept, because a claim at an end of \
+     this link is sealed";
+
+/// The property keys a caller may set on a link of a sealed claim, each kept
+/// only with a value that holds no words ([`holds_no_words`]). A key is itself
+/// text of the caller's, so an unlisted one is not kept whatever its value.
+pub const SEALED_LINK_PROPERTIES: &[&str] = &[
+    "at_step",
+    "candidate_id",
+    "confidence",
+    "level",
+    "order",
+    "plan_index",
+    "position",
+    "score",
+    "sibling_order",
+    "similarity",
+    "strength",
+    "target_claim_id",
+    "weight",
+];
+
+fn holds_no_words(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => true,
+        serde_json::Value::String(s) => Uuid::parse_str(s).is_ok(),
+        _ => false,
+    }
+}
+
+/// Keep of `properties` what a link of a sealed claim may carry, and mark it
+/// ([`PROPERTIES_WITHHELD_KEY`]) when anything was dropped. Whether it was.
+fn withhold_words(properties: &mut serde_json::Value) -> bool {
+    let kept: serde_json::Map<String, serde_json::Value> = properties
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| {
+            SEALED_LINK_PROPERTIES.contains(&key.as_str()) && holds_no_words(value)
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if properties
+        .as_object()
+        .is_some_and(|all| all.len() == kept.len())
+    {
+        return false;
+    }
+    let mut kept = serde_json::Value::Object(kept);
+    kept[PROPERTIES_WITHHELD_KEY] = CLAIM_SEALED.into();
+    *properties = kept;
+    true
+}
+
+/// Take the caller's words out of the `properties` of a link about to be
+/// written between `ends` (each an id and its entity type), when an end is a
+/// sealed claim. Whether any were taken. A link itself says nothing of the
+/// claim's text, so it is admitted.
+///
+/// Call it before the write, so that the row, its signature, its event and its
+/// ledger entry all carry what is kept. It takes no lock: a seal leaves the
+/// properties of the links that are there, so a link that races one stands as
+/// a link written just before it does.
+///
+/// # Errors
+/// `DbError::QueryFailed` when the read fails.
+pub async fn withhold_link_words_conn(
+    conn: &mut sqlx::PgConnection,
+    ends: [(Uuid, &str); 2],
+    properties: Option<&mut serde_json::Value>,
+) -> Result<bool, DbError> {
+    let Some(properties) = properties else {
+        return Ok(false);
+    };
+    let claims: Vec<Uuid> = ends
+        .into_iter()
+        .filter(|(_, entity)| *entity == "claim")
+        .map(|(id, _)| id)
+        .collect();
+    let open = not_sealed_sql("c");
+    let sealed: bool = sqlx::query_scalar(&format!(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. Decides what the caller's own link records; not a disclosure to a caller.
+        SELECT EXISTS (SELECT 1 FROM claims c WHERE c.id = ANY($1) AND NOT {open})"#
+    ))
+    .bind(&claims)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(sealed && withhold_words(properties))
+}
+
+/// [`withhold_link_words_conn`] for the properties a patch merges into the link
+/// `edge`. `Ok(false)` for a link this session cannot read, which the patch
+/// answers as missing.
+///
+/// # Errors
+/// `DbError::QueryFailed` when a read fails.
+pub async fn withhold_patched_link_words_conn(
+    conn: &mut sqlx::PgConnection,
+    edge: Uuid,
+    properties: Option<&mut serde_json::Value>,
+) -> Result<bool, DbError> {
+    if properties.is_none() {
+        return Ok(false);
+    }
+    let ends: Option<(Uuid, String, Uuid, String)> = sqlx::query_as(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. Reads the ends of the link the caller's own patch changes; no row is returned to a caller.
+        SELECT source_id, source_type, target_id, target_type FROM edges WHERE id = $1"#,
+    )
+    .bind(edge)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((source, source_type, target, target_type)) = ends else {
+        return Ok(false);
+    };
+    withhold_link_words_conn(
+        conn,
+        [(source, &source_type), (target, &target_type)],
+        properties,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +399,35 @@ mod tests {
             "",
         ] {
             assert_eq!(claim_sealed_code(other), None, "{other}");
+        }
+    }
+
+    /// A listed key keeps a number, a boolean and an id; its words, an unlisted
+    /// key, a nested value and properties that are no object are not kept.
+    #[test]
+    fn a_sealed_claims_link_keeps_only_listed_wordless_properties() {
+        let id = Uuid::nil().to_string();
+        let mut wordless = serde_json::json!({"strength": 0.5, "target_claim_id": id});
+        let before = wordless.clone();
+        assert!(!withhold_words(&mut wordless));
+        assert_eq!(wordless, before);
+        let mut empty = serde_json::json!({});
+        assert!(!withhold_words(&mut empty));
+
+        let mut mixed = serde_json::json!({
+            "strength": 0.5, "weight": "heavy", "note": 1, "score": {"a": 1}, "order": [1],
+        });
+        assert!(withhold_words(&mut mixed));
+        assert_eq!(
+            mixed,
+            serde_json::json!({"strength": 0.5, "properties_withheld": "claim_sealed"})
+        );
+        for mut other in [serde_json::json!("words"), serde_json::json!(["words"])] {
+            assert!(withhold_words(&mut other));
+            assert_eq!(
+                other,
+                serde_json::json!({"properties_withheld": "claim_sealed"})
+            );
         }
     }
 

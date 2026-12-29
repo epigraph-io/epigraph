@@ -3925,6 +3925,20 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "withhold_link_words_conn",
+        "WRITE path: one boolean about the claims at the two ends of a link, on the transaction \
+         that is about to write it: is either sealed. It decides which of the caller's own \
+         properties are stored. Read under the caller's row security; it projects no row \
+         content.",
+    ),
+    (
+        "claim.rs",
+        "withhold_patched_link_words_conn",
+        "WRITE path: the ends of the ONE link the caller's patch names, read under the caller's \
+         row security for `withhold_link_words_conn` above and not returned.",
+    ),
+    (
+        "claim.rs",
         "refuse_uncommitted_claims",
         "WRITE path: under the claims' row locks, on the transaction of the act that is about to \
          supersede or consolidate them (supersede_act_conn, evolve_step_conn, \

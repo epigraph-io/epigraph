@@ -2217,6 +2217,14 @@ fallback. See docs/architecture/mcp-tool-overlaps.md.
 
 ## link_hierarchical
 
+**A sealed claim at an end.** The link is stored, and of its `properties` only
+listed keys (`epigraph_db::SEALED_LINK_PROPERTIES`) with a number, a boolean or
+an id. When something was dropped the stored link carries
+`properties_withheld: "claim_sealed"`, and the answer a `properties_withheld`
+note. The same holds for `link_epistemic`, `batch_link_epistemic` (on the row),
+`stage_candidate_edge`, `link_alternative` (whose `rationale` is dropped) and
+`patch_edge`, which returns the stored properties.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included. Its workflow authority rules (the

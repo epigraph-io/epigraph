@@ -615,6 +615,13 @@ pub async fn do_link_hierarchical(
         obj.insert("at_step".to_string(), serde_json::json!(step));
         properties = Some(serde_json::Value::Object(obj));
     }
+    let withheld = epigraph_db::withhold_link_words_conn(
+        &mut tx,
+        [(source_id, source_type), (target_id, target_type)],
+        properties.as_mut(),
+    )
+    .await
+    .map_err(internal_error)?;
 
     // Attested at INSERT by this server's key (R-49/R-50); a dedup hit
     // returns the existing edge unchanged. A symmetric reference dedups on
@@ -677,5 +684,7 @@ pub async fn do_link_hierarchical(
         edge_id: edge_id.to_string(),
         created: was_created,
         owned_by_caller,
+        properties_withheld: (withheld && was_created)
+            .then_some(epigraph_db::PROPERTIES_WITHHELD_NOTICE),
     })
 }

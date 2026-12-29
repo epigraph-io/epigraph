@@ -3094,9 +3094,16 @@ plaintext is one `pg_dump` away.
   the claim does; the preview says so.
 - **Belief inputs and edge properties are not sealed.** The numbers, evidence type
   and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
-  and the properties of its edges stay readable, and an edge added while the claim
-  is sealed keeps its properties in plaintext. The seal preview says so in
-  `side_effects.stays_plaintext`.
+  and the properties its edges had before the seal stay readable. The seal preview
+  says so in `side_effects.stays_plaintext`.
+- **A link a caller writes to a sealed claim keeps no words of its properties.**
+  `link_epistemic`, `batch_link_epistemic`, `stage_candidate_edge`,
+  `link_hierarchical`, `link_alternative`, `patch_edge` and the HTTP edge routes
+  store the link, and of its properties the keys in `SEALED_LINK_PROPERTIES` that
+  hold a number, a boolean or an id. When something was dropped the link carries
+  `properties_withheld: "claim_sealed"` and the answer says so. A patch leaves
+  what the link already had, and a link that races the seal is stored as one
+  written before it.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.

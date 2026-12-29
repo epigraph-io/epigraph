@@ -10,6 +10,9 @@
 //! stand on a sealed claim; the text of their reason is then kept in no table,
 //! and the answer says so.
 //!
+//! The link tools write a link to a sealed claim, and patch one, without the
+//! words of its properties, and the answer says so.
+//!
 //! `challenge_claim` files one on a sealed claim only for a member who can open
 //! it.
 //!
@@ -20,6 +23,7 @@
 //! test of a refusal fails at its first refusal. With `either_sealed_conn`
 //! answering `Ok(false)` the reason tests fail. With
 //! `refuse_challenge_of_unopened_conn` answering `Ok(())` the challenge test
+//! fails. With `withhold_link_words_conn` answering `Ok(false)` the link test
 //! fails.
 
 #[path = "viewer_fixture.rs"]
@@ -728,5 +732,133 @@ async fn a_challenge_that_waited_for_a_seal_is_refused(pool: PgPool) {
         };
         assert!(err.message.contains(said), "{err:?}");
         assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 0, "{public}");
+    }
+}
+
+/// Each tool that writes a caller's properties on a link between two claims.
+const LINK_TOOLS: [&str; 6] = [
+    "link_epistemic",
+    "batch_link_epistemic",
+    "stage_candidate_edge",
+    "link_hierarchical",
+    "link_alternative",
+    "patch_edge",
+];
+
+/// `tool` with a number and a word on a link `a -> b`; the part of its answer
+/// that speaks of that link.
+async fn link(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    auth: &AuthContext,
+    tool: &str,
+    (a, b): (Uuid, Uuid),
+) -> Value {
+    let properties = json!({ "strength": 0.4, "note": WORD, WORD: 1 });
+    let ends = |relationship: &str, properties: &Value| {
+        json!({
+            "source_claim_id": a, "target_claim_id": b,
+            "relationship": relationship, "properties": properties,
+        })
+    };
+    let auth = Some(auth);
+    let epistemic =
+        |properties: &Value| serde_json::from_value(ends("supports", properties)).expect("params");
+    let out = match tool {
+        "link_epistemic" => {
+            tools::link_epistemic::link_epistemic(server, viewer, epistemic(&properties), auth)
+                .await
+        }
+        "stage_candidate_edge" => {
+            tools::candidates::stage_candidate_edge(server, viewer, epistemic(&properties), auth)
+                .await
+        }
+        "batch_link_epistemic" => {
+            let params = json!({ "edges": [ends("supports", &properties)] });
+            let params = serde_json::from_value(params).expect("params");
+            tools::batch_link_epistemic::batch_link_epistemic(server, viewer, params, auth).await
+        }
+        "link_hierarchical" => {
+            let params = ends("section_follows", &properties);
+            let params = serde_json::from_value(params).expect("params");
+            tools::link_hierarchical::link_hierarchical(server, viewer, params, auth).await
+        }
+        "link_alternative" => {
+            let params = json!({ "claim_a": a, "claim_b": b, "rationale": WORD });
+            let params = serde_json::from_value(params).expect("params");
+            tools::link_alternative::link_alternative(server, viewer, params, auth).await
+        }
+        _ => {
+            let made =
+                tools::link_epistemic::link_epistemic(server, viewer, epistemic(&json!({})), auth)
+                    .await
+                    .expect("the link to patch");
+            let edge = &common::first_text(&made)["edge_id"];
+            let params = json!({ "edge_id": edge, "properties": properties });
+            let params = serde_json::from_value(params).expect("params");
+            tools::edge_mutation::patch_edge(server, viewer, params, auth).await
+        }
+    }
+    .unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+    let answer = common::first_text(&out);
+    match tool {
+        "batch_link_epistemic" => answer["results"][0].clone(),
+        "patch_edge" => answer["properties"].clone(),
+        _ => answer,
+    }
+}
+
+/// A link to a sealed claim stands, from either end, with its number and
+/// without its words, in the row, its event and its ledger entry alike. Between
+/// open claims the same call keeps them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_to_a_sealed_claim_carries_no_word(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed-link").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let auth = token(agent, Uuid::new_v4(), &["claims:read", "edges:write"]);
+    // Open claims last: from then on the word is on record.
+    for sealed in [Some(0), Some(1), None] {
+        for tool in LINK_TOOLS {
+            let what = format!("{tool}, sealed {sealed:?}");
+            let a = fixture::seed_group_claim(&pool, agent, group, &format!("{what} a")).await;
+            let b = fixture::seed_group_claim(&pool, agent, group, &format!("{what} b")).await;
+            if let Some(which) = sealed {
+                seal(&pool, [a, b][which], group).await;
+            }
+            let answer = link(&server, &viewer, &auth, tool, (a, b)).await;
+            let stored: Value =
+                sqlx::query_scalar("SELECT properties FROM edges WHERE source_id = $1")
+                    .bind(a)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("the link");
+            let numbered = tool != "link_alternative";
+            if sealed.is_some() {
+                let mut kept = json!({ "properties_withheld": "claim_sealed" });
+                if numbered {
+                    kept["strength"] = json!(0.4);
+                }
+                assert_eq!(stored, kept, "{what}");
+                let said = &answer["properties_withheld"];
+                if tool == "patch_edge" {
+                    assert_eq!(answer, stored, "{what}");
+                } else {
+                    assert_eq!(*said, epigraph_db::PROPERTIES_WITHHELD_NOTICE, "{what}");
+                }
+                assert_eq!(
+                    tables_with_word(&pool).await,
+                    Vec::<String>::new(),
+                    "{what}"
+                );
+            } else {
+                let key = if numbered { "note" } else { "rationale" };
+                assert_eq!(stored[key], WORD, "CONTROL {what}");
+                assert!(
+                    answer.get("properties_withheld").is_none(),
+                    "CONTROL {what}"
+                );
+            }
+        }
     }
 }
