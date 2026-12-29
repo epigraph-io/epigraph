@@ -1333,6 +1333,12 @@ async fn a_sealed_claims_factor_is_reversed_with_the_fixed_reason_only(pool: PgP
         "{}",
         rest.show()
     );
+    // Nothing is left to retract, so there is nothing to warn about.
+    let mut args = dry.to_vec();
+    args.extend(["--reason", "undo"]);
+    let after = login.run(Some(READ_ONLY), &args);
+    assert_eq!(after.code, 0, "{}", after.show());
+    assert!(!after.stdout.contains("WARNING"), "{}", after.show());
     login.drop(&pool).await;
 }
 
