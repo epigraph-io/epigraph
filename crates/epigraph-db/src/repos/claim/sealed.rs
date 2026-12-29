@@ -75,6 +75,50 @@ pub async fn refuse_sealed_edit_conn(
     conn: &mut sqlx::PgConnection,
     claim: Uuid,
 ) -> Result<(), DbError> {
+    let Some(advice) = sealed_advice(conn, claim).await? else {
+        return Ok(());
+    };
+    Err(DbError::Refused {
+        kind: crate::RefusalKind::State,
+        message: format!(
+            "{CLAIM_SEALED}: claim {claim} is sealed, and a sealed claim is not edited in \
+             place{advice}"
+        ),
+    })
+}
+
+/// Refuse to write a claim that restates the sealed claim `claim` beside it: a
+/// `revises` branch or an abstraction retires nothing, but its text is made
+/// from the claim's and is stored in plaintext. `Ok` for a claim that is not
+/// sealed.
+///
+/// Call it holding the claim's row lock, as [`refuse_sealed_edit_conn`].
+///
+/// # Errors
+/// `DbError::Refused` of kind `State`, its message opening with
+/// [`CLAIM_SEALED`]; `DbError::QueryFailed` when the read fails.
+pub(super) async fn refuse_restating_sealed_conn(
+    conn: &mut sqlx::PgConnection,
+    claim: Uuid,
+) -> Result<(), DbError> {
+    let Some(advice) = sealed_advice(conn, claim).await? else {
+        return Ok(());
+    };
+    Err(DbError::Refused {
+        kind: crate::RefusalKind::State,
+        message: format!(
+            "{CLAIM_SEALED}: claim {claim} is sealed, and a claim made from it would be stored in \
+             plaintext{advice}"
+        ),
+    })
+}
+
+/// `None` when `claim` is not sealed or this session cannot read it, else what
+/// a refusal adds: how to go on, where the ciphertext is seen.
+async fn sealed_advice(
+    conn: &mut sqlx::PgConnection,
+    claim: Uuid,
+) -> Result<Option<&'static str>, DbError> {
     let sealed: Option<(bool, bool)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. Guards (or explains) the mutation of this row on the caller's own transaction; not a disclosure to a caller.
         SELECT c.content = $2,
@@ -87,17 +131,10 @@ pub async fn refuse_sealed_edit_conn(
     .await?;
     // "Unseal it first" only where the ciphertext is seen, as
     // `refuse_sealed_predecessor` says it.
-    let advice = match sealed {
-        Some((_, true)) => "; unseal it first",
-        Some((true, false)) => "",
-        Some((false, false)) | None => return Ok(()),
-    };
-    Err(DbError::Refused {
-        kind: crate::RefusalKind::State,
-        message: format!(
-            "{CLAIM_SEALED}: claim {claim} is sealed, and a sealed claim is not edited in \
-             place{advice}"
-        ),
+    Ok(match sealed {
+        Some((_, true)) => Some("; unseal it first"),
+        Some((true, false)) => Some(""),
+        Some((false, false)) | None => None,
     })
 }
 

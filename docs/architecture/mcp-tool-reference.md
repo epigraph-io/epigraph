@@ -2057,7 +2057,8 @@ answers `INVALID_REQUEST` with `data.kind="conflict"`, as does a merge of a
 source that already supersedes a claim. A merge of a sealed source answers the
 same with `data.code="SEAL01"`: a sealed claim is superseded only by an
 encrypted successor, and the merged claim is stored in plaintext. Nothing is
-written. `mode=abstract` retires no source and accepts a sealed one. In every
+written. `mode=abstract` retires no source, but states it in plaintext, so a
+sealed source answers it with `data.code="claim_sealed"`. In every
 mode a source that waits for review, or was rejected in review, answers with
 `data.kind="conflict"` and its id, and nothing is written: decide the waiting
 one first, or leave the rejected one out.
@@ -2839,7 +2840,9 @@ operator's audited `custodial-supersede` on the maintenance connection.
 successor, and this tool stores its replacement in plaintext, so it answers
 `INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
 nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
-and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
+and `consolidate_claims` with `mode=merge` answer a sealed claim the same way;
+`evolve_step` with `revises` and `mode=abstract` with
+`data.code="claim_sealed"`.
 
 A sealed claim is not edited in place either: `patch_claim` with labels or
 properties, `update_labels`, `resolve_backlog_item` and

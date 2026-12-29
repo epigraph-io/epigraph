@@ -3037,7 +3037,8 @@ plaintext is one `pg_dump` away.
   (HTTP 409) and write nothing: a sealed claim is superseded only by an
   encrypted successor, and those paths store plaintext. Unseal the claim first.
   `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
-  retire nothing and are admitted: the sealed claim stays current.
+  retire nothing, but the claim they write is made from the sealed one and
+  stored in plaintext: they refuse a sealed claim with `claim_sealed`.
 - **A sealed claim is challenged by someone who can open it.** `challenge_claim`,
   `POST /api/v1/claims/:id/challenge` and a conflict resolved against a sealed
   claim ask for a live membership row of the caller's own in the group that

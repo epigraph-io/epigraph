@@ -206,7 +206,7 @@ pub async fn consolidate_claims(
         // (the acting agent's personal membership is revoked, or its did_key
         // squatted): a denial, INVALID_REQUEST, as on every other write tool.
         other if other.is_write_authority_refusal() => crate::errors::db_caller_error(other),
-        // The act's own refusal (a sealed source, SEAL01; a source that is not
+        // The act's own refusal (a sealed source, SEAL01 or `claim_sealed`; a source that is not
         // current or already superseded; the source count) is the caller's to
         // act on, not a server fault to retry.
         epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),

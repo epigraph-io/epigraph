@@ -3904,6 +3904,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "sealed_advice",
+        "WRITE path: the read of `refuse_sealed_edit_conn` above, shared with \
+         `refuse_restating_sealed_conn`: two booleans of ONE claim the act already holds.",
+    ),
+    (
+        "claim.rs",
+        "refuse_restating_sealed_conn",
+        "WRITE path: as `refuse_sealed_edit_conn`, for a claim made from the named one \
+         (`evolve_step_conn` with `revises`, an abstraction in `consolidate_act_conn`), under \
+         the row lock the act took. It projects no row content.",
+    ),
+    (
+        "claim.rs",
         "refuse_challenge_of_unopened_conn",
         "WRITE path: two booleans about ONE claim and the caller's own membership, on the \
          transaction of the caller's challenge of that claim: may it still be read, and does \
