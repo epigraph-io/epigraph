@@ -1002,6 +1002,7 @@ fn every_mcp_twin_row_matches_its_route() {
         .any(|t| matches!(t.rule, Tool::Set(scope, why) if scope != why)));
     for (route, http) in [
         ("POST /api/v1/edges", Http::AnyOf(&["claims:write"])),
+        ("POST /api/v1/edges", Http::AnyOf(&["edges:write"])),
         ("POST /api/v1/edges", Http::SignedIn),
         ("POST /api/v1/evidence", Http::AnyOf(&["evidence:write"])),
         ("GET /api/v1/recall-events", Http::SignedIn),
@@ -1041,9 +1042,16 @@ fn an_edited_scope_check_no_longer_matches_its_row() {
     for (tool, from, to, says) in [
         // A wrong scope.
         (
-            "link_epistemic",
+            "link_hierarchical",
             "edges:write",
             "claims:write",
+            "the source",
+        ),
+        // The scope a workflow target takes besides, dropped.
+        (
+            "link_epistemic",
+            "&[\"edges:write\", \"claims:write\"]",
+            "&[\"edges:write\"]",
             "the source",
         ),
         // Either evidence scope becomes both.
@@ -1055,39 +1063,39 @@ fn an_edited_scope_check_no_longer_matches_its_row() {
         ),
         // A second scope, in the same call and in one of its own.
         (
-            "link_epistemic",
+            "link_hierarchical",
             "&[\"edges:write\"]",
             "&[\"edges:write\", \"claims:admin\"]",
             "the source",
         ),
         (
-            "link_epistemic",
+            "link_hierarchical",
             EDGE,
             "check_scopes(auth, &[\"edges:write\"])?; check_scopes(auth, &[\"claims:admin\"])?;",
             "the source",
         ),
         // Skipped for some callers.
         (
-            "link_epistemic",
+            "link_hierarchical",
             EDGE,
             "if !auth.has_scope(\"claims:admin\") { check_scopes(auth, &[\"edges:write\"])?; }",
             "outside a refusal",
         ),
         (
-            "link_epistemic",
+            "link_hierarchical",
             EDGE,
             "if request.properties.is_some() { check_scopes(auth, &[\"edges:write\"])?; }",
             "in a condition only",
         ),
         // Answer thrown away, three ways.
         (
-            "link_epistemic",
+            "link_hierarchical",
             EDGE,
             "let _ = check_scopes(auth, &[\"edges:write\"]);",
             "drops the answer",
         ),
         (
-            "link_epistemic",
+            "link_hierarchical",
             EDGE,
             "check_scopes(auth, &[\"edges:write\"]).ok();",
             "drops the answer",

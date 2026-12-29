@@ -56,6 +56,8 @@ const EVIDENCE: Http = Http::AnyOf(&["evidence:write", "evidence:submit"]);
 const GROUPS_READ: Http = Http::AnyOf(&["groups:read"]);
 const GROUPS: Http = Http::AnyOf(&["groups:write"]);
 const AGENTS: Http = Http::AnyOf(&["agents:write"]);
+/// `claims:write` as well when the edge's target is a workflow.
+const EDGES_BY_TARGET: Http = Http::ForAct("edges:write", &["claims:write"]);
 
 const BELIEF_EVIDENCE: &str =
     "by operator ruling, the MCP tools that write or withdraw belief evidence ask for evidence:write while their routes ask for claims:write (backlog c2dbcf27)";
@@ -179,13 +181,13 @@ pub const TWINS: &[Twin] = &[
     same("update_labels", "PATCH /api/v1/claims/:id/labels", WRITE),
     same("withdraw_challenge", "POST /api/v1/challenges/:id/withdraw", WRITE),
     also(
-        same("link_alternative", "POST /api/v1/edges", EDGES),
+        same("link_alternative", "POST /api/v1/edges", EDGES_BY_TARGET),
         "claims:write",
         "a pair of workflows: changing a workflow asks for claims:write, as add_step does",
     ),
     same("decide_candidate_edges", "POST /api/v1/candidates/edges/decide", EDGES),
     same("stage_candidate_edge", "POST /api/v1/candidates/edges", EDGES),
-    same("link_epistemic", "POST /api/v1/edges", EDGES),
+    same("link_epistemic", "POST /api/v1/edges", EDGES_BY_TARGET),
     // `asserts` (agent -> claim) is not a relationship of the hierarchical
     // route; `POST /api/v1/edges` writes it, for `edges:write` too.
     also(
