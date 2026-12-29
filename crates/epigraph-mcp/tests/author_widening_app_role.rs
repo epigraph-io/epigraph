@@ -1575,3 +1575,50 @@ async fn a_document_in_use_asks_for_a_retry(pool: PgPool) {
     let done = done.expect("it waits");
     assert_eq!(done["documents"][0]["outcome"], "returned", "{done}");
 }
+
+/// A publish holds the public row of `readable_set_epochs` from its first statement and
+/// asks for its documents after it. A take-back that waits for that row does not hold its
+/// document meanwhile, so the publish goes on, and the take-back follows it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_take_back_does_not_hold_its_document_while_it_waits_for_a_publish(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let team = VisibilityChoice::Team(Some(p.team));
+    let author = ("Hesper Quillfeather", None);
+    let node = ingest(&pool, &server, p.admin, "waits", author, team).await;
+    // Without an author record to take back: with one, 516 locks the row first.
+    sqlx::query("DELETE FROM edges WHERE $1 IN (source_id, target_id)")
+        .bind(node)
+        .execute(&pool)
+        .await
+        .expect("no author");
+    publicize(&pool, &server, p.admin, "waits", false).await;
+    let ids = all_of(&pool, "waits").await;
+    for dry_run in [Some(true), None] {
+        let mut publish = pool.begin().await.expect("tx");
+        sqlx::query(
+            "SELECT 1 FROM readable_set_epochs \
+              WHERE owner_group_id = '00000000-0000-0000-0000-000000000000' FOR NO KEY UPDATE",
+        )
+        .execute(&mut *publish)
+        .await
+        .expect("a publish begins");
+        let goes_on = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let got = sqlx::query("SELECT 1 FROM papers WHERE doi = $1 FOR UPDATE NOWAIT")
+                .bind(doi("waits"))
+                .execute(&mut *publish)
+                .await;
+            publish.rollback().await.expect("it ends");
+            got.map(|r| r.rows_affected())
+        };
+        let (done, got) = tokio::join!(
+            narrow_to(&pool, &server, p.admin, ids.clone(), "group", dry_run),
+            goes_on
+        );
+        assert_eq!(got.expect("the document is free"), 1);
+        let done = done.expect("it waits");
+        assert_eq!(done["documents"][0]["outcome"], "returned", "{done}");
+        assert!(done.get("authors").is_none(), "CALIBRATION: {done}");
+    }
+}

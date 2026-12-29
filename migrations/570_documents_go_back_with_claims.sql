@@ -34,7 +34,9 @@
 --    still named there, and goes back too; one on a document that stays is listed as before.
 --
 -- 4. THE LOCKS. The documents are locked after the claims, as a publish or a share takes
---    them, in the same turns and with the same limit (545): a turn that does not get every
+--    them, and after the rows of `readable_set_epochs` that the act writes (452): a publish
+--    holds the public one from its first statement and asks for its documents later, another
+--    team's publish of its own copy of the same document too. All of it in the same turns and with the same limit (545): a turn that does not get every
 --    document gives back the claims as well, and after 5 s, or the session's own shorter
 --    `lock_timeout`, the act is refused with `VIS04` (40001), nothing changed.
 --
@@ -197,6 +199,14 @@ BEGIN
                 epoch FROM v_until - pg_catalog.clock_timestamp())))::bigint || 'ms', true);
             PERFORM public.epigraph_lock_claims_for_audience_change(
                 p_claims, p_claims, p_author_groups => p_author_groups);
+            -- Before the documents, as a publish has them, in 452's order. Under
+            -- `deadlock_timeout`'s default of 1s.
+            PERFORM pg_catalog.set_config('lock_timeout', '400ms', true);
+            PERFORM 1 FROM public.readable_set_epochs s
+              WHERE s.owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid
+                 OR s.owner_group_id IN (SELECT p.owner_group_id FROM public.papers p
+                                          WHERE p.id = ANY (p_documents))
+              ORDER BY s.owner_group_id FOR NO KEY UPDATE;
             PERFORM pg_catalog.set_config('lock_timeout', v_was, true);
             v_turn := pg_catalog.clock_timestamp() + interval '400 milliseconds';
             FOR v_id IN SELECT x.id FROM unnest(p_documents) x(id) ORDER BY x.id LOOP
