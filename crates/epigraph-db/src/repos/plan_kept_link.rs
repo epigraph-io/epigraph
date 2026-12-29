@@ -6,6 +6,16 @@
 //! have. That cannot be undone from the link alone, so the plan's job records
 //! what it was. Read and written by that job only, in its maintenance
 //! transaction.
+//!
+//! The job reads the private links first, `FOR SHARE` and in id order, whether or not
+//! a plan recorded them: it writes a pair it read before, so nobody may restate,
+//! re-own, publish or retire a link between that read and the job's write, and a
+//! change under way is waited for and then read. `FOR SHARE` does that. A stronger
+//! lock would also wait for evidence being written, which holds its link `FOR SHARE`
+//! (`EdgeRepository::lock_in_force`), at every link the job leaves as it is. A link
+//! the job does write is upgraded by that write, and only there is evidence waited
+//! for. (One batch runs at a time, `PrivatizationRepository::begin_batch_conn`, so no
+//! other batch shares these locks and waits to upgrade as well.)
 
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -91,7 +101,7 @@ fn off() -> String {
              WHERE e.id IN (SELECT link.id FROM link)
                AND e.visibility = 'group' AND e.declared_owner_group_id IS NULL
              ORDER BY e.id
-               FOR NO KEY UPDATE OF e
+               FOR SHARE OF e
         ), off AS MATERIALIZED (
             SELECT e.id, e.owner, e.co, m.groups FROM private e {ENDS}
              WHERE NOT array_remove(ARRAY[e.owner, e.co], NULL) <@ m.groups
@@ -251,7 +261,7 @@ impl PlanKeptLink {
             SELECT e.id FROM public.edges e
              WHERE e.id IN (SELECT link.id FROM link) AND e.visibility = 'group'
              ORDER BY e.id
-               FOR NO KEY UPDATE OF e"#
+               FOR SHARE OF e"#
         );
         sqlx::query(&lock)
             .bind(entity_ids)

@@ -4803,9 +4803,12 @@ impl PrivatizationRepository {
     /// # Locks
     ///
     /// The links first, in id order: a publish of a link's other end that is
-    /// under way is waited for, and then read. (A transaction that publishes with
-    /// several statements, a high link id first, can make the batch reach its lock
-    /// timeout: nothing is written, and the plan is dispatched again.)
+    /// under way is waited for, and then read. `FOR SHARE` is enough for that; a
+    /// stronger lock would wait for evidence written for a link this batch leaves,
+    /// and one it moves is upgraded by that write (see the `plan_kept_link` module).
+    /// (A transaction that publishes with several statements, a high link id first,
+    /// can make the batch reach its lock timeout: nothing is written, and the plan
+    /// is dispatched again.)
     async fn plan_links_conn(
         conn: &mut PgConnection,
         plan_id: Uuid,
@@ -4832,7 +4835,7 @@ impl PrivatizationRepository {
                AND e.source_type IN ('claim', 'workflow')
                AND e.target_type IN ('claim', 'workflow')
              ORDER BY e.id
-               FOR NO KEY UPDATE OF e
+               FOR SHARE OF e
             "#,
         )
         .bind(claim_ids)
