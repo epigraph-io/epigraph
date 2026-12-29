@@ -1911,8 +1911,9 @@ pub(crate) const STEP_EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] = &["experiment"]
 /// `step_lineage_id`, or a workflow its owner can read `executes` it.
 ///
 /// Its owner can read a workflow that is public or belongs to the claim's
-/// owner group or to a group the claim's author is a member of; a claim with
-/// no owner group counts every one. The same sides migration 497 counts a
+/// owner group or to a group the claim's author is a member of, by a membership
+/// or by a role (`epigraph_live_memberships`); a claim with no owner group
+/// counts every one. The same sides migration 497 counts a
 /// decomposition for, asked of the workflow rather than of the edge, and of
 /// any member rather than a writer: the question is who can read it. A link
 /// from a workflow outside those sides is not the claim's own classification,
@@ -1929,10 +1930,8 @@ const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
                     AND (c.owner_group_id IS NULL \
                          OR xw.visibility = 'public' \
                          OR xw.owner_group_id = c.owner_group_id \
-                         OR EXISTS (SELECT 1 FROM group_memberships xm \
-                                     WHERE xm.group_id = xw.owner_group_id \
-                                       AND xm.agent_id = c.agent_id \
-                                       AND xm.revoked_at IS NULL))))";
+                         OR EXISTS (SELECT 1 FROM public.epigraph_live_memberships(c.agent_id) xm \
+                                     WHERE xm.group_id = xw.owner_group_id))))";
 
 /// Which of the `retired` claims are workflow STEPS, for
 /// [`EXECUTION_RECORD_CLAIM_LABELS`],
