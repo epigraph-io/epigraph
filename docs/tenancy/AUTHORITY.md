@@ -124,7 +124,7 @@ A claim INSERT passes every one of these; none widens another.
 `claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
 `epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
 Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end (413) or claim -> claim (482, `LNK01`)
-edge is its SOURCE end's group's, an evidence-end one its writer's. 544: a link locks its ends, once it sees them (`edges_ends_exist`), and a change of their audience waits (`zz_waits_for_links`); 545: a take-back meets the links of its claims' experiments, results and analyses again (`epigraph_meet_links_of_followers`);
+edge is its SOURCE end's group's, an evidence-end one its writer's. 544: a link locks its ends, once it sees them (`edges_ends_exist`), and a change of their audience waits (`zz_waits_for_links`);
 the application role never makes a private edge public (`TEN11`) nor states one without its group (`TEN12`). 435: `epigraph_add_plan_member` (482: `_plan_claim_link`, `epigraph_remove_plan_step_link`) needs an owner-group writer, `epigraph_retire_plan_members` an admin.
 
 ## 6. Instance admin, the custodian role, and elevation

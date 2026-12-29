@@ -1,7 +1,7 @@
 -- Undo migration 545 (acts_wait_for_link_writers): put back the statements it replaced
 -- in `epigraph_lock_claims_for_share` (479), `epigraph_publicize_claims` (482),
 -- `epigraph_narrow_claims` (516), `epigraph_share_workflow_rows` and
--- `epigraph_return_workflow_rows` (524), and drop its six functions.
+-- `epigraph_return_workflow_rows` (524), and drop its five functions.
 --
 -- ORDER: roll the binaries back first (a share, a take-back and a privatization batch
 -- call them), then this, BEFORE 544-undo.sql, 524-undo.sql,
@@ -29,7 +29,7 @@ BEGIN
         ('public.epigraph_publicize_claims(uuid[], text)',
          'e56658690b41d6a880ead9917acd280d', 'e47dfb11e4beefc1ba40992450049900'),
         ('public.epigraph_narrow_claims(uuid[], text, text)',
-         'ab35a3d1e3c40a59797cb9853846f60b', 'c8f39f660cd2c3c723464f3294e7722e'),
+         '5c8ec34a6e20d37ecfb64b4581a3abf4', 'c8f39f660cd2c3c723464f3294e7722e'),
         ('public.epigraph_share_workflow_rows(uuid[], uuid, text)',
          'ed0566993820f74bea75602615b80a8c', '1ee5c40a372a6acaa82f0f8d42fb1cf1'),
         ('public.epigraph_return_workflow_rows(uuid[], text)',
@@ -101,14 +101,6 @@ $old$, $new$    PERFORM 1 FROM public.claims c
 $new$);
     v_def := replace(v_def, $old$                      AND public.epigraph_take_back_built_on(c2.id, c2.tgt, c2.ev_at, v_links)
 $old$, $new$                      AND public.epigraph_narrowing_built_on(c2.id, c2.tgt, c2.ev_at)
-$new$);
-    v_def := replace(v_def, $old$    -- 545: the links of what follows the claims.
-    PERFORM public.epigraph_meet_links_of_followers(v_todo);
-
-    INSERT INTO public.security_events (event_type, agent_id, success, details)
-    SELECT 'claim.narrowed', v_principal, true,
-$old$, $new$    INSERT INTO public.security_events (event_type, agent_id, success, details)
-    SELECT 'claim.narrowed', v_principal, true,
 $new$);
     EXECUTE v_def;
     -- epigraph_share_workflow_rows
@@ -191,7 +183,6 @@ DROP FUNCTION IF EXISTS public.epigraph_lock_claims_for_narrowing(
 DROP FUNCTION IF EXISTS public.epigraph_lock_claims_for_audience_change(
     uuid[], uuid[], uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_lock_workflows_for_audience_change(uuid[]);
-DROP FUNCTION IF EXISTS public.epigraph_meet_links_of_followers(uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_take_back_built_on(uuid, uuid, timestamptz, uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_links_before_take_back(uuid[], uuid[]);
 COMMIT;

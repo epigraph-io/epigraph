@@ -6762,7 +6762,6 @@ mod definer_register_tests {
         // those definers and by a maintenance session; no other role holds EXECUTE.
         "epigraph_lock_claims_for_audience_change",
         "epigraph_lock_claims_for_narrowing",
-        "epigraph_meet_links_of_followers",
         // 538: the rule of the `events` read policies. It runs as the session
         // that reads; what each uuid names it asks the tenancy lookups by ids,
         // which are registered above.

@@ -8596,8 +8596,7 @@ the commit that closes it. No block is open.
   1 s instead of once. A take-back judges by the links there were before its first lock
   (`epigraph_links_before_take_back`, kept for the transaction; `epigraph_take_back_built_on` is 396's
   question with them given): one that lands while it waits is narrowed with the claim and does not refuse,
-  the next request finds it, and late evidence, challenges and belief entries still refuse. The links of the
-  claims' experiments, results and analyses are met again after them (`epigraph_meet_links_of_followers`). Only these
+  the next request finds it, and late evidence, challenges and belief entries still refuse. Only these
   statements of the five functions change: the file edits their definitions, so a later migration that re-states one starts from
   `pg_get_functiondef` at 545, not from the text of 479, 482, 516 or 524. Refuses (55000) over any other body.
   Pinned by `epigraph-db/tests/edge_visibility_lock_544.rs` and `author_take_back_516.rs`. Undo:
