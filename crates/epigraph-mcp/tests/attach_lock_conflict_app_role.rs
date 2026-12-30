@@ -489,13 +489,13 @@ async fn an_attach_tool_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPoo
 }
 
 /// Every tool of `LINK_TOOLS` answers a lost lock conflict in the same way, and with
-/// nothing written: a link, a mark, an un-mark, a consolidation in its two modes that
-/// retire and a supersession, the last three acts of a claim that has a link to move. A batch that writes entry by entry says it in the entry's row.
+/// nothing written: a link, a mark, an un-mark and a supersession, the last three of a
+/// claim that has a link to move. A batch that writes entry by entry says it in the entry's row.
 #[sqlx::test(migrations = "../../migrations")]
 async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
     let (client, agent, group) = connect_with(&pool, true).await;
     let mut c = Vec::new();
-    for n in 0..21 {
+    for n in 0..17 {
         c.push(own_claim(&pool, agent, group, &format!("link end {n}")).await);
     }
     for (from, to) in [(c[0], c[14]), (c[2], c[14]), (c[15], c[14])] {
@@ -522,11 +522,6 @@ async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
     };
     let calls = [
         ("batch_link_epistemic", batch(c[3], c[4], "all_or_nothing")),
-        (
-            "consolidate_claims",
-            json!({ "source_claim_ids": [c[17], c[18]], "merged_content": "one link end",
-                    "mode": "merge", "reason": "one claim", "confidence": 0.6 }),
-        ),
         (
             "link_alternative",
             json!({ "claim_a": c[5], "claim_b": c[6], "target_claim_id": c[13] }),
@@ -557,11 +552,6 @@ async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
         "one call per link tool"
     );
     let single = batch(c[11], c[12], "per_edge");
-    let identity = (
-        "consolidate_claims",
-        json!({ "source_claim_ids": [c[19], c[20]], "survivor_claim_id": c[20],
-                "mode": "identity", "reason": "the same claim" }),
-    );
     let before = rows(&pool).await;
     let mut wrong = Vec::new();
     for (sqlstate, message) in [
@@ -570,7 +560,7 @@ async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
         ("XX000", "link fault marker"),
     ] {
         fault(&pool, &["edges"], sqlstate, message).await;
-        for (tool, args) in calls.iter().chain([&identity]) {
+        for (tool, args) in &calls {
             let got = call(&client, tool, args).await;
             if !right_answer(tool, sqlstate, &got) {
                 wrong.push(format!("{sqlstate} {tool}: {got:?}"));
@@ -598,8 +588,7 @@ async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
             wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
         }
     }
-    let single = ("batch_link_epistemic", single);
-    for (tool, args) in calls.iter().chain([&identity, &single]) {
+    for (tool, args) in calls.iter().chain([&("batch_link_epistemic", single)]) {
         match call(&client, tool, args).await {
             Ok(out) if out["totals"]["created"] == 0 => {
                 wrong.push(format!("CALIBRATION {tool}: {out}"));
@@ -607,66 +596,6 @@ async fn every_link_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool) {
             Ok(_) => {}
             Err(e) => wrong.push(format!("CALIBRATION {tool}: {e:?}")),
         }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let _ = client.cancel().await;
-}
-
-/// A promote or reject of a match candidate that loses a lock conflict is told to retry,
-/// and the candidate still waits. The tool is on neither list: it reads the candidate
-/// again after its commit. Mutation: `decide_match_candidate` without `undecided`.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_decision_on_a_match_that_loses_a_lock_conflict_is_told_to_retry(pool: PgPool) {
-    const TOOL: &str = "decide_match_candidate";
-    let (client, agent, group) = connect(&pool).await;
-    assert!(!ATTACH_TOOLS.contains(&TOOL) && !LINK_TOOLS.contains(&TOOL));
-    let mut wrong = Vec::new();
-    for verdict in ["promote", "reject"] {
-        let (a, b) = (
-            own_claim(&pool, agent, group, &format!("match a {verdict}")).await,
-            own_claim(&pool, agent, group, &format!("match b {verdict}")).await,
-        );
-        let candidate: Uuid = sqlx::query_scalar(
-            "INSERT INTO match_candidates (claim_a, claim_b, score, features, status, \
-                                           verifier_verdict) \
-             VALUES (LEAST($1, $2), GREATEST($1, $2), 0.9, '{}', 'pending', 'same') \
-             RETURNING id",
-        )
-        .bind(a)
-        .bind(b)
-        .fetch_one(&pool)
-        .await
-        .expect("candidate");
-        let status = || async {
-            sqlx::query_scalar::<_, String>("SELECT status FROM match_candidates WHERE id = $1")
-                .bind(candidate)
-                .fetch_one(&pool)
-                .await
-                .expect("status")
-        };
-        let args = json!({ "candidate_id": candidate, "verdict": verdict });
-        // The promote loses at its link, after the row says `promoted`.
-        let table = if verdict == "promote" {
-            "edges"
-        } else {
-            "match_candidates"
-        };
-        for (sqlstate, message) in [
-            ("40P01", "deadlock detected"),
-            ("55P03", "canceling statement due to lock timeout"),
-            ("XX000", "decision fault marker"),
-        ] {
-            fault(&pool, &[table], sqlstate, message).await;
-            let got = call(&client, TOOL, &args).await;
-            no_fault(&pool).await;
-            if !right_answer(TOOL, sqlstate, &got) || status().await != "pending" {
-                wrong.push(format!("{sqlstate} {verdict}: {got:?}"));
-            }
-        }
-        call(&client, TOOL, &args)
-            .await
-            .expect("CALIBRATION: the same call decides");
-        assert_ne!(status().await, "pending", "{verdict}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let _ = client.cancel().await;

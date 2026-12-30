@@ -465,7 +465,7 @@ pub async fn decide_match_candidate(
                 props,
             )
             .await
-            .map_err(|e| crate::errors::undecided(e, crate::errors::db_caller_error))?;
+            .map_err(crate::errors::db_caller_error)?;
             refuse_if_lost_race(candidate_id, outcome)?;
             tx.commit().await.map_err(internal_error)?;
         }
@@ -474,7 +474,7 @@ pub async fn decide_match_candidate(
             let outcome = repo
                 .reject_if_pending(candidate_id, Some(acting_agent))
                 .await
-                .map_err(|e| crate::errors::undecided(e, internal_error))?;
+                .map_err(internal_error)?;
             refuse_if_lost_race(candidate_id, outcome)?;
         }
         other => {

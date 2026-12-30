@@ -492,14 +492,8 @@ impl ClaimRepository {
     /// once and before the first mark, so the refusal names a change made
     /// since the caller's checks.
     ///
-    /// First the locks of all the acts that follow, in the one id order
-    /// (`EdgeRepository::lock_claims_of_retirement_conn`: each duplicate `FOR UPDATE`,
-    /// the claims of their links `FOR KEY SHARE`). Each act asks for its own again; the
-    /// second would otherwise ask for a claim that sorts before the first duplicate,
-    /// which this transaction holds by then. The re-check's own `FOR NO KEY UPDATE`
-    /// adds the canonical: it conflicts with every retirement (an `UPDATE` of
-    /// `supersedes` / `is_current`) and not with another writer's foreign-key insert
-    /// that references the row.
+    /// `FOR NO KEY UPDATE`: it conflicts with every retirement (an `UPDATE` of `supersedes` / `is_current`) and
+    /// not with another writer's foreign-key insert that references the row.
     ///
     /// Runs on the CALLER's stamped transaction. Under row security a lock
     /// takes the UPDATE policy, so a row the session cannot write is missing
@@ -525,10 +519,6 @@ impl ClaimRepository {
         ordered.dedup();
         let mut lock_ids = ordered.clone();
         lock_ids.push(canonical);
-        crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
-            &mut *conn, &ordered, canonical,
-        )
-        .await?;
         let rows: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this lock is part of the mutation it guards, not a disclosure to a caller.
             SELECT id, supersedes, COALESCE(is_current, true)
@@ -616,9 +606,7 @@ impl ClaimRepository {
         // The act has committed and its locks are gone: take them again in the one
         // order, the duplicate's row with them, before it is read for the check.
         crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
-            &mut tx,
-            &[dup_uuid],
-            canon_uuid,
+            &mut tx, dup_uuid, canon_uuid,
         )
         .await?;
         let recorded: Option<(Option<Uuid>, bool)> = sqlx::query_as(
@@ -1504,9 +1492,7 @@ async fn mark_duplicate_act(
     // Before the first row lock: the duplicate's row and the ends of the links the
     // mark moves, in one order.
     crate::repos::edge::EdgeRepository::lock_claims_of_retirement_conn(
-        &mut *conn,
-        &[dup_uuid],
-        canon_uuid,
+        &mut *conn, dup_uuid, canon_uuid,
     )
     .await?;
     let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
@@ -1756,8 +1742,6 @@ async fn repair_marked_duplicate(
     )
     .await?;
     lock_repoint_destination(&mut *conn, canon_uuid).await?;
-    crate::repos::edge::EdgeRepository::lock_links_between_claims_conn(&mut *conn, &[dup_uuid])
-        .await?;
     // The duplicate's role, before any edge below moves or is retracted.
     let compound_duplicate = crate::repos::claim_role::is_compound_by_definer(&mut *conn, dup_uuid)
         .await?

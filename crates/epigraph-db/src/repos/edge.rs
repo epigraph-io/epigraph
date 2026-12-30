@@ -1075,30 +1075,6 @@ impl EdgeRepository {
         Ok(())
     }
 
-    /// The per-claim link lock of `claim`, exclusive
-    /// ([`Self::lock_link_endpoint_for_repoint`]) or shared
-    /// ([`Self::lock_link_endpoints_shared`]), if no other session is in its way:
-    /// `false`, and nothing taken, if one is. For a writer that holds claim rows.
-    ///
-    /// # Errors
-    /// Returns [`DbError::QueryFailed`] on database errors.
-    pub(crate) async fn try_lock_link_endpoint(
-        conn: &mut sqlx::PgConnection,
-        claim: Uuid,
-        exclusive: bool,
-    ) -> Result<bool, DbError> {
-        let sql = if exclusive {
-            "SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))"
-        } else {
-            "SELECT pg_try_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))"
-        };
-        Ok(sqlx::query_scalar(sql)
-            .bind(LINK_ENDPOINT_LOCK)
-            .bind(claim)
-            .fetch_one(&mut *conn)
-            .await?)
-    }
-
     /// The claims that `claims`' links in force name at either end (an evidence
     /// end's claim with them), and `claims` themselves, locked `FOR KEY SHARE` in
     /// id order. For a writer that is about to re-point those links: the tenancy
@@ -1147,60 +1123,20 @@ impl EdgeRepository {
         Ok(())
     }
 
-    /// The links in force between `claims` and other claims, locked in id order. For a
-    /// writer that is about to re-point or retract them, after the claims
-    /// ([`Self::lock_claims_of_links_conn`]). It moves the links to a claim and those
-    /// from it in two statements, and a link between two claims that are retired at once
-    /// is in the first statement of one move and the second of the other: without one
-    /// order, two such links deadlock the moves. Only another claim's retirement
-    /// re-points the same link, so a link to anything else is left out.
-    ///
-    /// Two triggers also update links, but leave their ends as they are:
-    /// `epigraph_propagate_tenancy`, when a claim's owner or visibility changes, and
-    /// `workflows_edges_inherit_tenancy`, when a plan's does. They write the link's own
-    /// owner and visibility. The order here is one between retirements, not with them.
-    ///
-    /// # Errors
-    /// Returns [`DbError::QueryFailed`] on database errors.
-    pub(crate) async fn lock_links_between_claims_conn(
-        conn: &mut sqlx::PgConnection,
-        claims: &[Uuid],
-    ) -> Result<(), DbError> {
-        sqlx::query(
-            r#"-- VISIBILITY-EXEMPT: WRITE path (locks); it returns nothing about a row.
-            SELECT 1 FROM edges l
-             WHERE l.id = ANY(ARRAY(
-                       SELECT e.id FROM edges e
-                        WHERE e.source_id = ANY($1) AND e.source_type = 'claim'
-                          AND e.target_type = 'claim' AND e.valid_to IS NULL
-                       UNION
-                       SELECT e.id FROM edges e
-                        WHERE e.target_id = ANY($1) AND e.target_type = 'claim'
-                          AND e.source_type = 'claim' AND e.valid_to IS NULL))
-             ORDER BY l.id FOR UPDATE"#,
-        )
-        .bind(claims)
-        .execute(&mut *conn)
-        .await?;
-        Ok(())
-    }
-
     /// The locks a writer that retires `retired` onto `onto` needs, before it
     /// writes anything: the workflows and the claims of
     /// [`Self::lock_claims_of_links_conn`], with `retired`'s own row `FOR UPDATE` at
     /// its place in the one id order. Two retirements of claims that are linked to
-    /// each other then wait for each other instead of deadlocking. A consolidation
-    /// retires several claims at once: each of them so.
+    /// each other then wait for each other instead of deadlocking.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
     pub(crate) async fn lock_claims_of_retirement_conn(
         conn: &mut sqlx::PgConnection,
-        retired: &[Uuid],
+        retired: Uuid,
         onto: Uuid,
     ) -> Result<(), DbError> {
-        let claims = [retired, &[onto]].concat();
-        Self::lock_claims_of_links_around_conn(conn, &claims, retired, &[]).await
+        Self::lock_claims_of_links_around_conn(conn, &[retired, onto], retired, &[]).await
     }
 
     /// The locks an un-mark of `dup` needs before it writes anything, as
@@ -1208,8 +1144,7 @@ impl EdgeRepository {
     /// UPDATE` and each claim of `chain` (its canonical, then what replaced it) `FOR
     /// SHARE`, each at its place in the one id order. The links of `chain` name every
     /// other duplicate of the same canonical, so two un-marks of one canonical need
-    /// each other's row. The move of a superseded claim's links takes the same, with
-    /// that claim for `dup` and its replacements for `chain`.
+    /// each other's row.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
@@ -1219,13 +1154,13 @@ impl EdgeRepository {
         chain: &[Uuid],
     ) -> Result<(), DbError> {
         let claims = [chain, &[dup]].concat();
-        Self::lock_claims_of_links_around_conn(conn, &claims, &[dup], chain).await
+        Self::lock_claims_of_links_around_conn(conn, &claims, dup, chain).await
     }
 
     /// The workflows of `claims`' links, then their claims and `claims` in id order:
     /// `whole` `FOR UPDATE`, `kept` `FOR SHARE`, every other one `FOR KEY SHARE`. A
-    /// statement has one lock strength, so there is one for each named claim and one
-    /// for the claims between two of them.
+    /// statement has one lock strength, so there is one for each of the two and one
+    /// for the claims between them.
     ///
     /// While this waits, another mark can bring `claims` a link to a claim with a lower
     /// id. The act asks for the claims of the links again and would lock that one out of
@@ -1234,7 +1169,7 @@ impl EdgeRepository {
     async fn lock_claims_of_links_around_conn(
         conn: &mut sqlx::PgConnection,
         claims: &[Uuid],
-        whole: &[Uuid],
+        whole: Uuid,
         kept: &[Uuid],
     ) -> Result<(), DbError> {
         use sqlx::Acquire;
@@ -1278,15 +1213,18 @@ impl EdgeRepository {
     async fn lock_claims_of_links_around_once_conn(
         conn: &mut sqlx::PgConnection,
         claims: &[Uuid],
-        whole: &[Uuid],
+        whole: Uuid,
         kept: &[Uuid],
     ) -> Result<(), DbError> {
         Self::lock_plans_of_links_conn(&mut *conn, claims).await?;
-        let named: std::collections::BTreeSet<Uuid> = whole.iter().chain(kept).copied().collect();
+        let mut named: Vec<Uuid> = kept.iter().copied().filter(|id| *id != whole).collect();
+        named.push(whole);
+        named.sort_unstable();
+        named.dedup();
         let mut after = None;
         for id in named {
             Self::lock_claims_of_links_between_conn(&mut *conn, claims, after, Some(id)).await?;
-            let sql = if whole.contains(&id) {
+            let sql = if id == whole {
                 "-- VISIBILITY-EXEMPT: WRITE path (a lock); it returns nothing about a row.\n\
                  SELECT 1 FROM claims c WHERE c.id = $1 FOR UPDATE"
             } else {

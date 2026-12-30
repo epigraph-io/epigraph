@@ -5802,12 +5802,11 @@ impl PrivatizationRepository {
     /// lock is a lock wait that timed out (above); the commit route has locked
     /// the same rows before, with [`Self::lock_claims_for_seal_conn`], where
     /// that is a `55P03`. A `40P01` is still possible against a writer that
-    /// does not take claim rows in id order, or that locks other rows first.
-    /// The seal locks the matcher's links in id order, after the claims and
-    /// their candidates. A supersession, a merge and a consolidation keep to
-    /// the same order: the claims by id, then the links between claims that
-    /// they move, by id. The refused seal has written nothing, and the commit
-    /// may be retried.
+    /// does not take claim rows in id order, or that locks other rows first:
+    /// the seal locks the matcher's links in id order, after the claims and
+    /// their candidates, and a supersession or a merge moves the links of a
+    /// claim in no such order. Nothing is written and the commit may be
+    /// retried.
     pub async fn seal_claims_conn(
         conn: &mut PgConnection,
         group_id: Uuid,

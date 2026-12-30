@@ -452,9 +452,7 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 /// entry left nothing, and the entries that landed are reported beside it.
 ///
 /// Not here: a tool whose wiring is best-effort and answers success without it
-/// (`ingest_workflow`), one that reads again after its commit and so can fail with
-/// its decision made (`decide_match_candidate`: it says so itself, [`undecided`], for
-/// the writes before the commit), and [`LINK_TOOLS`].
+/// (`decide_match_candidate`, `ingest_workflow`), and [`LINK_TOOLS`].
 pub const ATTACH_TOOLS: &[&str] = &[
     "batch_submit_claims",
     "challenge_claim",
@@ -475,14 +473,13 @@ pub const ATTACH_TOOLS: &[&str] = &[
 /// The tools that write a link, or retire a claim in favour of another or undo that: the
 /// database locks the claims, and a workflow, such a write names (migration
 /// 544), so an act on one of them can end it. Each answers a failure only for
-/// what it does before its one commit. What follows (the cascade of `consolidate_claims`,
+/// what it does before its one commit. What follows (the cascade of
 /// `mark_duplicate`, `unmark_duplicate` and `supersede_claim`) never ends the call, and a belief that
 /// is not wired is said in the answer, not here. An entry of
 /// `batch_link_epistemic` in mode `per_edge` is answered in its own row, in the
 /// same words.
 pub const LINK_TOOLS: &[&str] = &[
     "batch_link_epistemic",
-    "consolidate_claims",
     "link_alternative",
     "link_epistemic",
     "link_hierarchical",
@@ -490,20 +487,6 @@ pub const LINK_TOOLS: &[&str] = &[
     "supersede_claim",
     "unmark_duplicate",
 ];
-
-/// `e`, the failure of the write that decides a match candidate, as the retryable
-/// refusal of [`LINK_TOOLS`] when its cause was a lost lock conflict, and as `other`
-/// answers it when not. For a write that nothing was committed before.
-pub fn undecided(e: epigraph_db::DbError, other: fn(epigraph_db::DbError) -> McpError) -> McpError {
-    if e.is_lock_conflict() {
-        tracing::warn!(error = %e, "a decision lost a lock conflict");
-        return refused(
-            epigraph_db::errors::RefusalKind::State,
-            epigraph_db::LOCK_CONFLICT_RETRY,
-        );
-    }
-    other(e)
-}
 
 /// `e` as `tool` answers it when its cause was a lost lock conflict: the
 /// retryable refusal the publish and share tools answer

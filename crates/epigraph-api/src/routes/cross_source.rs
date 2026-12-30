@@ -440,24 +440,13 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
     }
 }
 
-/// The answer when the write that decides a candidate lost a lock conflict: nothing was
-/// committed, so the request can be sent again. Said here and not by a place in
-/// `middleware::attach_conflict::LINK_ROUTES`: the route reads the candidate again after
-/// its commit, and a `retire` can have recorded a deferral, so it can also fail later.
-#[cfg(feature = "db")]
-fn undecided(e: &epigraph_db::DbError) -> ApiError {
-    tracing::warn!(error = %e, "a decision lost a lock conflict");
-    ApiError::from(epigraph_db::lock_conflict_refusal())
-}
-
 /// Decide a match candidate: `promote`, `reject` or `retire`.
 ///
 /// # Errors
 /// 403 without the verdict's scope; 404 for a candidate that does not exist,
 /// and, on `promote` and `reject`, for one naming a claim the caller cannot
 /// read (`retire` is an administrative act over every candidate); 409 for one
-/// already decided, and with the code `lock_conflict` when the database ended a promote
-/// or reject over a lock another change held.
+/// already decided.
 #[cfg(feature = "db")]
 pub async fn decide_candidate(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -729,9 +718,6 @@ pub async fn decide_candidate(
             )
             .await
             .map_err(|e| {
-                if e.is_lock_conflict() {
-                    return undecided(&e);
-                }
                 // A pair with a group-private side, and a caller who reads both
                 // claims but does not write for the group that owns the edge:
                 // row security refuses the edge, and the flip goes with it.
@@ -755,13 +741,8 @@ pub async fn decide_candidate(
             let outcome =
                 epigraph_db::MatchCandidateRepo::reject_if_pending_conn(&mut tx, id, decided_by)
                     .await
-                    .map_err(|e| {
-                        if e.is_lock_conflict() {
-                            return undecided(&e);
-                        }
-                        ApiError::DatabaseError {
-                            message: e.to_string(),
-                        }
+                    .map_err(|e| ApiError::DatabaseError {
+                        message: e.to_string(),
                     })?;
             refuse_if_lost_race(id, outcome)?;
             tx.commit().await?;
