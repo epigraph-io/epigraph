@@ -3276,6 +3276,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // caller's own rows.
     ("epigraph_share_workflow_rows", 524),
     ("epigraph_return_workflow_rows", 524),
+    // 568, a person publishes a workflow's rows with its claims. As the two
+    // above: it locks and updates the FORCEd `workflows` and `edges` and writes
+    // an audit row past 568's restrictive policy. Under a non-member owner the
+    // UPDATE is refused (loud); the plan check before it would see only the
+    // caller's own rows.
+    ("epigraph_publicize_workflow_rows", 568),
     // 404 (backlog 8773a687), the frame-tier enqueue trigger on `frames`: it
     // reads `mass_functions` and `claims` (FORCEd; admitted whatever the
     // row's tenancy by `epigraph_definer_bypass()`, the owner) and writes the
@@ -5663,6 +5669,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_return_workflow_rows(uuid[], text)",
         true,
     ),
+    // 568: publicize_claims (MCP and REST) calls it on the request DSN when it
+    // names a workflow.
+    (
+        "epigraph_publicize_workflow_rows",
+        "public.epigraph_publicize_workflow_rows(uuid[], text)",
+        true,
+    ),
     (
         "epigraph_workflow_plan_claims",
         "public.epigraph_workflow_plan_claims(uuid[])",
@@ -6794,6 +6807,12 @@ mod definer_register_tests {
         // those definers and by a maintenance session; no other role holds EXECUTE.
         "epigraph_lock_claims_for_audience_change",
         "epigraph_lock_claims_for_narrowing",
+        // 570: the steps of the narrowing that take a document an act opened back
+        // with its claims. Each runs as the maintenance owner of
+        // `epigraph_narrow_claims`, registered above; no other role holds EXECUTE.
+        "epigraph_paper_take_back_candidates",
+        "epigraph_lock_documents_for_narrowing",
+        "epigraph_narrow_act_papers",
         // 538: the rule of the `events` read policies. It runs as the session
         // that reads; what each uuid names it asks the tenancy lookups by ids,
         // which are registered above.

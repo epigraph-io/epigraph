@@ -428,7 +428,7 @@ pub struct SourcedEdgeBba {
 }
 
 /// One edge's endpoints and stored tenancy, as
-/// [`EdgeRepository::tenancy_incident_to_claims`] reads it.
+/// [`EdgeRepository::tenancy_incident_to`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct IncidentEdgeTenancy {
     /// The edge.
@@ -3893,6 +3893,51 @@ impl EdgeRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
+    /// How many links that contradict or refute `claim_id` the viewer can read:
+    /// in-force, accepted `contradicts` and `refutes` links from a current
+    /// claim, and, since `contradicts` is symmetric, those stored the other way
+    /// round. A supersession leaves them on the claim it retires, so its caller
+    /// is told how many no longer count.
+    ///
+    /// Filtered by the edge predicate and the other claim's, as
+    /// [`Self::claim_dependents`] is.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn count_contradictions<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<i64, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT COUNT(*)
+            FROM edges e
+            JOIN claims c
+              ON c.id = CASE WHEN e.target_id = $1 THEN e.source_id ELSE e.target_id END
+             AND c.is_current = true AND c.id <> $1
+            WHERE e.source_type = 'claim'
+              AND e.target_type = 'claim'
+              AND (
+                    (e.target_id = $1 AND lower(e.relationship) IN ('contradicts', 'refutes'))
+                 OR (e.source_id = $1 AND lower(e.relationship) = 'contradicts')
+              )
+              AND e.candidate_state = 'committed'
+              AND {EDGE_IN_FORCE}
+              /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */
+            "#
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(claim_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// One step of a selection walk (backlog 02d9e9a1,
     /// `epigraph_engine::visibility_act::plan_selection`): every in-force
     /// claim-to-claim edge `viewer` can read with a relationship in
@@ -3965,35 +4010,43 @@ impl EdgeRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Every edge `viewer` can read with a claim of `claim_ids` as an
-    /// endpoint, with its stored tenancy, ordered by id, at most `limit`
-    /// rows. A widening act's dry run reads it before and after a trial of the
-    /// act it rolls back (`epigraph_engine::visibility_act`, backlog
-    /// 02d9e9a1), to report which edges the act widens and which it leaves.
+    /// Every edge `viewer` can read, both of its ends included, with a claim of
+    /// `claim_ids` or a workflow of `workflow_ids` as an endpoint, with its
+    /// stored tenancy, ordered by id, at most `limit` rows. A widening act's
+    /// dry run reads it before and after a trial of the act it rolls back
+    /// (`epigraph_engine::visibility_act`, backlog 02d9e9a1), to report which
+    /// edges the act widens and which it leaves.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer, claim_ids))]
-    pub async fn tenancy_incident_to_claims<'e, E: sqlx::PgExecutor<'e>>(
+    #[instrument(skip(executor, viewer, claim_ids, workflow_ids))]
+    pub async fn tenancy_incident_to<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_ids: &[Uuid],
+        workflow_ids: &[Uuid],
         limit: i64,
     ) -> Result<Vec<IncidentEdgeTenancy>, DbError> {
         let sql = viewer.splice(
-            "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                    e.relationship, e.visibility::text AS visibility, e.owner_group_id, \
-                    e.co_owner_group_id \
-               FROM edges e \
-              WHERE ((e.source_type = 'claim' AND e.source_id = ANY($1::uuid[])) \
-                  OR (e.target_type = 'claim' AND e.target_id = ANY($1::uuid[]))) \
-                /* {EDGE_VISIBILITY:e} */ \
-              ORDER BY e.id \
-              LIMIT $2",
-            3,
+            &format!(
+                "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                        e.relationship, e.visibility::text AS visibility, e.owner_group_id, \
+                        e.co_owner_group_id \
+                   FROM edges e \
+                  WHERE ((e.source_type = 'claim' AND e.source_id = ANY($1::uuid[])) \
+                      OR (e.target_type = 'claim' AND e.target_id = ANY($1::uuid[])) \
+                      OR (e.source_type = 'workflow' AND e.source_id = ANY($2::uuid[])) \
+                      OR (e.target_type = 'workflow' AND e.target_id = ANY($2::uuid[]))) \
+                    /* {{EDGE_VISIBILITY:e}} */{ends} \
+                  ORDER BY e.id \
+                  LIMIT $3",
+                ends = ends_readable(viewer)
+            ),
+            4,
         );
         let mut q = sqlx::query_as::<_, IncidentEdgeTenancy>(&sql)
             .bind(claim_ids)
+            .bind(workflow_ids)
             .bind(limit);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
@@ -4550,6 +4603,31 @@ impl EdgeRepository {
             .fetch_optional(&mut *conn)
             .await?;
         Ok(found.unwrap_or(false))
+    }
+
+    /// Lock `edge_ids` as [`Self::lock_in_force`] does, all in one statement and
+    /// in id order, and return `(edge, target)` of each that is in force under
+    /// the lock. Neither can change until the transaction ends.
+    ///
+    /// Maintenance connection only: an edge the session may not update is not
+    /// returned.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, edge_ids))]
+    pub async fn lock_targets_in_force(
+        conn: &mut sqlx::PgConnection,
+        edge_ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+        let in_force = EDGE_IN_FORCE.replace("now()", "clock_timestamp()");
+        Ok(sqlx::query_as(&format!(
+            "-- VISIBILITY-EXEMPT: maintenance lock; the caller's own selection of edges, read on the privileged connection.\n\
+             SELECT e.id, e.target_id FROM edges e \
+              WHERE e.id = ANY($1) AND {in_force} ORDER BY e.id FOR SHARE"
+        ))
+        .bind(edge_ids)
+        .fetch_all(&mut *conn)
+        .await?)
     }
 
     /// Whether `to` is reachable from `from` along IN-FORCE edges whose

@@ -1,4 +1,5 @@
-//! A `refines` or `derived_from` edge mints no BP factor (migration 518).
+//! A `refines` or `derived_from` edge mints no BP factor (migration 518), nor
+//! does a `derives_from` one (migration 572).
 //!
 //! The mint is stated three times: `epigraph_mint_edge_factor` (the INSERT and
 //! candidate-commit triggers), `REGENERATE_EDGE_FACTORS_SQL` (the dedup and
@@ -34,17 +35,17 @@ const MINTS: &[&str] = &[
     "supports",
     "SUPPORTS",
     "provides_evidence",
-    "derives_from",
     "DERIVED_FROM",
     "specializes",
     "enables",
     "has_method_capability",
     "INFORMS",
 ];
-const MINTS_NONE: &[&str] = &["refines", "derived_from", "decomposes_to"];
+const MINTS_NONE: &[&str] = &["refines", "derived_from", "derives_from", "decomposes_to"];
 
 const MINT: &str = "public.epigraph_mint_edge_factor(public.edges)";
 const BODY_417: &str = "f081aa665438adec8835ea4e416ce80a";
+const BODY_518: &str = "4f078c39ab4c00dd74f30702db712fb1";
 
 async fn edge(pool: &PgPool, source: Uuid, target: Uuid, rel: &str, state: &str) -> Uuid {
     sqlx::query_scalar(
@@ -180,6 +181,7 @@ async fn a_neutral_edge_leaves_the_slot_to_a_parallel_support(pool: PgPool) {
     let b = fixture::seed_public_claim(&pool, agent, "slot b").await;
     edge(&pool, a, b, "refines", "committed").await;
     edge(&pool, a, b, "derived_from", "committed").await;
+    edge(&pool, a, b, "derives_from", "committed").await;
     edge(&pool, a, b, "supports", "committed").await;
     assert_eq!(factored(&pool).await, set(&["supports"]));
 }
@@ -215,13 +217,48 @@ async fn refused(pool: &PgPool, sql: &str, label: &str) {
     sqlx::query("ROLLBACK").execute(&mut *conn).await.ok();
 }
 
+/// The undo of 572 restores 518's body, owner and grants, and the mint with it;
+/// 572 then applies again to exactly what it was. Each refuses the other's
+/// state, and 518's undo waits for 572's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_572_undo_restores_518s_mint_and_572_reapplies(pool: PgPool) {
+    let up = script("migrations/572_derives_from_mints_no_factor.sql");
+    let undo = script("docs/runbooks/572-undo.sql");
+    let head = mint(&pool).await;
+    assert_ne!(head.0, BODY_518, "PREMISE: 572 re-stated the mint");
+    assert!(!head.2, "the application role may not call the mint");
+    refused(&pool, &up, "572: ").await;
+    refused(&pool, &script("docs/runbooks/518-undo.sql"), "518-undo: ").await;
+
+    sqlx::raw_sql(&undo).execute(&pool).await.expect("the undo");
+    assert_eq!(
+        mint(&pool).await,
+        (BODY_518.to_string(), head.1.clone(), false)
+    );
+    fan(&pool, "committed").await;
+    assert_eq!(
+        factored(&pool).await,
+        set(&[MINTS, &["derives_from"]].concat()),
+        "518's mint skips the two and the decomposition"
+    );
+    refused(&pool, &undo, "572-undo: ").await;
+
+    sqlx::raw_sql(&up).execute(&pool).await.expect("572 again");
+    assert_eq!(mint(&pool).await, head);
+}
+
 /// The undo restores 417's body, owner and grants, and the mint with it; 518
 /// then applies again to exactly what it was. Each refuses the other's state.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_518_undo_restores_417s_mint_and_518_reapplies(pool: PgPool) {
     let up = script("migrations/518_neutral_relations_mint_no_factor.sql");
     let undo = script("docs/runbooks/518-undo.sql");
+    sqlx::raw_sql(&script("docs/runbooks/572-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("572 is undone first");
     let head = mint(&pool).await;
+    assert_eq!(head.0, BODY_518);
     assert_ne!(head.0, BODY_417, "PREMISE: 518 re-stated the mint");
     assert!(!head.2, "the application role may not call the mint");
     refused(&pool, &up, "518: ").await;
@@ -234,7 +271,7 @@ async fn the_518_undo_restores_417s_mint_and_518_reapplies(pool: PgPool) {
     fan(&pool, "committed").await;
     assert_eq!(
         factored(&pool).await,
-        set(&[MINTS, &["refines", "derived_from"]].concat()),
+        set(&[MINTS, &["refines", "derived_from", "derives_from"]].concat()),
         "417's mint skips only the decomposition"
     );
     refused(&pool, &undo, "518-undo: ").await;

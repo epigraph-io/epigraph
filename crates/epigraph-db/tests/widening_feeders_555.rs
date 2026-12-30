@@ -431,6 +431,29 @@ async fn only_the_operators_side_goes_on_without_the_function(pool: PgPool) {
     assert_eq!(sqlstate(asked), "42883");
 }
 
+/// The function is found by its own argument types. A session that has a type of
+/// the same name in its temporary schema is not taken for a database without it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sessions_own_type_named_uuid_does_not_hide_the_function(pool: PgPool) {
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "w555-shadow").await;
+    let source = fixture::seed_public_claim(&pool, writer, "source").await;
+    let holder = fixture::seed_public_claim(&pool, writer, "holder").await;
+    feeds(&pool, source, holder).await;
+    let act = json!({ "claim_ids": [source] });
+    event(&pool, EVENT_OPERATOR_MOVED, true, act).await;
+    // Never handed back to the pool: the type stays with this session.
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    // The statements that bind ids are prepared before the type exists.
+    let before = unfollowed_feeders_if_defined(&mut conn, &[holder], &[]).await;
+    assert_eq!(before.expect("PREMISE"), [(source, holder)]);
+    sqlx::query("CREATE TYPE pg_temp.uuid AS (x int)")
+        .execute(&mut conn)
+        .await
+        .expect("a type of the same name");
+    let after = unfollowed_feeders_if_defined(&mut conn, &[holder], &[]).await;
+    assert_eq!(after.expect("defined"), [(source, holder)]);
+}
+
 /// The names and the date the function writes out are the ones the Rust side has.
 #[test]
 fn the_function_writes_the_same_names_and_date_as_the_rust_side() {

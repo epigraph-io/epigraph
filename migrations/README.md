@@ -8395,7 +8395,8 @@ the commit that closes it. No block is open.
 - **518**: `neutral_relations_mint_no_factor`. `epigraph_mint_edge_factor(edges)`
   (417) returns early for a `refines` or `derived_from` edge, as it does for `decomposes_to`: both
   are neutral, so neither the INSERT trigger nor a candidate's commit mints a factor for one. The
-  match is exact: `DERIVED_FROM` is a different relationship, and it and `derives_from` still mint.
+  match is exact: `DERIVED_FROM` is a different relationship and still mints, and so did
+  `derives_from` until 572.
   `edge_to_factor_type` keeps both rows (graph views read it for weights), and
   `REGENERATE_EDGE_FACTORS_SQL` and the operator tools' `mints_factor_sql` change with it. No table,
   policy, grant or row changes; existing factors stay until `factor-audit --class D2`, then `--class C2`, re-keys or removes them.
@@ -8719,6 +8720,67 @@ the commit that closes it. No block is open.
   `514-undo.sql`. **Deploy order:** after 415 and 514, BEFORE the binaries: without it a publicize,
   a share and a plan's revert fail (42883, nothing changed), and the operator's commands and the
   replay work as before 555. **Validated on throwaway databases only.**
+- **564**: `blanked_resolution_labels` (wave F1, item 239). A seal that blanks a resolution (471's
+  `epigraph_resolution_scrub()`) blanks its labels with its content and properties, as the labels of
+  the sealed claim itself go, except the server's own two: `resolution` and `telemetry` are what it
+  keeps, so the marker body stays out of embeddings (so of recall by meaning) and decomposition.
+  Re-stated from 471 (md5-guarded, 55000), delta one column in one UPDATE.
+  A resolution with ciphertext of its own is still left to its own seal. No row changes: one that was
+  blanked before keeps the labels it has. Pinned by
+  `epigraph-service/tests/resolutions_are_claims.rs` (`a_seal_takes_the_labels_of_the_resolutions_it_blanks`,
+  `a_blanked_resolution_is_not_embedded_decomposed_or_recalled`,
+  `the_564_undo_restores_471s_body_and_564_re_applies`). **Deploy order:** after 471, none against the
+  binaries. Undo: `docs/runbooks/564-undo.sql` (md5-guarded, idempotent), BEFORE `471-undo.sql`, which
+  drops the function. **Validated on throwaway databases only.**
+- **565**: `matcher_words_on_links_of_sealed_claims` (wave F1, item E-5). One UPDATE of `edges`: the
+  matcher's links about claims sealed when it runs lose the verifier's rationale and the text digests in
+  `features`, and the signature, signer and digest made over them. A link counts by its ends or by the
+  candidate it names, so one that a supersession or a merge moved is included. A seal does the same
+  (`match_candidate.rs::clear_link_words_conn`). No DDL; safe to run again. Pinned by
+  `epigraph-db/tests/matcher_words_on_sealed_links.rs`. **Deploy order:** none; after a seal by an
+  older binary, run the file again. Undo: `docs/runbooks/565-undo.sql` changes nothing, since the
+  words cannot be restored. **Validated on throwaway databases only.**
+- **568**: `publicize_workflow_rows`. NEW
+  `epigraph_publicize_workflow_rows(uuid[], text)`, a maintenance-owned definer, makes the rows of
+  whole workflow lineages public for a registered person who is a live admin of their group, once
+  every plan claim the caller reads is public (operation atoms aside, as 524 counts them). A lineage
+  that may not is an outcome with its reason. The rows' links whose tuple was their endpoint meet
+  and whose two ends are public now become public; a declared one stays. Execution records and
+  outcome reports follow by the triggers of 240 and 363. It writes one audit row
+  (`workflow.publicized`), reserved to the definer by the RESTRICTIVE policy
+  `security_events_workflow_publicize_privileged`. The act calls it only for the workflows the caller
+  names; publicizing claims alone moves no row, as before. No existing body is re-stated and no row
+  is changed. **Locks:** the rows, then their links, both `SKIP LOCKED` with VIS04 for one that is
+  held. It refuses (55000) a database that lacks a function or column its body uses. Pinned by
+  `epigraph-db/tests/workflow_publicize_migration_568.rs` and
+  `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** after 524, before the binaries.
+  Undo: `docs/runbooks/568-undo.sql`, before 524's, 363's and 240's. **Validated on throwaway
+  databases only.**
+- **569**: `take_back_read_committed`. The first statement of `epigraph_narrow_claims` and of
+  `epigraph_return_workflow_rows` refuses any isolation level but READ COMMITTED (`VIS03`, 22023,
+  nothing changed): since 545 a take-back waits for open writes to what it takes back and then asks
+  what they wrote, which an older snapshot would not show. The services run every act under READ
+  COMMITTED. Each body is read with `pg_get_functiondef` and edited, as 545 does; refuses (55000)
+  over any other body. No row changes. Pinned by `epigraph-db/tests/take_back_569_570.rs`. Undo:
+  `docs/runbooks/569-undo.sql`, before 545's. **Deploy order:** after 545; none against the binaries.
+  **Validated on throwaway databases only.**
+- **570**: `documents_go_back_with_claims`. A document that `publicize_claims` or
+  `share_claims_with_team` opened together with its claims goes back when `narrow_claims` takes them
+  back, unless something outside the group relies on it; its authors are asked after it. NEW
+  `epigraph_paper_take_back_candidates`, `epigraph_lock_documents_for_narrowing` and
+  `epigraph_narrow_act_papers`, INVOKER bodies of the maintenance-owned narrowing; no other role
+  executes them. `epigraph_narrow_claims`, `epigraph_lock_claims_for_narrowing` (545),
+  `epigraph_author_take_back_candidates` and `epigraph_narrow_act_authors` (516; both get one more
+  argument) are edited in place; refuses (55000) over any other body of the four. The audit rows
+  `paper.widened` and `paper.narrowed` are reserved to the definers (RESTRICTIVE policy
+  `security_events_paper_act_privileged`), and those that were there before are not believed
+  (two columns of `share_settings`), so a document opened before 570 stays where it is. No row of
+  `papers` changes. **Locks:** `security_events` and `share_settings`, briefly. Start from 570's
+  bodies, read with `pg_get_functiondef`, when you edit one of the four. Pinned by
+  `epigraph-db/tests/take_back_569_570.rs` and `epigraph-mcp/tests/author_widening_app_role.rs`.
+  Undo: `docs/runbooks/570-undo.sql`, first of all. **Deploy order:** after 569, in the same run;
+  none against the binaries (an older one does not list the documents). **Validated on throwaway
+  databases only.**
 
 - **556**: `correct_ingested_author_name` (backlog wave M1222, E-14). A definer,
   `epigraph_correct_author_name(agent, name, reason)`, with which a live instance admin corrects the
@@ -8738,6 +8800,25 @@ the commit that closes it. No block is open.
   `epigraph-mcp/tests/ingest_author_orcid.rs`. Undo: `docs/runbooks/556-undo.sql` (idempotent);
   corrected names stay. **Deploy order:** after 476, before the binaries whose route and tool call
   it. **Validated on throwaway databases only.**
+
+- **572**: `derives_from_mints_no_factor`. `epigraph_mint_edge_factor(edges)` (518) also returns
+  early for a `derives_from` edge: it says how a claim came to be, as `derived_from` does, and no
+  BBA is written for it. `edge_to_factor_type` keeps the row, and `REGENERATE_EDGE_FACTORS_SQL` and
+  `mints_factor_sql` change with it, as for 518. No table, policy, grant or row changes; existing
+  factors stay until `factor-audit --class D2`, then `--class C2`, re-keys or removes them.
+  **Precondition** (`55000`, nothing changed): 518's body, `4f078c39ab4c00dd74f30702db712fb1`.
+  Pinned by `epigraph-db/tests/neutral_relations_mint_no_factor_518.rs` and, for what belief
+  propagation gives, `epigraph-api/tests/bp_atom_level_retire_apply.rs`. Undo:
+  `docs/runbooks/572-undo.sql`, before `518-undo.sql`. **Deploy order:** none against the binaries.
+  **Validated on throwaway databases only.**
+
+- **573**: `alternative_views_in_force`. The view `alternative_set` (042, `security_invoker` since
+  077) groups two claims only by an `alternative_of` link in force; `alt_set_decisions` (043) reads
+  it and follows. `FactorRepository::bp_alternative_sets` already left a retired link out, so the
+  view and belief propagation now agree on it. The columns, the owner and the pair's unique index
+  stay: a retired link still occupies its pair. No table, policy, grant or row changes. Pinned by
+  `epigraph-db/tests/alternative_views_573.rs`. Undo: `docs/runbooks/573-undo.sql`, in any order.
+  **Deploy order:** none against the binaries. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

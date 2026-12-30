@@ -25,7 +25,10 @@ mod supersede_cause;
 pub use retire::{SupersedeActor, SupersedeTool};
 pub use sealed::{
     claim_is_sealed_conn, claim_sealed_code, either_sealed_conn, not_sealed_sql,
-    refuse_sealed_edit_conn, CLAIM_SEALED, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    refuse_challenge_of_unopened_conn, refuse_sealed_edit_conn, withhold_link_words_conn,
+    withhold_patched_link_words_conn, CLAIM_SEALED, PROPERTIES_WITHHELD_KEY,
+    PROPERTIES_WITHHELD_NOTICE, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    SEALED_LINK_PROPERTIES,
 };
 pub use search::{ClaimBrief, CommitNamingClaim, EmbeddingPage, HybridCandidates};
 pub use supersede_cause::SupersedeCause;
@@ -1908,11 +1911,30 @@ pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from
 pub(crate) const STEP_EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] = &["experiment"];
 
 /// Whether claim `c` is a workflow step by its own row and edges: it has a
-/// `step_lineage_id`, or a workflow `executes` it.
+/// `step_lineage_id`, or a workflow its owner can read `executes` it.
+///
+/// Its owner can read a workflow that is public or belongs to the claim's
+/// owner group or to a group the claim's author is a member of, by a membership
+/// or by a role (`epigraph_live_memberships`); a claim with no owner group
+/// counts every one. The same sides migration 497 counts a
+/// decomposition for, asked of the workflow rather than of the edge, and of
+/// any member rather than a writer: the question is who can read it. A link
+/// from a workflow outside those sides is not the claim's own classification,
+/// and would leave its observations on the retired version unseen by anyone
+/// who can read the claim.
+///
+/// `c` must carry `id`, `step_lineage_id`, `owner_group_id` and `agent_id`.
+/// Run on the maintenance connection: the answer is about the claim's owner,
+/// not about the session.
 const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
-      OR EXISTS (SELECT 1 FROM edges x \
+      OR EXISTS (SELECT 1 FROM edges x JOIN workflows xw ON xw.id = x.source_id \
                   WHERE x.source_type = 'workflow' AND x.target_type = 'claim' \
-                    AND x.relationship = 'executes' AND x.target_id = c.id))";
+                    AND x.relationship = 'executes' AND x.target_id = c.id \
+                    AND (c.owner_group_id IS NULL \
+                         OR xw.visibility = 'public' \
+                         OR xw.owner_group_id = c.owner_group_id \
+                         OR EXISTS (SELECT 1 FROM public.epigraph_live_memberships(c.agent_id) xm \
+                                     WHERE xm.group_id = xw.owner_group_id))))";
 
 /// Which of the `retired` claims are workflow STEPS, for
 /// [`EXECUTION_RECORD_CLAIM_LABELS`],
@@ -1949,11 +1971,12 @@ pub(crate) async fn retired_steps(
     let text = |ids: &[Uuid]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
     Ok(sqlx::query_scalar(&format!(
         "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claims for the edge migration that follows.\n\
-         WITH RECURSIVE versions(retired, id, step_lineage_id, retired_into) AS ( \
-              SELECT k.id, k.id, k.step_lineage_id, k.retired_into \
+         WITH RECURSIVE versions(retired, id, step_lineage_id, retired_into, owner_group_id, agent_id) AS ( \
+              SELECT k.id, k.id, k.step_lineage_id, k.retired_into, k.owner_group_id, k.agent_id \
                 FROM claims k WHERE k.id = ANY($1) \
               UNION \
-              SELECT v.retired, p.id, p.step_lineage_id, p.retired_into FROM versions v \
+              SELECT v.retired, p.id, p.step_lineage_id, p.retired_into, p.owner_group_id, \
+                     p.agent_id FROM versions v \
                 JOIN claims p ON p.retired_into = v.id AND p.retired_kind = $5) \
          SELECT DISTINCT c.retired FROM versions c \
           WHERE {OWN_STEP_SQL} \
@@ -5208,7 +5231,7 @@ impl ClaimRepository {
     ///
     /// `query_embedding_pgvector` is a pgvector text literal, e.g. `"[0.1,0.2,...]"`.
     /// `paper_doi_filter`, when set, restricts results to claims that have an
-    /// incoming `'asserts'` edge from a `papers` row with the given DOI.
+    /// incoming `'asserts'` edge in force from a `papers` row with the given DOI.
     ///
     /// The `dim=1536` path is index-aligned with the partial HNSW
     /// `idx_claims_paragraph_embedding` introduced in migration 029. The
@@ -5452,6 +5475,7 @@ impl ClaimRepository {
             // `{doi_matches}` is the shared document-key predicate over the
             // spellings bound at $4 (backlogs 90756d26, f3a3ca54).
             let doi_matches = crate::repos::paper::document_key_match_sql("p.doi", 4);
+            let in_force = crate::repos::edge::EDGE_IN_FORCE;
             format!(
                 r#"
                 SELECT c.id AS claim_id,
@@ -5465,6 +5489,7 @@ impl ClaimRepository {
                       JOIN papers p ON p.id = e.source_id
                       WHERE e.target_id = c.id
                         AND e.relationship = 'asserts'
+                        AND {in_force}
                         AND {doi_matches}
                   )
                   /* {{VISIBILITY:c}} */
@@ -7256,7 +7281,8 @@ impl ClaimRepository {
         // they are exclusion tests, so filtering them would make a
         // decomposes_to edge the viewer cannot see stop excluding its claim —
         // widening the result set, not narrowing it. The `claims` alias carries
-        // the predicate.
+        // the predicate. They count only edges in force: a claim whose
+        // decomposition was retired waits for a new one.
         let sql = viewer.splice(
             concat!(
                 "SELECT ",
@@ -7271,10 +7297,12 @@ impl ClaimRepository {
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
                   WHERE e.source_id = c.id AND e.relationship = 'decomposes_to'
+                    AND (e.valid_to IS NULL OR e.valid_to > now())
               )
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
                   WHERE e.target_id = c.id AND e.relationship = 'decomposes_to'
+                    AND (e.valid_to IS NULL OR e.valid_to > now())
               )
               /* {VISIBILITY:c} */
             ORDER BY c.created_at ASC
@@ -10678,8 +10706,8 @@ impl ClaimRepository {
     ///   current.
     /// - `DbError::Refused` of kind `State` (`SEAL01`) for `supersedes` on a
     ///   sealed parent, as in [`Self::supersede_act_conn`], and on one waiting
-    ///   for review or rejected. `revises` supersedes nothing and is not
-    ///   refused.
+    ///   for review or rejected; and (`claim_sealed`) for `revises` on a sealed
+    ///   parent, whose branch would be stored in plaintext.
     /// - `DbError::WriteRefused` for `supersedes` when the retire of a parent
     ///   the locked read returned changed no row (for example a trigger
     ///   skipped it), and for either edge type when the lineage back-fill of
@@ -10774,6 +10802,10 @@ impl ClaimRepository {
             return Err(DbError::Conflict {
                 reason: format!("evolve_step: cannot supersede a non-current step {parent_uuid}"),
             });
+        }
+        if edge_type == "revises" {
+            // Under the parent's row lock, taken by the read above.
+            sealed::refuse_restating_sealed_conn(&mut *tx, parent_uuid).await?;
         }
         if edge_type == "supersedes" {
             // Under the parent's row lock, taken by the read above.
@@ -11934,8 +11966,8 @@ impl ClaimRepository {
     /// # Errors
     /// As [`Self::consolidate`], `DbError::InvalidData` if a stored edge
     /// cannot be attested, and `DbError::Refused` of kind `State` (`SEAL01`)
-    /// for a merge of a sealed source, as in [`Self::supersede_act_conn`]. An
-    /// abstraction retires no source and is not refused. In both modes a
+    /// for a merge of a sealed source, as in [`Self::supersede_act_conn`], or
+    /// (`claim_sealed`) for an abstraction of one. In both modes a
     /// source waiting for review or rejected is refused, also of kind `State`.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn consolidate_act_conn(
@@ -12058,11 +12090,14 @@ impl ClaimRepository {
             }
         }
         // A merge retires its sources into `merged_content`, stored in
-        // plaintext. Asked under the sources' row locks, before the owner
-        // lookup and the "already exists" return below.
-        if mode.retires_sources() {
-            for source in source_ids {
+        // plaintext, and an abstraction states them there. Asked under the
+        // sources' row locks, before the owner lookup and the "already exists"
+        // return below.
+        for source in source_ids {
+            if mode.retires_sources() {
                 retire::refuse_sealed_predecessor(&mut tx, *source).await?;
+            } else {
+                sealed::refuse_restating_sealed_conn(&mut tx, *source).await?;
             }
         }
 
@@ -13082,8 +13117,8 @@ async fn canonical_chain(
 /// with the trigger's). Like the trigger since 262 it mints no factor for a
 /// `decomposes_to` edge (atom-level belief SPEC §6.2, D3: a decomposition is
 /// not a BP coupling), so a mark or a supersession that moves a decomposition
-/// does not put one back; like the mint since 518 it mints none for a
-/// `refines` or `derived_from` edge. Like the mint since 417 it mints none for an edge
+/// does not put one back; like the mint since 518 and 572 it mints none for a
+/// `refines`, `derived_from` or `derives_from` edge. Like the mint since 417 it mints none for an edge
 /// that is not committed or whose endpoint is not (backlog d24e7189): a
 /// candidate couples nothing until it is committed. A dedup identity edge is skipped (the act writes it after retiring
 /// the duplicate, so it never had one). One factor per `(factor_type, pair)`,
@@ -13142,9 +13177,9 @@ const REGENERATE_EDGE_FACTORS_SQL: &str = r#"-- VISIBILITY-EXEMPT: WRITE path, o
                 AND NOT (e.relationship = 'same_as' AND e.properties ? 'dedup')
                 -- 262's trigger skip: no factor for a decomposition.
                 AND lower(e.relationship) <> 'decomposes_to'
-                -- 518's: none for a neutral relationship either
+                -- 518's and 572's: none for a neutral relationship either
                 -- (`repos::factor::mints_factor_sql` states both).
-                AND e.relationship NOT IN ('refines', 'derived_from')
+                AND e.relationship NOT IN ('refines', 'derived_from', 'derives_from')
                 AND COALESCE(s.is_current, true) AND COALESCE(t.is_current, true)
                 -- 417's trigger skip: no factor for a candidate or rejected
                 -- edge or endpoint (backlog d24e7189).

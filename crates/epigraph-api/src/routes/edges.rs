@@ -780,6 +780,7 @@ pub const MAX_NEIGHBORHOOD_EDGES: usize = 500;
 /// - a WORKFLOW source, in any case, is refused by name: every edge from a
 ///   workflow is written only through the workflow tools
 ///   (`epigraph_db::workflow_source_edge_refusal`, `WSE01`, 403)
+/// - a WORKFLOW target takes `claims:write` besides `edges:write` (403)
 /// - `OPERATED_BY`, in any spelling, is refused by name: only recording an
 ///   operator link writes it (`epigraph_db::OPERATED_BY_REFUSAL`, 400)
 /// - `AUTHORED`, in any spelling but the lower-case `authored`, is refused by
@@ -810,7 +811,14 @@ pub async fn create_edge(
             reason: "authentication required".into(),
         });
     };
-    crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
+    // A link INTO a workflow is read as part of it, so it takes the scope of
+    // changing one, as the MCP link tools ask (`require_workflow_edge_scope`).
+    let asked: &[&str] = if request.target_type.eq_ignore_ascii_case("workflow") {
+        &["edges:write", "claims:write"]
+    } else {
+        &["edges:write"]
+    };
+    crate::middleware::scopes::check_scopes(auth, asked)?;
     crate::middleware::provenance::record_write_call(&state, &viewer, auth, "create_edge").await;
     create_edge_core(state, &viewer, auth, request, false).await
 }
@@ -1202,6 +1210,16 @@ async fn create_edge_core(
         epigraph_core::edge::relationships::is_symmetric_claim_relationship(&request.relationship)
             && request.source_type == "claim"
             && request.target_type == "claim";
+    // The answer returns the stored properties, which say when some were not kept.
+    epigraph_db::withhold_link_words_conn(
+        &mut tx,
+        [
+            (request.source_id, &request.source_type),
+            (request.target_id, &request.target_type),
+        ],
+        request.properties.as_mut(),
+    )
+    .await?;
     if staged {
         epigraph_db::CandidateStateRepository::arm_candidate_writes(&mut tx).await?;
     }
@@ -1605,6 +1623,10 @@ pub struct LinkHierarchicalResponse {
     /// Whether the caller owns the returned edge (see
     /// [`CreateEdgeResponse::owned_by_caller`]).
     pub owned_by_caller: bool,
+    /// Said when the link was written without some of its properties, because a
+    /// claim at one of its ends is sealed; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties_withheld: Option<&'static str>,
 }
 
 /// Create a cross-tier hierarchical structural edge between two claims.
@@ -1628,7 +1650,7 @@ pub async fn create_hierarchical_edge(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
-    Json(request): Json<LinkHierarchicalRequest>,
+    Json(mut request): Json<LinkHierarchicalRequest>,
 ) -> Result<(StatusCode, Json<LinkHierarchicalResponse>), ApiError> {
     // The scope check is unconditional: `ViewerExtractor` has already refused a
     // request with no `AuthContext`, so there is always one to check (W12b).
@@ -1715,6 +1737,16 @@ pub async fn create_hierarchical_edge(
         });
     }
 
+    let withheld = epigraph_db::withhold_link_words_conn(
+        &mut tx,
+        [
+            (request.source_claim_id, "claim"),
+            (request.target_claim_id, "claim"),
+        ],
+        request.properties.as_mut(),
+    )
+    .await?;
+
     // Idempotent on (source, target, relationship) so per-chapter wire-ups
     // can re-run safely. source_type / target_type are always "claim" here.
     let (edge_row, was_created) = EdgeRepository::create_if_not_exists_signed_conn(
@@ -1748,6 +1780,8 @@ pub async fn create_hierarchical_edge(
             edge_id: edge_row.id,
             created: was_created,
             owned_by_caller,
+            properties_withheld: (withheld && was_created)
+                .then_some(epigraph_db::PROPERTIES_WITHHELD_NOTICE),
         }),
     ))
 }
@@ -1793,7 +1827,7 @@ pub async fn patch_edge(
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Path(id): Path<Uuid>,
-    Json(request): Json<PatchEdgeRequest>,
+    Json(mut request): Json<PatchEdgeRequest>,
 ) -> Result<Json<EdgeResponse>, ApiError> {
     let auth = &require_edges_write(auth_ctx)?;
     crate::middleware::provenance::record_write_call(&state, &viewer, auth, "patch_edge").await;
@@ -1829,9 +1863,6 @@ pub async fn patch_edge(
         }
     }
 
-    // Kept for the provenance row: the repo call below consumes the original.
-    let patched_properties = request.properties.clone();
-
     // Stamped with the CALLER's viewer (migration 120): the edge's owner or
     // co-owner patches it; anybody else who can read it is refused by name.
     // `DbError::NotFound` (an edge the caller cannot see) maps to 404 through
@@ -1839,6 +1870,10 @@ pub async fn patch_edge(
     let mut tx = state.write_as(&viewer, "patch_edge").await?;
     let closes = request.valid_to.is_some();
     require_workflow_end_scope(&mut tx, &viewer, auth, ("edge", id), closes).await?;
+    // The answer returns the stored properties, which say when some were not kept.
+    epigraph_db::withhold_patched_link_words_conn(&mut tx, id, request.properties.as_mut()).await?;
+    // Kept for the provenance row: the repo call below consumes the original.
+    let patched_properties = request.properties.clone();
     let mut updated = match EdgeRepository::update_valid_to_and_properties(
         &mut tx,
         id,
@@ -1945,7 +1980,7 @@ pub async fn relate_claims(
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Path(source_id): Path<Uuid>,
-    Json(request): Json<RelateClaimsRequest>,
+    Json(mut request): Json<RelateClaimsRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     // The scope check is unconditional: `ViewerExtractor` has already refused a
     // request with no `AuthContext`, so there is always one to check (W12b).
@@ -2007,6 +2042,12 @@ pub async fn relate_claims(
             ApiError::from(e)
         }
     };
+    let withheld = epigraph_db::withhold_link_words_conn(
+        &mut tx,
+        [(source_id, "claim"), (request.target_claim_id, "claim")],
+        request.properties.as_mut(),
+    )
+    .await?;
     let relation_properties = request.properties.clone().unwrap_or(serde_json::json!({}));
     // Create bidirectional edges
     let edge1 = EdgeRepository::create_signed_conn(
@@ -2063,14 +2104,16 @@ pub async fn relate_claims(
         message: format!("Failed to commit the relation: {e}"),
     })?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "source_claim_id": source_id,
-            "target_claim_id": request.target_claim_id,
-            "edge_ids": [edge1, edge2],
-        })),
-    ))
+    let mut answer = serde_json::json!({
+        "source_claim_id": source_id,
+        "target_claim_id": request.target_claim_id,
+        "edge_ids": [edge1, edge2],
+    });
+    if withheld {
+        answer[epigraph_db::PROPERTIES_WITHHELD_KEY] =
+            epigraph_db::PROPERTIES_WITHHELD_NOTICE.into();
+    }
+    Ok((StatusCode::CREATED, Json(answer)))
 }
 
 #[cfg(not(feature = "db"))]

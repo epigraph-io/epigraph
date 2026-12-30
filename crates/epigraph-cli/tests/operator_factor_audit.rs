@@ -1816,8 +1816,8 @@ async fn public_claims(pool: &PgPool, n: usize) -> Vec<Uuid> {
     k
 }
 
-/// Migration 518: a `refines` or `derived_from` edge mints no factor, and one
-/// minted before it, with no belief-carrying edge beside its own, is class C2.
+/// Migrations 518 and 572: a `refines`, `derived_from` or `derives_from` edge
+/// mints no factor, and one minted before them, with no belief-carrying edge beside its own, is class C2.
 /// A dry run writes nothing; the apply deletes them and mints none back; the
 /// reversal restores each row. A `DERIVED_FROM` factor is a different
 /// relationship's and stays `OK`.
@@ -1831,13 +1831,15 @@ async fn public_claims(pool: &PgPool, n: usize) -> Vec<Uuid> {
 async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
     let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
-    let k = public_claims(&pool, 14).await;
+    let k = public_claims(&pool, 16).await;
     let e_ref = edge(&pool, k[0], k[1], "refines", "{}").await;
     let f_ref = old_mint(&pool, e_ref, "refines", 0.6, 0.2).await;
     // Beside it, a second neutral edge, which had lost the slot to it.
     edge(&pool, k[0], k[1], "derived_from", "{}").await;
     let e_der = edge(&pool, k[2], k[3], "derived_from", "{}").await;
     let f_der = old_mint(&pool, e_der, "derived_from", 0.5, 0.15).await;
+    let e_derives = edge(&pool, k[14], k[15], "derives_from", "{}").await;
+    let f_derives = old_mint(&pool, e_derives, "derives_from", 0.5, 0.15).await;
     let e_upper = edge(&pool, k[4], k[5], "DERIVED_FROM", "{}").await;
     let (f_upper, _) = factor_of(&pool, e_upper).await;
     let e_sup = edge(&pool, k[6], k[7], "supports", "{}").await;
@@ -1858,13 +1860,14 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     let r = audit(&dsn, operator, "C2", &dry, None);
     assert!(
         r.code == 0
-            && r.stdout.contains("SELECTED-FACTORS\t2\n")
+            && r.stdout.contains("SELECTED-FACTORS\t3\n")
             && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
             && r.stdout.contains("UNCOUPLED-EDGES\t0\t"),
         "{}",
         r.show()
     );
     assert_eq!(factors(&pool).await, before, "a dry run writes nothing");
+    manifest_line(&dry, f_derives);
     manifest_line(&dry, f_ref);
     manifest_line(&dry, f_der);
 
@@ -1889,7 +1892,7 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     let r = audit(&dsn, operator, "C2", &applied, Some(&dry));
     assert!(
         r.code == 0
-            && r.stdout.contains("deleted: 2")
+            && r.stdout.contains("deleted: 3")
             && r.stdout.contains("UNCOUPLED-EDGES-AFTER\t0\t(0 before)"),
         "{}",
         r.show()
@@ -1901,7 +1904,7 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     left.sort();
     let mut want = vec![f_upper, f_sup, f_gone, f_ref_gone];
     want.sort();
-    assert_eq!(left, want, "both are deleted and none is minted back");
+    assert_eq!(left, want, "all three are deleted and none is minted back");
 
     let rev = reverse(&dsn, operator, &applied, true);
     assert_eq!(rev.code, 0, "{}", rev.show());
@@ -1910,7 +1913,7 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     drop_login(&pool, &role).await;
 }
 
-/// A neutral edge's factor minted before 518 can hold the slot of a parallel
+/// A neutral edge's factor minted before 518 or 572 can hold the slot of a parallel
 /// `supports` edge, whose only coupling it then is. It is D2, whatever its own
 /// class would be (C2, C3, or D once retracted): the apply keeps the row and
 /// gives it the `supports` edge's key and potential, so no edge is left
@@ -1922,7 +1925,7 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
 async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
     let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
-    let k = public_claims(&pool, 12).await;
+    let k = public_claims(&pool, 14).await;
     // (old factor, the `supports` edge that lost its slot to it, its source)
     let mut held = Vec::new();
     // (the old edge, the relationship its factor states, the potential,
@@ -1930,6 +1933,7 @@ async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(p
     for (i, (rel, stated, fwd, rev, gone)) in [
         ("refines", "refines", 0.6, 0.2, false),
         ("derived_from", "derived_from", 0.5, 0.15, false),
+        ("derives_from", "derives_from", 0.5, 0.15, false),
         ("refines", "refines", 0.99, 0.2, false), // not the mapping's
         ("refines", "refines", 0.6, 0.2, true),
         ("decomposes_to", "supports", 0.7, 0.15, false),
@@ -1947,7 +1951,7 @@ async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(p
         }
     }
     let before = factors(&pool).await;
-    assert_eq!(before.len(), 6, "PREMISE: no `supports` edge got a factor");
+    assert_eq!(before.len(), 7, "PREMISE: no `supports` edge got a factor");
 
     let dir = scratch_dir();
     let c2 = dir.join("c2.jsonl");
@@ -1962,10 +1966,11 @@ async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(p
     let r = audit(&dsn, operator, "D2", &dry, None);
     assert!(
         r.code == 0
-            && r.stdout.contains("SELECTED-FACTORS\t6\n")
+            && r.stdout.contains("SELECTED-FACTORS\t7\n")
             && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
             && r.stdout.contains("REKEY\trefines -> supports\t3\t")
             && r.stdout.contains("REKEY\tderived_from -> supports\t1\t")
+            && r.stdout.contains("REKEY\tderives_from -> supports\t1\t")
             && r.stdout.contains("REKEY\tsupports -> supports\t2\t"),
         "{}",
         r.show()
@@ -1980,7 +1985,7 @@ async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(p
     assert!(
         r.code == 0
             && r.stdout.contains("deleted: 0")
-            && r.stdout.contains("re-keyed: 6")
+            && r.stdout.contains("re-keyed: 7")
             && r.stdout.contains("UNCOUPLED-EDGES-AFTER\t0\t(0 before)"),
         "{}",
         r.show()

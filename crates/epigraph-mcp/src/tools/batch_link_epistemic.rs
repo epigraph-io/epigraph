@@ -39,7 +39,7 @@ use crate::errors::{internal_error, internal_error_logged, invalid_params, McpEr
 use crate::server::EpiGraphMcpFull;
 use crate::tools::link_epistemic::{
     check_link_request, is_symmetric_link, read_target_belief, record_link_edge,
-    screen_compound_target, upsert_link_edge, wire_link_belief, CheckedLink,
+    screen_compound_target, upsert_link_edge, wire_link_belief, withhold_link_words, CheckedLink,
 };
 use crate::types::{
     BatchLinkEpistemicParams, BatchLinkEpistemicResponse, BatchLinkEpistemicRow,
@@ -75,6 +75,7 @@ fn row(index: usize, status: &'static str) -> BatchLinkEpistemicRow {
         partial_contradiction_risk: None,
         error: None,
         error_data: None,
+        properties_withheld: None,
     }
 }
 
@@ -103,6 +104,8 @@ struct ValidRow {
     index: usize,
     link: CheckedLink,
     risk: Option<PartialContradictionRisk>,
+    /// What [`withhold_link_words`] took out of the link's properties.
+    withheld: Option<&'static str>,
 }
 
 /// The order the valid rows are written in, as positions in `rows`: by target
@@ -268,6 +271,7 @@ async fn write_row(
             belief_wired_reason: wire.reason,
             belief_target_claim_id: Some(edge.wire_target.to_string()),
             partial_contradiction_risk: v.risk.clone(),
+            properties_withheld: v.withheld.filter(|_| edge.was_created),
             ..row(
                 v.index,
                 if edge.was_created {
@@ -373,7 +377,7 @@ pub async fn batch_link_epistemic(
     }
 
     let mut valid: Vec<ValidRow> = Vec::with_capacity(checked.len());
-    for (i, link) in checked {
+    for (i, mut link) in checked {
         if content.get(&link.source_id).is_none_or(Option::is_none) {
             results[i] = Some(refused(
                 i,
@@ -391,11 +395,15 @@ pub async fn batch_link_epistemic(
             continue;
         };
         match screen_compound_target(server, &mut tx, &link, target_content, TOOL, actor_id).await {
-            Ok(risk) => valid.push(ValidRow {
-                index: i,
-                link,
-                risk,
-            }),
+            Ok(risk) => {
+                let withheld = withhold_link_words(&mut tx, &mut link).await?;
+                valid.push(ValidRow {
+                    index: i,
+                    link,
+                    risk,
+                    withheld,
+                });
+            }
             // The guard's refusal is the row's; any other error is the
             // transaction's, which may no longer be usable.
             Err(e) if e.code == ErrorCode::INVALID_PARAMS => {

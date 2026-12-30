@@ -8,15 +8,20 @@
 
 mod viewer_fixture;
 
+use epigraph_db::repos::decomposition_priority::{
+    DecompositionPriorityRepository, UndecomposedOrder,
+};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AgentProfileRepository, AlternativeSetRepository, AnalysisRepository, ClaimRepository,
-    EdgeRepository, EvidenceRepository, ExperimentRepository, FactorRepository, GqlColumn,
-    GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository,
-    HypothesisRepository, MatchCandidateRepo, WorkflowRepository,
+    AgentProfileRepository, AlternativeSetRepository, AnalysisRepository,
+    BehavioralExecutionRepository, BehavioralExecutionRow, CandidateKind, CandidateStateRepository,
+    ClaimRepository, EdgeRepository, EmbeddingSeedScope, EvidenceRepository, ExperimentRepository,
+    FactorRepository, GqlColumn, GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue,
+    GqlWalk, GraphViewRepository, HypothesisRepository, LineageRepository, MatchCandidateRepo,
+    MethodRepository, PaperRepository, ProvenanceChainRepository, WorkflowRepository,
 };
 use sqlx::PgPool;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use uuid::Uuid;
 use viewer_fixture::{public_viewer, seed_agent_with_group, seed_public_claim};
 
@@ -1375,4 +1380,642 @@ async fn analysis_conclusions_skip_a_retired_link(pool: PgPool) {
         .expect("get_claims_for_analysis");
     let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
     assert_eq!(got, want);
+}
+
+/// `a <- b <- c` over `supports` for each edge state of the second link, so a
+/// walk that stops at the retired link also leaves out what lies past it.
+struct Chain {
+    root: Uuid,
+    near: Uuid,
+    past_it: Uuid,
+    far: Uuid,
+}
+
+impl Chain {
+    async fn seed(pool: &PgPool, offset: Option<&str>) -> Self {
+        let agent = agent(pool).await;
+        let mut ids = Vec::new();
+        for name in ["root", "near", "past it", "far"] {
+            ids.push(seed_public_claim(pool, agent, name).await);
+        }
+        let [root, near, past_it, far] = ids[..] else {
+            unreachable!("four claims");
+        };
+        edge(pool, near, root, "supports", LIVE).await;
+        edge(pool, past_it, near, "supports", offset).await;
+        edge(pool, far, past_it, "supports", LIVE).await;
+        Self {
+            root,
+            near,
+            past_it,
+            far,
+        }
+    }
+
+    /// The claims a walk from `root` up, or from `far` down, reaches.
+    fn reached(&self, up: bool, offset: Option<&str>) -> BTreeSet<Uuid> {
+        match (offset == RETIRED, up) {
+            (false, _) => BTreeSet::from([self.root, self.near, self.past_it, self.far]),
+            (true, true) => BTreeSet::from([self.root, self.near]),
+            (true, false) => BTreeSet::from([self.far, self.past_it]),
+        }
+    }
+}
+
+const STATES: [Option<&str>; 3] = [LIVE, RETIRED, SCHEDULED];
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lineage_does_not_cross_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for offset in STATES {
+        let c = Chain::seed(&pool, offset).await;
+        let up = LineageRepository::get_lineage_conn(&mut conn, &viewer, c.root, None, None)
+            .await
+            .expect("get_lineage_conn");
+        let got: BTreeSet<Uuid> = up.claims.keys().copied().collect();
+        assert_eq!(got, c.reached(true, offset), "up, {offset:?}");
+        let down = LineageRepository::get_descendants_conn(&mut conn, &viewer, c.far, None, None)
+            .await
+            .expect("get_descendants_conn");
+        let got: BTreeSet<Uuid> = down.claims.keys().copied().collect();
+        assert_eq!(got, c.reached(false, offset), "down, {offset:?}");
+        let got: BTreeSet<Uuid> =
+            LineageRepository::get_descendant_ids(&pool, &viewer, c.far, None)
+                .await
+                .expect("get_descendant_ids")
+                .into_iter()
+                .collect();
+        assert_eq!(got, c.reached(false, offset), "ids down, {offset:?}");
+        let depth = LineageRepository::get_depth(&pool, &viewer, c.root)
+            .await
+            .expect("get_depth");
+        assert_eq!(depth, if offset == RETIRED { 1 } else { 3 }, "{offset:?}");
+    }
+}
+
+/// Both ends stay in the walk through other links: the retired link itself is
+/// then no parent, and closes no cycle.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_link_between_two_reached_claims_is_no_parent(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for offset in STATES {
+        let agent = agent(&pool).await;
+        let root = seed_public_claim(&pool, agent, "root").await;
+        let a = seed_public_claim(&pool, agent, "a").await;
+        let b = seed_public_claim(&pool, agent, "b").await;
+        edge(&pool, a, root, "supports", LIVE).await;
+        edge(&pool, b, a, "supports", LIVE).await;
+        edge(&pool, root, b, "supports", offset).await;
+        let cycle = offset != RETIRED;
+        let up = LineageRepository::get_lineage_conn(&mut conn, &viewer, root, None, None)
+            .await
+            .expect("get_lineage_conn");
+        assert_eq!(up.claims.len(), 3, "{offset:?}");
+        assert_eq!(up.claims[&b].parent_ids.len(), usize::from(cycle));
+        assert_eq!(up.cycle_detected, cycle, "up, {offset:?}");
+        let down = LineageRepository::get_descendants_conn(&mut conn, &viewer, b, None, None)
+            .await
+            .expect("get_descendants_conn");
+        assert_eq!(down.claims.len(), 3, "{offset:?}");
+        assert_eq!(down.claims[&b].parent_ids.len(), usize::from(cycle));
+        assert_eq!(down.cycle_detected, cycle, "down, {offset:?}");
+        let found = LineageRepository::detect_cycles(&pool, &viewer, root)
+            .await
+            .expect("detect_cycles");
+        assert_eq!(found, cycle, "detect_cycles, {offset:?}");
+    }
+}
+
+/// The nearest common ancestor is one both claims still derive from: with
+/// either side's link retired there is none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_common_ancestor_needs_both_links_in_force(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for (left, right) in [
+        (LIVE, LIVE),
+        (RETIRED, LIVE),
+        (LIVE, RETIRED),
+        (SCHEDULED, SCHEDULED),
+    ] {
+        let agent = agent(&pool).await;
+        let top = seed_public_claim(&pool, agent, "top").await;
+        let a = seed_public_claim(&pool, agent, "a").await;
+        let b = seed_public_claim(&pool, agent, "b").await;
+        edge(&pool, top, a, "supports", left).await;
+        edge(&pool, top, b, "supports", right).await;
+        let got = LineageRepository::get_lca(&pool, &viewer, a, b, None)
+            .await
+            .expect("get_lca")
+            .map(|l| l.ancestor_id);
+        let want = (left != RETIRED && right != RETIRED).then_some(top);
+        assert_eq!(got, want, "{left:?} {right:?}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_provenance_chain_does_not_cross_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for offset in STATES {
+        let c = Chain::seed(&pool, offset).await;
+        let chain = ProvenanceChainRepository::chain_conn(&mut conn, &viewer, c.root, 8, None)
+            .await
+            .expect("chain_conn");
+        let got: BTreeSet<Uuid> = chain.nodes.iter().map(|n| n.id).collect();
+        let want = c.reached(true, offset);
+        assert_eq!(got, want, "{offset:?}");
+        assert_eq!(chain.edges.len(), want.len() - 1, "{offset:?}");
+        assert!(!chain.truncated, "{offset:?}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cited_evidence_skips_a_retired_link(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let claim = seed_public_claim(&pool, agent, "the claim").await;
+    let mut want = Vec::new();
+    for offset in STATES {
+        let id = viewer_fixture::seed_evidence(&pool, claim, "observation").await;
+        typed_edge(
+            &pool,
+            (claim, "claim"),
+            (id, "evidence"),
+            "derived_from",
+            offset,
+        )
+        .await;
+        if offset != RETIRED {
+            want.push(id);
+        }
+    }
+    let got = EvidenceRepository::cited_evidence_ids(&pool, &viewer, claim)
+        .await
+        .expect("cited_evidence_ids");
+    assert_eq!(got, want);
+}
+
+/// A claim whose decomposition was retired waits for a new one, as compound and
+/// as atom alike; one whose decomposition is in force does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_whose_decomposition_was_retired_returns_to_the_queue(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let agent = agent(&pool).await;
+    let (mut every, mut want) = (Vec::new(), BTreeSet::new());
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let whole = seed_public_claim(&pool, agent, &format!("the compound, {name}")).await;
+        let part = seed_public_claim(&pool, agent, &format!("the atom of it, {name}")).await;
+        edge(&pool, whole, part, "decomposes_to", offset).await;
+        edge(&pool, part, whole, "contradicts", LIVE).await;
+        edge(&pool, whole, part, "contradicts", LIVE).await;
+        every.extend([whole, part]);
+        if offset == RETIRED {
+            want.extend([whole, part]);
+        }
+    }
+    let listed: BTreeSet<Uuid> = ClaimRepository::list_undecomposed(&pool, &viewer, 100, 0)
+        .await
+        .expect("list_undecomposed")
+        .iter()
+        .map(|c| Uuid::from(c.id))
+        .collect();
+    assert_eq!(listed, want, "list_undecomposed");
+    for order in [UndecomposedOrder::Oldest, UndecomposedOrder::Recent] {
+        let got: BTreeSet<Uuid> = DecompositionPriorityRepository::list_undecomposed_ordered(
+            &pool, &viewer, order, 100, 0,
+        )
+        .await
+        .expect("list_undecomposed_ordered")
+        .iter()
+        .map(|c| c.id)
+        .collect();
+        assert_eq!(got, want, "ordered");
+    }
+    let got: BTreeSet<Uuid> =
+        DecompositionPriorityRepository::list_undecomposed_conflict_targets(&pool, &viewer, 100, 0)
+            .await
+            .expect("list_undecomposed_conflict_targets")
+            .iter()
+            .map(|c| c.id)
+            .collect();
+    assert_eq!(got, want, "conflict targets");
+    let got: BTreeSet<Uuid> =
+        DecompositionPriorityRepository::list_undecomposed_by_ids(&pool, &viewer, &every)
+            .await
+            .expect("list_undecomposed_by_ids")
+            .iter()
+            .map(|c| c.id)
+            .collect();
+    assert_eq!(got, want, "by ids");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_review_queue_leaves_out_a_retired_link(pool: PgPool) {
+    let (author, _) = seed_agent_with_group(&pool, "queue-author").await;
+    let viewer = Viewer::resolve(&pool, author).await.expect("resolve");
+    let mut want = BTreeSet::new();
+    for offset in STATES {
+        let a = seed_public_claim(&pool, author, "a").await;
+        let b = seed_public_claim(&pool, author, "b").await;
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state, valid_to) \
+             VALUES ($1, 'claim', $2, 'claim', 'supports', 'candidate', now() + $3::interval) \
+             RETURNING id",
+        )
+        .bind(a)
+        .bind(b)
+        .bind(offset)
+        .fetch_one(&pool)
+        .await
+        .expect("seed a candidate link");
+        if offset != RETIRED {
+            want.insert(id);
+        }
+    }
+    let mut conn = pool.acquire().await.expect("acquire");
+    for kind in [None, Some(CandidateKind::Edge)] {
+        let got: BTreeSet<Uuid> =
+            CandidateStateRepository::list_queue(&mut conn, &viewer, kind, None, 100)
+                .await
+                .expect("list_queue")
+                .iter()
+                .map(|r| r.id)
+                .collect();
+        assert_eq!(got, want);
+    }
+}
+
+/// A paper of which three claims were ingested; the assertion of one of them
+/// was retired.
+async fn asserted(pool: &PgPool, doi: &str) -> (Uuid, Vec<Uuid>) {
+    let (filer, _) = seed_agent_with_group(pool, "ingester").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let paper = PaperRepository::get_or_create(
+        &mut conn,
+        doi,
+        Some("The paper"),
+        None,
+        epigraph_core::TenancyDecl::instance_wide(),
+    )
+    .await
+    .expect("paper");
+    let mut claims = Vec::new();
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(pool, filer, name).await;
+        epigraph_db::create_ingest_written_edge_if_absent_conn(
+            &mut conn,
+            None,
+            "ingest_document",
+            filer,
+            paper,
+            "paper",
+            claim,
+            "claim",
+            "asserts",
+            None,
+        )
+        .await
+        .expect("asserts");
+        let link: Uuid = sqlx::query_scalar(
+            "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+              AND relationship = 'asserts'",
+        )
+        .bind(paper)
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("the assertion");
+        set_valid_to(pool, link, offset).await;
+        claims.push(claim);
+    }
+    (paper, claims)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_papers_claims_and_their_count_skip_a_retired_assertion(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let (paper, claims) = asserted(&pool, "10.5555/asserts").await;
+    let want = BTreeSet::from([claims[0], claims[2]]);
+    let count = PaperRepository::count_asserted_claims(&pool, &viewer, paper)
+        .await
+        .expect("count_asserted_claims");
+    let listed: BTreeSet<Uuid> =
+        PaperRepository::list_asserted_claims(&pool, &viewer, paper, 10, 0)
+            .await
+            .expect("list_asserted_claims")
+            .iter()
+            .map(|c| c.id)
+            .collect();
+    assert_eq!((count, listed), (2, want));
+}
+
+/// Recall restricted to one paper.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_search_within_a_paper_skips_a_retired_assertion(pool: PgPool) {
+    let probe = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let viewer = public_viewer(&pool).await;
+    let (_, claims) = asserted(&pool, "10.5555/within").await;
+    for claim in &claims {
+        viewer_fixture::set_claim_embedding(&pool, *claim, &probe).await;
+    }
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (doi, want) in [
+        (
+            Some("10.5555/within"),
+            BTreeSet::from([claims[0], claims[2]]),
+        ),
+        (None, claims.iter().copied().collect()),
+    ] {
+        let page = ClaimRepository::search_by_embedding_page_conn(
+            &mut conn,
+            &viewer,
+            None,
+            &probe,
+            1536,
+            10,
+            doi,
+            None,
+            EmbeddingSeedScope::AllClaims,
+        )
+        .await
+        .expect("search_by_embedding_page_conn");
+        let got: BTreeSet<Uuid> = page.hits.iter().map(|h| h.claim_id).collect();
+        assert_eq!(got, want, "{doi:?}");
+    }
+}
+
+/// The papers behind a method, and the paper of an analysis that used it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_methods_papers_skip_a_retired_link(pool: PgPool) {
+    let writer = agent(&pool).await;
+    let viewer = Viewer::resolve(&pool, writer).await.expect("resolve");
+    for offset in STATES {
+        let claim = seed_public_claim(&pool, writer, "source claim").await;
+        let paper: Uuid = sqlx::query_scalar(
+            "INSERT INTO papers (doi, title) \
+             VALUES ('10.5555/' || gen_random_uuid(), 'Methods') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+        typed_edge(&pool, (paper, "paper"), (claim, "claim"), "asserts", offset).await;
+        let method: Uuid = sqlx::query_scalar(
+            "INSERT INTO methods (name, canonical_name, technique_type, source_claim_ids) \
+             VALUES (gen_random_uuid()::text, gen_random_uuid()::text, 'other', $1) RETURNING id",
+        )
+        .bind(vec![claim])
+        .fetch_one(&pool)
+        .await
+        .expect("method");
+        let analysis: Uuid = sqlx::query_scalar(
+            "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id) \
+             VALUES ('automated', 'fixture', 'fixture', $1) RETURNING id",
+        )
+        .bind(writer)
+        .fetch_one(&pool)
+        .await
+        .expect("analysis");
+        sqlx::query("INSERT INTO analysis_methods (analysis_id, method_id) VALUES ($1, $2)")
+            .bind(analysis)
+            .bind(method)
+            .execute(&pool)
+            .await
+            .expect("use");
+        typed_edge(
+            &pool,
+            (paper, "paper"),
+            (analysis, "analysis"),
+            "reports",
+            offset,
+        )
+        .await;
+        let held = usize::from(offset != RETIRED);
+        let strength = MethodRepository::get_evidence_strength(&pool, &viewer, method)
+            .await
+            .expect("get_evidence_strength");
+        assert_eq!(strength.claim_count, 1, "{offset:?}");
+        assert_eq!(strength.source_count, held as i64, "{offset:?}");
+        let papers = MethodRepository::get_source_papers(&pool, &viewer, method)
+            .await
+            .expect("get_source_papers");
+        assert_eq!(papers.len(), held, "{offset:?}");
+        let uses = MethodRepository::get_usage_examples(&pool, &viewer, method, 10)
+            .await
+            .expect("get_usage_examples");
+        let named: Vec<bool> = uses.iter().map(|u| u.paper_doi.is_some()).collect();
+        assert_eq!(named, [held == 1], "{offset:?}: the use stays listed");
+    }
+}
+
+/// A workflow whose `variant_of` link was retired is a family of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflows_family_skips_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let goal = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let mut want_roots = Vec::new();
+    for relationship in ["variant_of", "supersedes"] {
+        for offset in STATES {
+            let agent = agent(&pool).await;
+            let parent = seed_public_claim(&pool, agent, "parent").await;
+            let variant = seed_public_claim(&pool, agent, "variant").await;
+            edge(&pool, variant, parent, relationship, offset).await;
+            let family = if offset == RETIRED { variant } else { parent };
+            let root = WorkflowRepository::find_lineage_root(&pool, &viewer, variant)
+                .await
+                .expect("find_lineage_root");
+            assert_eq!(root, family, "{relationship} {offset:?}");
+            let up = WorkflowRepository::immediate_variant_parent(&pool, &viewer, variant)
+                .await
+                .expect("immediate_variant_parent");
+            assert_eq!(
+                up,
+                (offset != RETIRED).then_some(parent),
+                "{relationship} {offset:?}"
+            );
+            BehavioralExecutionRepository::create(
+                &pool,
+                BehavioralExecutionRow {
+                    id: Uuid::new_v4(),
+                    workflow_id: variant,
+                    goal_text: "goal".into(),
+                    success: true,
+                    step_beliefs: serde_json::json!({}),
+                    tool_pattern: Vec::new(),
+                    quality: Some(1.0),
+                    deviation_count: 0,
+                    total_steps: 1,
+                    created_at: chrono::Utc::now(),
+                    step_claim_id: None,
+                    run_label: None,
+                },
+                Some(&goal),
+            )
+            .await
+            .expect("a run");
+            want_roots.push(family);
+        }
+    }
+    let got: BTreeSet<Uuid> = BehavioralExecutionRepository::behavioral_affinity_lineage(
+        &pool, &viewer, &goal, 0.5, 1, 100,
+    )
+    .await
+    .expect("behavioral_affinity_lineage")
+    .iter()
+    .map(|(root, _, _)| *root)
+    .collect();
+    assert_eq!(got, want_roots.into_iter().collect());
+}
+
+/// The root is the last claim reached over links in force: a retired link
+/// further up neither is followed nor keeps the claim below it from being one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflows_root_is_below_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for offset in STATES {
+        let agent = agent(&pool).await;
+        let top = seed_public_claim(&pool, agent, "top").await;
+        let parent = seed_public_claim(&pool, agent, "parent").await;
+        let variant = seed_public_claim(&pool, agent, "variant").await;
+        let between = seed_public_claim(&pool, agent, "between").await;
+        edge(&pool, variant, between, "variant_of", LIVE).await;
+        edge(&pool, between, parent, "variant_of", LIVE).await;
+        edge(&pool, parent, top, "variant_of", offset).await;
+        // Nearer than the root, over a link that is no longer in force.
+        let left = seed_public_claim(&pool, agent, "left").await;
+        edge(&pool, variant, left, "variant_of", RETIRED).await;
+        let root = WorkflowRepository::find_lineage_root(&pool, &viewer, variant)
+            .await
+            .expect("find_lineage_root");
+        let want = if offset == RETIRED { parent } else { top };
+        assert_eq!(root, want, "{offset:?}");
+    }
+}
+
+/// Both workflow searches show a parent only over a link in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_workflow_searches_show_no_parent_over_a_retired_link(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for (n, offset) in STATES.into_iter().enumerate() {
+        let agent = agent(&pool).await;
+        let content = format!("parented workflow {n}");
+        let found = seed_public_claim(&pool, agent, &content).await;
+        let parent = seed_public_claim(&pool, agent, "a parent").await;
+        let mut vector = vec![0.0_f32; 1536];
+        vector[n] = 1.0;
+        let literal = format!(
+            "[{}]",
+            vector
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        sqlx::query(
+            "UPDATE claims SET labels = ARRAY['workflow'], embedding = $2::vector WHERE id = $1",
+        )
+        .bind(found)
+        .bind(literal)
+        .execute(&pool)
+        .await
+        .expect("make it a workflow");
+        edge(&pool, parent, found, "variant_of", offset).await;
+        let want = (offset != RETIRED).then(|| parent.to_string());
+        let by_text = WorkflowRepository::find_by_text(&pool, &viewer, &content, 0.0, 10)
+            .await
+            .expect("find_by_text");
+        let by_embedding = WorkflowRepository::find_by_embedding(&pool, &viewer, &vector, 0.0, 10)
+            .await
+            .expect("find_by_embedding");
+        for (search, rows) in [("text", by_text), ("embedding", by_embedding)] {
+            let row = rows
+                .iter()
+                .find(|r| r.claim_id == found)
+                .unwrap_or_else(|| panic!("{search} finds it"));
+            assert_eq!(row.parent_id, want, "{search} {offset:?}");
+        }
+    }
+}
+
+/// The option that includes retired links follows them and marks each: a link
+/// that a live edge gives as well stays unmarked, and without the option no
+/// mark is returned.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_walk_that_includes_retired_links_marks_them(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (offset, live_twin) in [
+        (LIVE, false),
+        (RETIRED, false),
+        (RETIRED, true),
+        (SCHEDULED, false),
+    ] {
+        let c = Chain::seed(&pool, offset).await;
+        if live_twin {
+            edge(&pool, c.past_it, c.near, "elaborates", LIVE).await;
+        }
+        let every = BTreeSet::from([c.root, c.near, c.past_it, c.far]);
+        let marked = offset == RETIRED && !live_twin;
+        let links: HashSet<(Uuid, Uuid)> =
+            marked.then_some((c.near, c.past_it)).into_iter().collect();
+        for (up, include) in [(true, true), (true, false), (false, true), (false, false)] {
+            let got = if up {
+                LineageRepository::get_lineage_marked_conn(
+                    &mut conn, &viewer, c.root, None, None, include,
+                )
+                .await
+            } else {
+                LineageRepository::get_descendants_marked_conn(
+                    &mut conn, &viewer, c.far, None, None, include,
+                )
+                .await
+            }
+            .expect("walk");
+            let case = format!("{offset:?} twin {live_twin} up {up} include {include}");
+            let ids: BTreeSet<Uuid> = got.claims.keys().copied().collect();
+            if include {
+                assert_eq!(ids, every, "{case}");
+                assert_eq!(got.retired_links, links, "{case}");
+            } else {
+                let state = if live_twin { LIVE } else { offset };
+                assert_eq!(ids, c.reached(up, state), "{case}");
+                assert!(got.retired_links.is_empty(), "{case}");
+            }
+        }
+        let chain =
+            ProvenanceChainRepository::chain_marked_conn(&mut conn, &viewer, c.root, 8, None, true)
+                .await
+                .expect("chain_marked_conn");
+        let ids: BTreeSet<Uuid> = chain.nodes.iter().map(|n| n.id).collect();
+        assert_eq!(ids, every, "chain {offset:?} twin {live_twin}");
+        // The chain reports stored edges, so the live twin is an edge beside
+        // the retired one and each carries its own state.
+        for e in &chain.edges {
+            let retired =
+                offset == RETIRED && e.source == c.past_it && e.relationship == "supports";
+            assert_eq!(e.retired, retired, "{e:?}");
+        }
+        assert_eq!(chain.edges.len(), 3 + usize::from(live_twin));
+    }
+}
+
+/// Two parallel edges of one relationship are one chain edge, and one in force
+/// makes it live.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_chain_edge_with_a_live_copy_is_not_marked(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    let agent = agent(&pool).await;
+    let root = seed_public_claim(&pool, agent, "root").await;
+    let near = seed_public_claim(&pool, agent, "near").await;
+    edge(&pool, near, root, "supports", RETIRED).await;
+    edge(&pool, near, root, "supports", LIVE).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let chain =
+        ProvenanceChainRepository::chain_marked_conn(&mut conn, &viewer, root, 8, None, true)
+            .await
+            .expect("chain_marked_conn");
+    let got: Vec<bool> = chain.edges.iter().map(|e| e.retired).collect();
+    assert_eq!(got, [false]);
 }

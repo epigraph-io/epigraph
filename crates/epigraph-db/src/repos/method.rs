@@ -492,6 +492,7 @@ impl MethodRepository {
                  (SELECT COUNT(DISTINCT e.source_id) \
                     FROM edges e JOIN method_claims ec ON ec.id = e.target_id \
                    WHERE e.source_type = 'paper' AND e.relationship = 'asserts' \
+                     AND (e.valid_to IS NULL OR e.valid_to > now()) \
                      /* {EDGE_VISIBILITY:e} */ \
                      AND (NOT $2 OR e.visibility = 'public' \
                           OR (e.owner_group_id = $3 \
@@ -552,7 +553,8 @@ impl MethodRepository {
              CROSS JOIN LATERAL unnest(m.source_claim_ids) AS scid \
              JOIN edges e ON e.target_id = scid AND e.source_type = 'paper' AND e.relationship = 'asserts' \
              JOIN papers p ON p.id = e.source_id \
-             WHERE m.id = $1 /* {EDGE_VISIBILITY:e} */ \
+             WHERE m.id = $1 AND (e.valid_to IS NULL OR e.valid_to > now()) \
+               /* {EDGE_VISIBILITY:e} */ \
              ORDER BY p.doi",
             2,
         );
@@ -590,6 +592,7 @@ impl MethodRepository {
              FROM analysis_methods am \
              JOIN analyses a ON a.id = am.analysis_id \
              LEFT JOIN edges e ON e.target_id = am.analysis_id AND e.source_type = 'paper' \
+                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                  /* {EDGE_VISIBILITY:e} */ \
              LEFT JOIN papers p ON p.id = e.source_id \
              WHERE am.method_id = $1 \

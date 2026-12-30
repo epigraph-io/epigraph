@@ -624,6 +624,13 @@ their `executes` edges take one tenancy.
   is refused and writes nothing. A step has the id derived from its text
   usually, not always: read step ids with `get_workflow_plan`, do not compute
   them.
+- A plan may state a link that a reviewer rejected. The new link is in force,
+  the rejected one stays rejected, and the response lists both in
+  `restores_rejected_links` (`{edge_id, rejected_edge_id, source_id,
+  target_id, relationship}`), as far as you can read the rejected one. The same
+  list is kept as the audit event `workflows.rejected_link_restated`. A link
+  that still waits for review is not listed. `improve_workflow_hierarchy`
+  answers the same way.
 
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.
@@ -985,14 +992,32 @@ one, `returned` or left and why.
 generation or a plan claim stayed because the caller may not read it.
 Without the person's own sign-in no row moves; `workflows` then lists the rows
 whose plan claims went to another group (`refused_needs_own_sign_in`).
+A public workflow stays public with either `to`, on a dry run and on the act:
+`workflows` lists each one whose plan claims were taken back
+(`refused_stays_public`). Everyone still reads its name, goal, run records and
+outcome reports; an operator takes it back.
+
+**Documents.** A document your publicize or share had opened together with its
+claims goes back with them, its title included, unless something outside your group
+relies on it. `documents` lists each, `{paper_id, outcome, why?}`: `returned`, or
+`kept` with `why`:
+
+- `still_referenced`: another public claim of the document, somebody else's
+  link, ingest or merged copy, or a link with an agent that is not a credit (it does
+  not say whose it is). The answer does not say which. Take back the other
+  claims of the document in the same call, and it can go.
+- `newer_copy`: your group has stored the same document again since.
+
+The claims go back either way. A document that was public from the start, one that
+an act merged into another group's row, and one opened before migration 570 was
+applied stay, and are not listed.
 
 **Author names.** The author records your publicize or share had made readable
 with these claims are hidden again, unless something else names them to the same
-readers: another public (or team) claim, or the document itself, which stays
-public (or the team's) when it was published or shared with its claims, another
-group's work even where only that group reads it, or a link to a person.
-`authors` lists each, those listed only on such a document included: `hidden`,
-or `kept` with `why`:
+readers: another public (or team) claim, a document that stays public (or the
+team's), another group's work even where only that group reads it, or a link to a
+person. `authors` lists each, those listed only on such a document included:
+`hidden`, or `kept` with `why`:
 
 - `still_named`: one of the things above names it. The answer does not say which,
   for it may be another group's private matter.
@@ -1010,17 +1035,28 @@ it refuses a dry run instead of acting.) Left out, the call acts, unlike
 `publicize_claims` and `share_claims_with_team`. An unknown field is refused.
 `AGM12` asks for a retry: other writes were using the author records, and nothing
 was changed. `VIS04` with `data.code` `lock_conflict` asks for one too: a claim, or a
-link being written to it, stayed in use for 5 seconds. `publicize_claims` and
+link being written to it, or its document stayed in use for 5 seconds. `publicize_claims` and
 `share_claims_with_team` answer the same.
 
 **Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |
 undo_no_reader_loses}], workflows, unreadable_parts_left_out,
-revisions_left_behind, authors}`: `revisions_left_behind`
+revisions_left_behind, documents, authors}`: `revisions_left_behind`
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 
 ## publicize_claims
+
+**Workflows.** Publishing the claims of a hierarchical workflow does not publish the workflow: its
+row (name and goal), its links, run records and outcome reports stay in their group, and `workflows`
+lists it with the outcome `refused_not_named`. To publish it too, name it in `workflow_ids`. Then
+every generation becomes public with it, or the call is refused and nothing changes; the whole plan
+must be public, by this call or already, private operation atoms aside. Other people's outcome
+reports on it become public too, and the preview names them (`reports_by_others`,
+`reports_by_others_named`). The id of who submitted it shows. Later generations, steps, run records
+and outcome reports are public too, unless they are written as private. Parts of it that you cannot
+read are left out, and the answer says so (`unreadable_parts_left_out`). `narrow_claims` does not
+take a published workflow back; it lists the ones that stay public.
 
 **Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
 them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,
@@ -1688,6 +1724,10 @@ lineage's visibility: a public lineage stays public (in its group when you
 write it, else in your own group), a group lineage stays in its group, which
 you must write.
 
+The response names where the new generation landed, `visibility` (`group` or
+`public`) and `owner_group_id`, and lists in `restores_rejected_links` the
+links of the new plan that a reviewer had rejected, as `ingest_workflow` does.
+
 Each call produces a new generation, so the extraction must carry at least one
 step: an extraction with no steps (including steps under an unrecognised key,
 which are ignored) is refused as invalid params and mints no generation; fix
@@ -2062,7 +2102,8 @@ answers `INVALID_REQUEST` with `data.kind="conflict"`, as does a merge of a
 source that already supersedes a claim. A merge of a sealed source answers the
 same with `data.code="SEAL01"`: a sealed claim is superseded only by an
 encrypted successor, and the merged claim is stored in plaintext. Nothing is
-written. `mode=abstract` retires no source and accepts a sealed one. In every
+written. `mode=abstract` retires no source, but states it in plaintext, so a
+sealed source answers it with `data.code="claim_sealed"`. In every
 mode a source that waits for review, or was rejected in review, answers with
 `data.kind="conflict"` and its id, and nothing is written: decide the waiting
 one first, or leave the rejected one out.
@@ -2220,6 +2261,16 @@ bring those back). The three fields are absent on the embedder-down lexical
 fallback. See docs/architecture/mcp-tool-overlaps.md.
 
 ## link_hierarchical
+
+**A sealed claim at an end.** The link is stored, and of its `properties` only
+listed keys (`epigraph_db::SEALED_LINK_PROPERTIES`) with a number, a boolean or
+an id. When something was dropped the stored link carries
+`properties_withheld: "claim_sealed"`, and the answer a `properties_withheld`
+note. The same holds for `link_epistemic`, `batch_link_epistemic` (on the row),
+`stage_candidate_edge`, `link_alternative` (whose `rationale` is dropped) and
+`patch_edge`, which returns the stored properties. A `patch_edge` may also set a
+key the link already has to `null`, which blanks what was written there before the
+seal.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -2652,6 +2703,7 @@ invalid params before anything is read.
 | Edges walked | supports, elaborates, decomposes_to (incoming); supersedes to the predecessor | supports, corroborates, elaborates, decomposes_to (incoming); supersedes (outgoing) |
 | `max_depth` | default 5, clamped to 1..=20 | default 4, clamped to 1..=8 |
 | `relationships` | refused (invalid params): the bundle walks a fixed set | optional filter over the set above; the direction per relationship is fixed |
+| `include_retired` | default false: a retired link (`edges.valid_to` reached) is not followed. True: it is, and the claim it leads from lists the parent in `retired_parent_ids` as well | default false, as for the bundle. True: such an edge carries `retired: true` |
 | `max_nodes`, `max_content_chars`, `max_output_chars` | applied | ignored; the chain walk has its own 500-node cap and returns full claim content |
 
 **Record ids in the bundle.** The bundle is JSON-LD with an inline `@context`,
@@ -2677,8 +2729,8 @@ with the same output. Cycles are reported in `cycles`, not raised as errors,
 and superseded ancestors are included with `is_current: false`.
 
 **`get_provenance_chain` (deprecated alias).** It keeps its own parameters
-(`claim_id`, `max_depth` default 4 clamped to 1..=8, `relationships`) and
-returns the chain shape plus
+(`claim_id`, `max_depth` default 4 clamped to 1..=8, `relationships`,
+`include_retired`) and returns the chain shape plus
 `deprecated: {"use": "get_provenance with shape=\"chain\"", "refuses_from": "2027-01-31"}`.
 From 2027-01-31 (the server's UTC date) it is refused before the caller is
 resolved, so nothing is read or written: JSON-RPC `-32600` (invalid request)
@@ -2802,7 +2854,15 @@ read, through an edge you can read, read before the cascade: claim_id,
 edge_id, relationship, role (a compound's cached belief folds its own BBAs),
 truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
-repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
+repair. The support that moves to the new claim counts on it from then on,
+worked out from what each supporter believes when the cascade runs. What a
+supporter was given by the old claim is not given back to the new one: a
+supporter the old claim supports directly counts without that part, and one it
+supports by way of other claims is not counted, and is listed in
+belief_cascade.support_left_out. A link that contradicts or refutes the old
+claim stays with it; contradictions_left is how many of those you can read.
+Use mark_duplicate to mark a duplicate WITHOUT
+creating a new claim.
 
 **`cause`** says why in one word: `correction` (the old claim was wrong),
 `update` (it was right, and what it describes changed) or `restatement` (the
@@ -2844,7 +2904,9 @@ operator's audited `custodial-supersede` on the maintenance connection.
 successor, and this tool stores its replacement in plaintext, so it answers
 `INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
 nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
-and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
+and `consolidate_claims` with `mode=merge` answer a sealed claim the same way;
+`evolve_step` with `revises` and `mode=abstract` with
+`data.code="claim_sealed"`.
 
 A sealed claim is not edited in place either: `patch_claim` with labels or
 properties, `update_labels`, `resolve_backlog_item` and

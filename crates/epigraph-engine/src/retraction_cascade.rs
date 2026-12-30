@@ -119,6 +119,13 @@
 //! may only be for another audience, and is a fold of what the compound holds
 //! without the replaced BBAs, stays.
 //!
+//! **A source that gives nothing.** The old BBA of an edge the walk repairs goes
+//! even where the source gives nothing at that moment: it can hold what the new
+//! readers may not see. A number may be lower until its links are derived again.
+//! `epigraph-operator factor-audit` lists the links without a BBA whose source
+//! has something to give, and `backfill_factors --phase missing-factors` derives
+//! those of a list.
+//!
 //! **What the act's caller cannot repair.** A target it cannot write (or an
 //! edge it cannot re-derive) keeps its BBA and its cache together, and one it
 //! cannot read, or beyond [`MAX_ACT_DOWNSTREAM`] claims, is not visited. The
@@ -136,6 +143,27 @@
 //! ([`crate::admin_cascade::apply_after_widening`]). The
 //! stored scoped folds of the claims concerned are deleted, and written afresh
 //! where there is something to fold.
+//!
+//! # After a supersession
+//!
+//! The edge migration re-points the retired claim's incoming support onto its
+//! successor. Each such link that counted on the retired claim counts on the
+//! successor instead ([`move_support`]): the BBA on the retired claim is
+//! deleted and one is worked out for the successor from what the supporter
+//! believes NOW. It runs before the successor's own outgoing edges are
+//! re-derived, because they read the successor's belief.
+//!
+//! The successor gets no number the retired claim earned. A supporter that the
+//! retired claim supports in turn holds some of it: such a one counts with what
+//! it believes without the retired claim, and one further round a loop is left
+//! out and reported ([`CascadeReport::support_left_out`], [`move_round`]). It
+//! is left out as long as the loop stands, whether or not the retired claim
+//! believed anything.
+//!
+//! Only links that the migration moved count. One that contradicts or refutes the
+//! retired claim stays with it, since it was made against the old wording, so
+//! the successor can show more than the retired claim did. An observation of a
+//! workflow step stays with the version that ran, link and BBA.
 //!
 //! # Structural discipline
 //!
@@ -175,13 +203,6 @@
 //! list below is the complete set of retraction paths this module does **not**
 //! cover:
 //!
-//! * `ClaimRepository::supersede` re-points *incoming* edges onto the
-//!   replacement claim, leaving their BBAs stranded on the retired claim — the
-//!   same stranding class this module repairs for `mark_duplicate`. Not
-//!   repaired here: moving them would give the replacement claim an interval it
-//!   did not earn (`supersede` inserts it with NULL `belief`/`plausibility`),
-//!   silently resurrecting the retracted claim's numbers under a new id. That
-//!   deserves its own decision, not a side effect of this one.
 //! * `ClaimRepository::consolidate` (live MCP tool `consolidate_claims`, and
 //!   where `sweep_semantic_duplicates` routes its near-clusters) performs the
 //!   **identical** three edge operations `mark_duplicate_with_repair` was just
@@ -214,8 +235,8 @@ use epigraph_db::{
 };
 
 use crate::edge_factor::{
-    auto_wire_edge_if_epistemic_with, ensure_binary_frame, recompute_claim_belief_on_frame,
-    TargetRefold,
+    auto_wire_ds_for_edge_with, auto_wire_edge_if_epistemic_with, ensure_binary_frame,
+    recompute_claim_belief_on_frame, refold_target_after_edge_wires, TargetRefold,
 };
 
 /// What a cascade actually did, so the caller can report it instead of telling
@@ -285,6 +306,11 @@ pub struct CascadeReport {
     /// counted here (the dry-run delta's `K10RetroReport::retracted_key_kept`
     /// is the wider count that includes it).
     pub retracted_key_kept: u64,
+    /// Supporters whose link a supersession moved and which the successor does
+    /// not count, because what they believe can come from the retired claim by
+    /// way of a third one ([`cascade_after_supersede`]). The link's BBA stays on
+    /// the retired claim. Not a failure: a replay leaves them out again.
+    pub support_left_out: Vec<Uuid>,
 }
 
 impl CascadeReport {
@@ -297,7 +323,8 @@ impl CascadeReport {
 
 /// Repair belief downstream of `ClaimRepository::supersede`.
 ///
-/// Two walks, then one recompute pass over everything either touched:
+/// The support that moved to `new_claim_id` first ([`move_support`]), then two
+/// walks, then one recompute pass over everything they touched:
 ///
 /// * the edges the migration re-sourced onto `new_claim_id` (the
 ///   **replacement**): their BBAs still encode the retired claim's interval,
@@ -328,30 +355,61 @@ pub async fn cascade_after_supersede(
         }
     };
 
-    let edges =
+    // Read before the support moves and again after it. A link listed here came
+    // with the edges that carry the successor's support, so that is in place
+    // before the link is re-derived; one that arrives later is left to the
+    // cascade that brings it, and one that has gone since to the cascade of the
+    // claim it went to.
+    let mut outgoing =
         match EdgeRepository::list_current_claim_targets(&mut *conn, viewer, new_claim_id).await {
             Ok(rows) => rows,
             Err(e) => {
                 report.note_error("enumerate downstream targets", e);
-                return report;
+                Vec::new()
             }
         };
+
+    // Before the walk below: it re-derives the successor's outgoing edges from
+    // the successor's belief, which this gives it.
+    let support = move_support(
+        &mut *conn,
+        viewer,
+        frame_id,
+        old_claim_id,
+        new_claim_id,
+        &mut report,
+    )
+    .await;
 
     // Seeded with the origin so a cycle (`A supports B`, `B supports A`)
     // cannot pull the retraction's own replacement back into the walk.
     let mut visited: HashSet<Uuid> = HashSet::from([new_claim_id]);
-    let targets = invalidate_and_rewire(
-        &mut *conn,
-        viewer,
-        frame_id,
-        new_claim_id,
-        None,
-        EdgeRows::Stale,
-        &edges,
-        &mut visited,
-        &mut report,
-    )
-    .await;
+    let mut targets = Vec::new();
+    // Not before all the support has moved: an edge whose source gives nothing
+    // loses its BBA, and with it the mark by which a later run knows to
+    // re-derive it.
+    if support.complete {
+        match EdgeRepository::list_current_claim_targets(&mut *conn, viewer, new_claim_id).await {
+            Ok(rows) => {
+                let still: HashSet<Uuid> = rows.into_iter().map(|(edge, ..)| edge).collect();
+                outgoing.retain(|(edge, ..)| still.contains(edge));
+            }
+            Err(e) => {
+                report.note_error("enumerate downstream targets", e);
+                outgoing.clear();
+            }
+        }
+        targets = rederive_outgoing(
+            &mut *conn,
+            viewer,
+            frame_id,
+            new_claim_id,
+            &outgoing,
+            &mut visited,
+            &mut report,
+        )
+        .await;
+    }
 
     // The retired claim is inert: the BBAs its stayed edges froze onto
     // current claims go, with nothing re-derived in their place. The
@@ -386,6 +444,7 @@ pub async fn cascade_after_supersede(
     let to_repair: Vec<Uuid> = targets
         .iter()
         .chain(inert.iter())
+        .chain(support.retired_to_repair.iter())
         .copied()
         .filter(|id| seen.insert(*id))
         .collect();
@@ -399,6 +458,441 @@ pub async fn cascade_after_supersede(
         "supersede belief cascade complete"
     );
     report
+}
+
+/// Re-derive the BBAs that `edges`, those of `source_id`, give, from what it believes now
+/// ([`invalidate_and_rewire`]). A compound's cache is kept, so its edges read
+/// the fold of its own BBAs instead ([`compound_source_interval`]), on a
+/// replay as on the first run. When that cannot be read the edges are left as
+/// they are and it is reported.
+async fn rederive_outgoing(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    source_id: Uuid,
+    edges: &[(Uuid, Uuid, String)],
+    visited: &mut HashSet<Uuid>,
+    report: &mut CascadeReport,
+) -> Vec<Uuid> {
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    let interval = match is_compound_target(&mut *conn, source_id).await {
+        Ok(false) => Ok(None),
+        Ok(true) => compound_source_interval(&mut *conn, viewer, frame_id, source_id).await,
+        Err(e) => Err(e),
+    };
+    match interval {
+        Ok(interval) => {
+            invalidate_and_rewire(
+                &mut *conn,
+                viewer,
+                frame_id,
+                source_id,
+                interval,
+                EdgeRows::Stale,
+                edges,
+                visited,
+                report,
+            )
+            .await
+        }
+        Err(e) => {
+            report.note_error(&format!("read what {source_id} gives its edges"), e);
+            Vec::new()
+        }
+    }
+}
+
+/// How often [`move_support`] looks again for links that moved on while it
+/// waited for their claims.
+const MAX_MOVE_ROUNDS: usize = 5;
+
+/// What [`move_support`] leaves to the rest of the supersede cascade.
+#[derive(Debug, Default)]
+struct MovedSupport {
+    /// The claims whose support changed: the successor, or a claim that
+    /// replaced it since.
+    onto: BTreeSet<Uuid>,
+    /// Every link counts where it points now, those left out for a loop
+    /// excepted. When false, `errors` says why, and a later run finishes it.
+    complete: bool,
+    /// The retired claims that lost a BBA: their caches must follow.
+    retired_to_repair: BTreeSet<Uuid>,
+}
+
+/// Count on the claim that replaced `retired` the support a supersession moved
+/// to it.
+///
+/// For each BBA the retired claim, or an earlier version, still holds on an edge
+/// that points elsewhere now ([`crate::supersede_delta::moved_support`]): delete
+/// it and wire the edge afresh from its source's current belief. A link this step
+/// moves never holds two live BBAs.
+/// When the supporter gives nothing today (it has no belief any more, or its
+/// link is of a kind that carries none) the BBA goes and none replaces it, so a
+/// later wake-up of the link finds it free. Where the successor held the same
+/// link already, unwired, that one is wired instead.
+///
+/// **One transaction** ([`move_round`]), and one refold of the successor at its
+/// end: the BBAs and the cache change together or not at all. Each link has a
+/// savepoint of its own, so one that fails keeps its row on the retired claim
+/// and is reported.
+///
+/// **A successor that is replaced meanwhile.** The edge decides: under the
+/// lock, a link counts on the claim it points at. A link still on the successor
+/// counts there, and the later supersession, which moves the edge after this
+/// transaction, moves its BBA in turn. One that has moved on already counts on
+/// the later claim, whose own cascade may have looked before it arrived.
+///
+/// Running it again finds no row to move and changes nothing.
+async fn move_support(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    retired: Uuid,
+    successor: Uuid,
+    report: &mut CascadeReport,
+) -> MovedSupport {
+    let mut out = MovedSupport::default();
+    let mut settled: HashSet<Uuid> = HashSet::new();
+    let mut failed = false;
+    for round in 0..=MAX_MOVE_ROUNDS {
+        let mut links =
+            match crate::supersede_delta::moved_support(&mut *conn, retired, successor).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    report.note_error("enumerate the support that moved to the successor", e);
+                    failed = true;
+                    break;
+                }
+            };
+        links.retain(|link| !settled.contains(&link.edge_id));
+        if links.is_empty() {
+            break;
+        }
+        if round == MAX_MOVE_ROUNDS {
+            report.note_error(
+                &format!("count the support of {retired} on the claim that replaced it"),
+                format!("{} link(s) kept moving on", links.len()),
+            );
+            failed = true;
+            break;
+        }
+        let done = async {
+            let mut tx = conn.begin().await.map_err(|e| format!("begin: {e}"))?;
+            match move_round(&mut tx, viewer, frame_id, &links).await {
+                Ok(done) => tx
+                    .commit()
+                    .await
+                    .map(|()| done)
+                    .map_err(|e| format!("commit: {e}")),
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        }
+        .await;
+        match done {
+            Ok(done) => {
+                settled.extend(done.settled);
+                failed |= !done.errors.is_empty();
+                for (context, e) in done.errors {
+                    report.note_error(&context, e);
+                }
+                out.retired_to_repair.extend(done.taken_from);
+                report.invalidated_bbas += done.deleted;
+                report.retracted_key_kept += done.kept;
+                report.support_left_out.extend(done.left_out);
+                out.onto.extend(done.onto);
+                for claim in done.refolded {
+                    if !report.recomputed.contains(&claim) {
+                        report.targets.push(claim);
+                        report.recomputed.push(claim);
+                    }
+                }
+            }
+            // The other transaction goes first; this one starts over.
+            Err(e) if is_deadlock(&e) && round + 1 < MAX_MOVE_ROUNDS => {}
+            Err(e) => {
+                report.note_error(
+                    &format!("count the support of {retired} on the claim that replaced it"),
+                    format!("{e}; nothing was moved (rolled back)"),
+                );
+                failed = true;
+                break;
+            }
+        }
+    }
+    out.complete = !failed;
+    report.support_left_out.sort_unstable();
+    report.support_left_out.dedup();
+
+    for claim in out.onto.clone() {
+        match is_compound_target(&mut *conn, claim).await {
+            Ok(false) => {}
+            // It keeps its cache, and so does the retired claim, which was the
+            // compound until its `decomposes_to` edges moved.
+            Ok(true) => {
+                report_kept(&mut *conn, viewer, claim, report).await;
+                for retired in std::mem::take(&mut out.retired_to_repair) {
+                    report_kept(&mut *conn, viewer, retired, report).await;
+                }
+            }
+            // Not known to be a compound no longer: its cache is not touched.
+            Err(e) => {
+                out.retired_to_repair.clear();
+                report.note_error(&format!("decide whether {claim} keeps its cache"), e);
+            }
+        }
+    }
+    out
+}
+
+/// What one transaction of [`move_support`] did.
+#[derive(Debug, Default)]
+struct MoveRound {
+    /// Edges not to look at again: moved, left out, or failed.
+    settled: Vec<Uuid>,
+    left_out: Vec<Uuid>,
+    onto: BTreeSet<Uuid>,
+    taken_from: BTreeSet<Uuid>,
+    refolded: Vec<Uuid>,
+    deleted: u64,
+    kept: u64,
+    errors: Vec<(String, String)>,
+}
+
+/// One transaction of [`move_support`]. An error undoes all of it.
+///
+/// **What a supporter gives back.** Its belief can hold what the retired claim
+/// gave it, and that must not return to the successor
+/// ([`crate::supersede_delta::reached_from`]):
+///
+/// * a supporter that the retired claim or its successor links to directly, and
+///   nothing else on the way does, counts with what it believes without them
+///   ([`interval_without`]);
+/// * one they reach by way of another claim is left out, its BBA where it was.
+///   What it holds of them cannot be told apart in one step.
+///
+/// Locks: every claim it writes, folds or reads for a loop, then every edge, each
+/// in id order (the module's lock order).
+async fn move_round(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    links: &[crate::supersede_delta::MovedLink],
+) -> Result<MoveRound, String> {
+    let mut done = MoveRound::default();
+    let mut origins: Vec<Uuid> = links
+        .iter()
+        .flat_map(|link| [link.held_by, link.target_id])
+        .collect();
+    origins.sort_unstable();
+    origins.dedup();
+    let sources: Vec<Uuid> = links.iter().map(|link| link.source_id).collect();
+    let looped: HashMap<Uuid, bool> =
+        crate::supersede_delta::reached_from(&mut *conn, &origins, &sources)
+            .await
+            .map_err(|e| format!("look for loops: {e}"))?
+            .into_iter()
+            .collect();
+    let mut claims = origins.clone();
+    claims.extend(looped.iter().filter(|(_, far)| !**far).map(|(id, _)| *id));
+    lock_holders(&mut *conn, viewer, &claims)
+        .await
+        .map_err(|e| format!("lock the claims: {e}"))?;
+    let edges: Vec<Uuid> = links.iter().map(|link| link.edge_id).collect();
+    let points_at: HashMap<Uuid, Uuid> = EdgeRepository::lock_targets_in_force(&mut *conn, &edges)
+        .await
+        .map_err(|e| format!("lock the links: {e}"))?
+        .into_iter()
+        .collect();
+
+    let mut given: HashMap<Uuid, Option<EdgeSourceInterval>> = HashMap::new();
+    let mut to_refold: BTreeSet<Uuid> = BTreeSet::new();
+    for link in links {
+        // Retracted, or moved on, since it was read: the next round looks again.
+        if points_at.get(&link.edge_id) != Some(&link.target_id) {
+            continue;
+        }
+        done.settled.push(link.edge_id);
+        let near = match looped.get(&link.source_id) {
+            Some(true) => {
+                done.left_out.push(link.source_id);
+                continue;
+            }
+            near => near.is_some(),
+        };
+        let mut sp = conn.begin().await.map_err(|e| format!("savepoint: {e}"))?;
+        let moved = async {
+            let interval = match given.get(&link.source_id) {
+                Some(interval) => *interval,
+                None if near => {
+                    interval_without(&mut sp, viewer, frame_id, link.source_id, &origins).await?
+                }
+                None => None,
+            };
+            let one = move_one(&mut sp, viewer, link, interval).await?;
+            Ok::<_, String>((interval, one))
+        }
+        .await;
+        match moved {
+            Ok((interval, one)) => {
+                sp.commit().await.map_err(|e| format!("savepoint: {e}"))?;
+                given.insert(link.source_id, interval);
+                done.deleted += one.deleted;
+                done.kept += one.kept;
+                if one.deleted > 0 {
+                    done.taken_from.insert(link.held_by);
+                }
+                if one.deleted > 0 || one.refold_due {
+                    done.onto.insert(link.target_id);
+                }
+                if one.refold_due {
+                    to_refold.insert(link.target_id);
+                }
+            }
+            Err(e) => {
+                sp.rollback().await.map_err(|e| format!("savepoint: {e}"))?;
+                done.errors.push((
+                    format!(
+                        "count moved edge {} on claim {}",
+                        link.edge_id, link.target_id
+                    ),
+                    format!("{e}; its BBA was left on the retired claim (rolled back)"),
+                ));
+            }
+        }
+    }
+    for claim in to_refold {
+        if refold_target_after_edge_wires(&mut *conn, viewer, claim)
+            .await
+            .map_err(|e| format!("refold {claim}: {e}"))?
+        {
+            done.refolded.push(claim);
+        }
+    }
+    Ok(done)
+}
+
+/// What [`move_one`] did with one link.
+struct MovedOne {
+    deleted: u64,
+    /// Retracted BBAs left on the edge.
+    kept: u64,
+    /// The target's cache may use what was stored.
+    refold_due: bool,
+}
+
+/// One link of [`move_round`], inside its savepoint. `interval` is what the
+/// supporter gives when that is not what its cache holds.
+async fn move_one(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    link: &crate::supersede_delta::MovedLink,
+    interval: Option<EdgeSourceInterval>,
+) -> Result<MovedOne, String> {
+    let mut one = MovedOne {
+        deleted: 0,
+        kept: 0,
+        refold_due: false,
+    };
+    let signer = ClaimRepository::get_agent_id(&mut *conn, viewer, link.source_id)
+        .await
+        .map_err(|e| format!("resolve the author of {}: {e}", link.source_id))?
+        .ok_or_else(|| format!("supporter {} not found", link.source_id))?;
+    if !link.unwired_twin {
+        one.deleted = MassFunctionRepository::delete_for_edge(&mut *conn, link.edge_id)
+            .await
+            .map_err(|e| format!("delete the BBA on the retired claim: {e}"))?;
+        one.kept =
+            MassFunctionRepository::count_retracted_for_edge(&mut *conn, viewer, link.edge_id)
+                .await
+                .map_err(|e| format!("count its retracted BBAs: {e}"))?;
+    }
+    // Another run got here first: it moved the BBA, or wired the twin.
+    if one.deleted == 0
+        && (!link.unwired_twin
+            || MassFunctionRepository::exists_for_edge(&mut *conn, viewer, link.edge_id)
+                .await
+                .map_err(|e| format!("look for its BBA: {e}"))?)
+    {
+        return Ok(one);
+    }
+    // Deferred, so the wire itself says whether the target's cache may use what
+    // it stored; if not, the cache is left alone.
+    one.refold_due = auto_wire_ds_for_edge_with(
+        &mut *conn,
+        viewer,
+        link.edge_id,
+        signer,
+        link.source_id,
+        link.target_id,
+        &link.relationship,
+        TargetRefold::Deferred,
+        interval,
+    )
+    .await?
+    .refold_due;
+    Ok(one)
+}
+
+/// What `claim_id` believes without the BBAs that the edges of `origins` give
+/// it, or `None` when they give it none or it believes nothing: read its cache.
+/// Worked out in a savepoint that is always rolled back.
+async fn interval_without(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    claim_id: Uuid,
+    origins: &[Uuid],
+) -> Result<Option<EdgeSourceInterval>, String> {
+    if !claim_holds_belief_cache(&mut *conn, claim_id)
+        .await
+        .map_err(|e| format!("read the cache of {claim_id}: {e}"))?
+    {
+        return Ok(None);
+    }
+    let edges: BTreeSet<Uuid> =
+        EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, origins)
+            .await
+            .map_err(|e| format!("read what {claim_id} was given: {e}"))?
+            .into_iter()
+            .filter(|row| row.holder_id == claim_id)
+            .map(|row| row.edge_id)
+            .collect();
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let mut trial = conn
+        .begin()
+        .await
+        .map_err(|e| format!("savepoint for what {claim_id} gives: {e}"))?;
+    let read = async {
+        for edge in edges {
+            MassFunctionRepository::delete_for_edge(&mut *trial, edge)
+                .await
+                .map_err(|e| format!("set aside edge {edge}: {e}"))?;
+        }
+        if !refold_on_repair_frames(&mut trial, viewer, frame_id, claim_id).await?
+            && !bbas_left_for_cache(&mut trial, viewer, claim_id)
+                .await
+                .map_err(|e| format!("read what {claim_id} still holds: {e}"))?
+        {
+            vacate_unbacked(&mut trial, viewer, claim_id).await?;
+        }
+        ClaimRepository::edge_source_interval(&mut trial, viewer, claim_id)
+            .await
+            .map_err(|e| format!("interval of {claim_id}: {e}"))
+    }
+    .await;
+    // The trial wrote the claim's cache: an unconfirmed rollback is an error.
+    trial
+        .rollback()
+        .await
+        .map_err(|e| format!("undo the trial fold of {claim_id}: {e}"))?;
+    read.map(|interval| Some(interval.unwrap_or((None, None, None))))
 }
 
 /// Repair belief downstream of a RETRACTION (migration 398, backlog
@@ -871,9 +1365,10 @@ async fn invalidate_and_rewire(
             continue;
         }
 
-        // Re-derive from the current source. After a supersede this normally
-        // yields `SourceFactorless` because the replacement claim is inserted
-        // with NULL belief/plausibility — a *decided* outcome (the retracted
+        // Re-derive from the current source. After a supersede the replacement
+        // believes what the support that moved to it gives
+        // ([`move_support`]). With none it has NULL belief/plausibility
+        // and this yields `SourceFactorless`, a *decided* outcome (the retracted
         // supporter stops supporting until the replacement earns its own
         // interval), and the target is still recomputed/marked unbacked below.
         // After a dedup the canonical claim usually does have an interval, so

@@ -10,12 +10,21 @@
 //! stand on a sealed claim; the text of their reason is then kept in no table,
 //! and the answer says so.
 //!
+//! The link tools write a link to a sealed claim, and patch one, without the
+//! words of its properties, and the answer says so.
+//!
+//! `challenge_claim` files one on a sealed claim only for a member who can open
+//! it.
+//!
 //! # Verified to fail
 //!
 //! With `not_sealed_sql` answering `(true)` and `refuse_sealed_edit_conn`
 //! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), each
 //! test of a refusal fails at its first refusal. With `either_sealed_conn`
-//! answering `Ok(false)` the reason tests fail.
+//! answering `Ok(false)` the reason tests fail. With
+//! `refuse_challenge_of_unopened_conn` answering `Ok(())` the challenge test
+//! fails. With `withhold_link_words_conn` answering `Ok(false)` the link test
+//! fails.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -30,9 +39,9 @@ use epigraph_db::repos::privatization::{
 use epigraph_db::Viewer;
 use epigraph_mcp::errors::McpError;
 use epigraph_mcp::types::{
-    ConsolidateClaimsParams, EvaluateWorkflowPromotionParams, MarkDuplicateParams,
-    PatchClaimParams, ResolveBacklogItemParams, RetractClaimParams, UpdateLabelsParams,
-    UpdateWithEvidenceParams,
+    ChallengeclaimParams, ConsolidateClaimsParams, EvaluateWorkflowPromotionParams,
+    MarkDuplicateParams, PatchClaimParams, ResolveBacklogItemParams, RetractClaimParams,
+    UpdateLabelsParams, UpdateWithEvidenceParams,
 };
 use epigraph_mcp::{tools, EpiGraphMcpFull};
 use rmcp::model::{CallToolResult, ErrorCode};
@@ -82,12 +91,18 @@ fn token(agent: Uuid, client: Uuid, scopes: &[&str]) -> AuthContext {
 
 /// Seal `claim` as a plan does.
 async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    let mut tx = pool.begin().await.expect("begin");
+    seal_on(&mut tx, claim, group).await;
+    tx.commit().await.expect("commit");
+}
+
+async fn seal_on(conn: &mut sqlx::PgConnection, claim: Uuid, group: Uuid) {
     sqlx::query(
         "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
          ON CONFLICT DO NOTHING",
     )
     .bind(group)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .expect("key epoch");
     let item = SealCommitItem {
@@ -99,12 +114,10 @@ async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
         versions: vec![],
         evidence: vec![],
     };
-    let mut tx = pool.begin().await.expect("begin");
-    let sealed = PrivatizationRepository::seal_claims_conn(&mut tx, group, 0, &[item], None)
+    let sealed = PrivatizationRepository::seal_claims_conn(conn, group, 0, &[item], None)
         .await
         .expect("seal");
     assert_eq!(sealed, vec![claim]);
-    tx.commit().await.expect("commit");
 }
 
 async fn row(pool: &PgPool, claim: Uuid) -> (String, Vec<String>, Value) {
@@ -569,4 +582,331 @@ async fn a_stdio_reason_about_a_sealed_claim_is_not_kept(pool: PgPool) {
     administer(&pool, agent, group).await;
     let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
     drive_reasons(&pool, &server, &viewer, None, (agent, group)).await;
+}
+
+/// A team made by `founder`, whose admin row carries no share (the creator holds
+/// the key), a writer whose row carries one, and a writer whose row does not.
+async fn keyed_team(pool: &PgPool, founder: Uuid) -> (Uuid, Uuid, Uuid) {
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind, created_by_agent_id) \
+         VALUES ($1, 'keyed team', 'did:epigraph:test-team:' || $1::text, $2, 'team', $3)",
+    )
+    .bind(team)
+    .bind(team.as_bytes().repeat(2))
+    .bind(founder)
+    .execute(pool)
+    .await
+    .expect("seed the team");
+    let (holder, _) = fixture::seed_agent_with_group(pool, "keyed-team-holder").await;
+    let (keyless, _) = fixture::seed_agent_with_group(pool, "keyed-team-keyless").await;
+    for (agent, share, role) in [
+        (founder, vec![], "admin"),
+        (holder, vec![7_u8; 60], "writer"),
+        (keyless, vec![], "writer"),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, $3, 0, $4)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(share)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("seed a member");
+    }
+    (team, holder, keyless)
+}
+
+/// `challenge_claim` as `who`, over a token.
+async fn challenge(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    who: Uuid,
+    claim: Uuid,
+) -> Result<CallToolResult, McpError> {
+    let viewer = Viewer::resolve(pool, who).await.expect("viewer");
+    let auth = token(who, Uuid::new_v4(), &["claims:read", "claims:write"]);
+    let params = ChallengeclaimParams {
+        claim_id: claim.to_string(),
+        challenge_type: "factual_error".into(),
+        explanation: format!("wrong: {WORD}"),
+    };
+    tools::challenges::challenge_claim(server, &viewer, params, Some(&auth)).await
+}
+
+const CHALLENGES_WITH_WORD: &str =
+    "SELECT count(*) FROM challenges c WHERE to_jsonb(c)::text LIKE '%' || $1 || '%'";
+
+/// A sealed claim is challenged by a member who holds a key of its group, and by
+/// the member who made that key; a writer without one is refused, whose
+/// challenge of an open claim stands. Once the ciphertext is gone nobody can
+/// open the claim, and nobody challenges it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_challenged_by_a_key_holder_only(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (founder, _) = fixture::seed_agent_with_group(&pool, "keyed-team-founder").await;
+    let (team, holder, keyless) = keyed_team(&pool, founder).await;
+    let sealed = fixture::seed_group_claim(&pool, founder, team, "to be sealed").await;
+    let open = fixture::seed_group_claim(&pool, founder, team, "stays open").await;
+    seal(&pool, sealed, team).await;
+
+    let out = challenge(&pool, &server, keyless, sealed).await;
+    assert_refused(&pool, sealed, out, "a writer without a key").await;
+    assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 0);
+    challenge(&pool, &server, keyless, open)
+        .await
+        .expect("CONTROL: the same writer challenges an open claim");
+    for who in [holder, founder] {
+        challenge(&pool, &server, who, sealed)
+            .await
+            .expect("a holder of the key");
+    }
+    assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 3);
+
+    sqlx::query("DELETE FROM challenges")
+        .execute(&pool)
+        .await
+        .expect("clear");
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .expect("a blanked body without ciphertext");
+    for who in [holder, founder, keyless] {
+        let out = challenge(&pool, &server, who, sealed).await;
+        assert_refused(&pool, sealed, out, "nothing to open").await;
+    }
+    assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 0);
+}
+
+/// A challenge that waited for a seal is refused once the seal commits: a
+/// writer's on a claim of the team, and an outsider's on a public claim that the
+/// seal's transaction also took into the team, which the outsider cannot read
+/// any more.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_challenge_that_waited_for_a_seal_is_refused(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (founder, _) = fixture::seed_agent_with_group(&pool, "keyed-team-founder").await;
+    let (team, _, keyless) = keyed_team(&pool, founder).await;
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "challenge-outsider").await;
+    for (who, public) in [(keyless, false), (outsider, true)] {
+        let claim = if public {
+            fixture::seed_public_claim(&pool, founder, "raced in public").await
+        } else {
+            fixture::seed_group_claim(&pool, founder, team, "raced in the team").await
+        };
+        let mut sealing = pool.begin().await.expect("begin");
+        sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(team)
+            .execute(&mut *sealing)
+            .await
+            .expect("restrict");
+        seal_on(&mut sealing, claim, team).await;
+        let commit = async {
+            for _ in 0..200 {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("activity");
+                if waiting {
+                    sealing.commit().await.expect("commit the seal");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("PREMISE: the challenge never waited for the seal");
+        };
+        let (out, ()) = tokio::join!(challenge(&pool, &server, who, claim), commit);
+        let err = out.expect_err("the claim is sealed by then");
+        let said = if public {
+            "changed while it was being challenged"
+        } else {
+            "claim_sealed"
+        };
+        assert!(err.message.contains(said), "{err:?}");
+        assert_eq!(count(&pool, CHALLENGES_WITH_WORD).await, 0, "{public}");
+    }
+}
+
+/// Each tool that writes a caller's properties on a link between two claims.
+const LINK_TOOLS: [&str; 6] = [
+    "link_epistemic",
+    "batch_link_epistemic",
+    "stage_candidate_edge",
+    "link_hierarchical",
+    "link_alternative",
+    "patch_edge",
+];
+
+/// `tool` with a number and a word on a link `a -> b`; the part of its answer
+/// that speaks of that link.
+async fn link(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    auth: &AuthContext,
+    tool: &str,
+    (a, b): (Uuid, Uuid),
+) -> Value {
+    let properties = json!({ "strength": 0.4, "note": WORD, WORD: 1 });
+    let ends = |relationship: &str, properties: &Value| {
+        json!({
+            "source_claim_id": a, "target_claim_id": b,
+            "relationship": relationship, "properties": properties,
+        })
+    };
+    let auth = Some(auth);
+    let epistemic =
+        |properties: &Value| serde_json::from_value(ends("supports", properties)).expect("params");
+    let out = match tool {
+        "link_epistemic" => {
+            tools::link_epistemic::link_epistemic(server, viewer, epistemic(&properties), auth)
+                .await
+        }
+        "stage_candidate_edge" => {
+            tools::candidates::stage_candidate_edge(server, viewer, epistemic(&properties), auth)
+                .await
+        }
+        "batch_link_epistemic" => {
+            let params = json!({ "edges": [ends("supports", &properties)] });
+            let params = serde_json::from_value(params).expect("params");
+            tools::batch_link_epistemic::batch_link_epistemic(server, viewer, params, auth).await
+        }
+        "link_hierarchical" => {
+            let params = ends("section_follows", &properties);
+            let params = serde_json::from_value(params).expect("params");
+            tools::link_hierarchical::link_hierarchical(server, viewer, params, auth).await
+        }
+        "link_alternative" => {
+            let params = json!({ "claim_a": a, "claim_b": b, "rationale": WORD });
+            let params = serde_json::from_value(params).expect("params");
+            tools::link_alternative::link_alternative(server, viewer, params, auth).await
+        }
+        _ => {
+            let made =
+                tools::link_epistemic::link_epistemic(server, viewer, epistemic(&json!({})), auth)
+                    .await
+                    .expect("the link to patch");
+            let edge = &common::first_text(&made)["edge_id"];
+            let params = json!({ "edge_id": edge, "properties": properties });
+            let params = serde_json::from_value(params).expect("params");
+            tools::edge_mutation::patch_edge(server, viewer, params, auth).await
+        }
+    }
+    .unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+    let answer = common::first_text(&out);
+    match tool {
+        "batch_link_epistemic" => answer["results"][0].clone(),
+        "patch_edge" => answer["properties"].clone(),
+        _ => answer,
+    }
+}
+
+/// A link to a sealed claim stands, from either end, with its number and
+/// without its words, in the row, its event and its ledger entry alike. Between
+/// open claims the same call keeps them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_to_a_sealed_claim_carries_no_word(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed-link").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let auth = token(agent, Uuid::new_v4(), &["claims:read", "edges:write"]);
+    // Open claims last: from then on the word is on record.
+    for sealed in [Some(0), Some(1), None] {
+        for tool in LINK_TOOLS {
+            let what = format!("{tool}, sealed {sealed:?}");
+            let a = fixture::seed_group_claim(&pool, agent, group, &format!("{what} a")).await;
+            let b = fixture::seed_group_claim(&pool, agent, group, &format!("{what} b")).await;
+            if let Some(which) = sealed {
+                seal(&pool, [a, b][which], group).await;
+            }
+            let answer = link(&server, &viewer, &auth, tool, (a, b)).await;
+            let stored: Value =
+                sqlx::query_scalar("SELECT properties FROM edges WHERE source_id = $1")
+                    .bind(a)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("the link");
+            let numbered = tool != "link_alternative";
+            if sealed.is_some() {
+                let mut kept = json!({ "properties_withheld": "claim_sealed" });
+                if numbered {
+                    kept["strength"] = json!(0.4);
+                }
+                assert_eq!(stored, kept, "{what}");
+                let said = &answer["properties_withheld"];
+                if tool == "patch_edge" {
+                    assert_eq!(answer, stored, "{what}");
+                } else {
+                    assert_eq!(*said, epigraph_db::PROPERTIES_WITHHELD_NOTICE, "{what}");
+                }
+                assert_eq!(
+                    tables_with_word(&pool).await,
+                    Vec::<String>::new(),
+                    "{what}"
+                );
+            } else {
+                let key = if numbered { "note" } else { "rationale" };
+                assert_eq!(stored[key], WORD, "CONTROL {what}");
+                assert!(
+                    answer.get("properties_withheld").is_none(),
+                    "CONTROL {what}"
+                );
+            }
+        }
+    }
+}
+
+/// `patch_edge` still blanks what a link said before the seal: a `null` for a key
+/// the link has is stored, one for a key it does not have is dropped, and other
+/// keys stay as they are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_patch_blanks_old_words_of_a_link_to_a_sealed_claim(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed-link").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let auth = token(agent, Uuid::new_v4(), &["claims:read", "edges:write"]);
+    let a = fixture::seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let b = fixture::seed_group_claim(&pool, agent, group, "stays open").await;
+    let made = link(&server, &viewer, &auth, "link_epistemic", (a, b)).await;
+    seal(&pool, a, group).await;
+    for (patch, stored) in [
+        (
+            json!({ "note": null }),
+            json!({ "strength": 0.4, "note": null, WORD: 1 }),
+        ),
+        (
+            json!({ WORD: null, "new": null }),
+            json!({
+                "strength": 0.4, "note": null, WORD: null,
+                "properties_withheld": "claim_sealed",
+            }),
+        ),
+        (
+            json!({ "properties_withheld": null }),
+            json!({
+                "strength": 0.4, "note": null, WORD: null,
+                "properties_withheld": "claim_sealed",
+            }),
+        ),
+    ] {
+        let params = json!({ "edge_id": made["edge_id"], "properties": patch });
+        let params = serde_json::from_value(params).expect("params");
+        let out = tools::edge_mutation::patch_edge(&server, &viewer, params, Some(&auth))
+            .await
+            .unwrap_or_else(|e| panic!("{patch}: {e:?}"));
+        assert_eq!(common::first_text(&out)["properties"], stored, "{patch}");
+        let row: Value = sqlx::query_scalar("SELECT properties FROM edges WHERE source_id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .expect("the link");
+        assert_eq!(row, stored, "{patch}");
+    }
 }

@@ -170,6 +170,16 @@ async fn the_supersede_route_still_writes_its_lineage_edge(pool: PgPool) {
     let state = app_role_state(&pool).await;
     let (h, hg) = seed_agent_with_group(&pool, "k12a-http-author").await;
     let old = seed_group_claim(&pool, h, hg, "k12a a claim to restate").await;
+    let against = seed_group_claim(&pool, h, hg, "k12a a claim against it").await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'contradicts')",
+    )
+    .bind(against)
+    .bind(old)
+    .execute(&pool)
+    .await
+    .expect("contradict it");
 
     let (_, Json(resp)) = supersede_claim(
         ViewerExtractor(viewer(&pool, h).await),
@@ -186,6 +196,12 @@ async fn the_supersede_route_still_writes_its_lineage_edge(pool: PgPool) {
     )
     .await
     .unwrap_or_else(|e| panic!("the author supersedes its own claim: {e:?}"));
+    let told = serde_json::to_value(&resp).expect("the answer");
+    assert_eq!(
+        told["contradictions_left"].as_i64(),
+        Some(1),
+        "the answer counts what stays on the old claim"
+    );
     let lineage: Vec<String> = sqlx::query_scalar(
         "SELECT relationship FROM edges WHERE source_id = $1 AND target_id = $2 \
            AND lower(relationship) = 'supersedes' AND valid_to IS NULL",

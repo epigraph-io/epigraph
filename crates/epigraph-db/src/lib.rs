@@ -141,11 +141,12 @@ pub use repos::{
 };
 pub use repos::{
     candidate_state, CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository,
-    DecidedEdge, LiveTwin, UncommittedRows,
+    DecidedEdge, LiveTwin, RestoredLink, UncommittedRows,
 };
 pub use repos::{
     carries_dedup_identity_key, claim_is_sealed_conn, claim_sealed_code, either_sealed_conn,
-    is_telemetry_shaped, reserved_edge_property_refusal, unreadable_parts_left_out,
+    is_telemetry_shaped, refuse_challenge_of_unopened_conn, reserved_edge_property_refusal,
+    unreadable_parts_left_out, withhold_link_words_conn, withhold_patched_link_words_conn,
     workflow_refusal, workflow_source_edge_refusal, workflow_undo_needs_own_sign_in,
     ActivityRepository, AdminClaimAction, AdminClaimWrite, AdminToken, AgentKeyRepository,
     AgentKeyRow, AgentPublicProfile, AgentRepository, AlternativePairRow, AlternativeSetRepository,
@@ -184,11 +185,11 @@ pub use repos::{
     OAuthClientRow, OperatorLink, OperatorLinkOutcome, OwnRecallFilter, PaperRepository, PaperRow,
     PatchClaimDiff, PatchClaimInput, PerspectiveRepository, ProfileVisibility,
     ProfileVisibilitySet, PromotionStanding, ProvenanceChain, ProvenanceChainRepository,
-    ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository,
+    ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository, PublishedExperiment,
     ReasoningTraceRepository, RecallEventRepository, RecallEventRow, RefreshCheck,
     RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository, RefreshTokenRow,
-    RegisteredSpace, ReporterStanding, ResolutionPlan, ResolutionRepository, ResolutionSubject,
-    ResolutionView, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
+    RegisteredSpace, ReportByAnother, ReporterStanding, ResolutionPlan, ResolutionRepository,
+    ResolutionSubject, ResolutionView, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
     RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome, ScopedBeliefRepository,
     ScoredHierarchicalWorkflowRow, SecurityEventRepository, SecurityEventRow, SemanticFlatPage,
     SemanticSelectedClaim, SheafRepository, SortDirection, SupersedeActor, SupersedeCause,
@@ -200,8 +201,9 @@ pub use repos::{
     WorkflowRowOutcome, WorkflowRunRepository, WorkflowRunRow, CLAIM_SEALED,
     DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY,
     DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM,
-    PRUNABLE_EVENT_TYPES, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE, RESERVED_EDGE_PROPERTIES,
-    RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
+    PROPERTIES_WITHHELD_KEY, PROPERTIES_WITHHELD_NOTICE, PRUNABLE_EVENT_TYPES, REASON_WITHHELD_KEY,
+    REASON_WITHHELD_NOTICE, RESERVED_EDGE_PROPERTIES, RETIRED_KIND_RETRACTION,
+    RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY, SEALED_LINK_PROPERTIES,
     SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
     TEXT_LOCK_HOLDER,
 };
@@ -222,9 +224,9 @@ pub use repos::{
 };
 pub use repos::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use repos::{
-    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome,
-    NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome,
-    WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, DocumentOutcome,
+    NarrowOutcome, NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant,
+    VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,

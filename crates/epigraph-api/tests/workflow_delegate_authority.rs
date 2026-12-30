@@ -2936,3 +2936,62 @@ async fn the_generic_edge_route_refuses_a_workflow_source_by_name(pool: PgPool) 
         .await
         .expect("the workflow tool still writes the plan's executes edge");
 }
+
+/// A link INTO a workflow takes `claims:write` besides `edges:write`, in any
+/// spelling of the type, as the MCP link tools ask. The token that writes is
+/// the same agent's and differs only in that scope, and the narrow one still
+/// links two claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_into_a_workflow_takes_the_scope_of_changing_one(pool: PgPool) {
+    let w = world(&pool).await;
+    let steps = steps_of(&pool, w.pub_wf).await;
+    let dl = &w.p_delegator;
+    let token = |scopes: &[&str]| {
+        rest_token(
+            &w.state,
+            dl.delegator_client,
+            w.d,
+            Some(dl.delegator),
+            scopes,
+        )
+    };
+    let edges_only = token(&["edges:write"]);
+    let claims_only = token(&["claims:write"]);
+    let both = token(&["edges:write", "claims:write"]);
+    let into = |target_type: &str| {
+        json!({
+            "source_id": steps[0], "source_type": "claim",
+            "target_id": w.pub_wf, "target_type": target_type, "relationship": "relates_to",
+        })
+    };
+    let before = row_counts(&pool).await;
+    for spelling in ["workflow", "Workflow"] {
+        for (token, lacks) in [(&edges_only, "claims:write"), (&claims_only, "edges:write")] {
+            let (s, b) = post(&w.router, "/api/v1/edges", token, &into(spelling)).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{spelling}: {b}");
+            assert!(b.to_string().contains(lacks), "{spelling}: names it: {b}");
+        }
+        assert_eq!(
+            row_counts(&pool).await,
+            before,
+            "{spelling}: nothing written"
+        );
+    }
+    let (s, b) = post(&w.router, "/api/v1/edges", &both, &into("workflow")).await;
+    assert_eq!(s, StatusCode::CREATED, "with both scopes: {b}");
+    let (s, b) = post(
+        &w.router,
+        "/api/v1/edges",
+        &edges_only,
+        &json!({
+            "source_id": steps[0], "source_type": "claim",
+            "target_id": steps[1], "target_type": "claim", "relationship": "supports",
+        }),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "two claims need edges:write only: {b}"
+    );
+}

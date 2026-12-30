@@ -15,6 +15,10 @@
 //! whose client record still holds that grant (re-checked by the definer). A
 //! BBA the caller cannot read is "not found", like a random id.
 //!
+//! On a sealed claim both tools take only the reason
+//! `mass_function::SEALED_RETRACT_REASON`: any other is `INVALID_REQUEST` with
+//! `data.code` `claim_sealed`, and nothing is written.
+//!
 //! `unretract_bba` (ruling R-103) is the only way a retracted BBA becomes live
 //! again: a write to its key is refused (RT07). Same authority, audited
 //! (`mass_functions.unretract`), HTTP twin
@@ -24,7 +28,7 @@ use rmcp::model::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{db_caller_error, internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use epigraph_db::repos::mass_function::{BbaRetractError, BbaRetractStatus, BbaUnretractStatus};
 use epigraph_db::MassFunctionRepository;
@@ -102,6 +106,10 @@ pub async fn retract_bba(
             BbaRetractError::State(reason) => {
                 invalid_params(format!("mass function {id}: {reason}"))
             }
+            BbaRetractError::Sealed(message) => db_caller_error(epigraph_db::DbError::Refused {
+                kind: epigraph_db::RefusalKind::State,
+                message,
+            }),
             BbaRetractError::Db(e) => internal_error(e),
         })?;
     let cache = if out.status == BbaRetractStatus::Retracted {
@@ -211,6 +219,10 @@ pub async fn unretract_bba(
             BbaRetractError::State(reason) => {
                 invalid_params(format!("mass function {id}: {reason}"))
             }
+            BbaRetractError::Sealed(message) => db_caller_error(epigraph_db::DbError::Refused {
+                kind: epigraph_db::RefusalKind::State,
+                message,
+            }),
             BbaRetractError::Db(e) => internal_error(e),
         })?;
     let belief_recomputed = if out.status == BbaUnretractStatus::Unretracted {

@@ -257,6 +257,24 @@ pub struct AuthorOutcome {
     pub identity_link_moved: bool,
 }
 
+/// What a take-back did with one document that an act had opened with the
+/// claims (migration 570), from
+/// [`ClaimRepository::narrowed_document_outcomes_conn`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocumentOutcome {
+    /// The document's row in `papers`.
+    pub paper_id: Uuid,
+    /// `returned`: back in its group with the claims. `kept`: left as it was,
+    /// for the reason in `why`.
+    pub outcome: String,
+    /// Why it was kept: `still_referenced` (something outside the group relies
+    /// on it: another public claim, a link or an ingest of somebody else; no
+    /// more is said, for it may be another group's private matter) or
+    /// `newer_copy` (the group has stored the same document again since).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
 impl VisibilityActOutcome {
     /// The user-facing reason for a refused outcome (`refused_*`), as the
     /// act's refusal message words it; `None` for an outcome the act accepts
@@ -527,26 +545,35 @@ fn outcomes_or_refusal(
         .collect())
 }
 
-/// The author report an act left in the transaction setting `setting`, in the
-/// act's order. The names of the records that `named` picks are read on the
+/// The report an act left in the transaction setting `setting`, in the act's
+/// order; empty when it left none.
+async fn act_report<T: serde::de::DeserializeOwned>(
+    conn: &mut PgConnection,
+    setting: &str,
+) -> Result<Vec<T>, DbError> {
+    let report: Option<String> =
+        sqlx::query_scalar("SELECT NULLIF(pg_catalog.current_setting($1, true), '')")
+            .bind(setting)
+            .fetch_one(&mut *conn)
+            .await?;
+    report.map_or_else(
+        || Ok(Vec::new()),
+        |report| {
+            serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
+                reason: format!("{setting}: {e}"),
+            })
+        },
+    )
+}
+
+/// An author report ([`act_report`]). The names of the records that `named` picks are read on the
 /// caller's own session, so one it may not read is left out.
 async fn author_report(
     conn: &mut PgConnection,
     setting: &str,
     named: fn(&AuthorOutcome) -> bool,
 ) -> Result<Vec<AuthorOutcome>, DbError> {
-    let report: Option<String> =
-        sqlx::query_scalar("SELECT NULLIF(pg_catalog.current_setting($1, true), '')")
-            .bind(setting)
-            .fetch_one(&mut *conn)
-            .await?;
-    let Some(report) = report else {
-        return Ok(Vec::new());
-    };
-    let mut authors: Vec<AuthorOutcome> =
-        serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
-            reason: format!("{setting}: {e}"),
-        })?;
+    let mut authors: Vec<AuthorOutcome> = act_report(&mut *conn, setting).await?;
     let ids: Vec<Uuid> = authors
         .iter()
         .filter(|a| named(a))
@@ -1555,6 +1582,19 @@ impl ClaimRepository {
         conn: &mut PgConnection,
     ) -> Result<Vec<AuthorOutcome>, DbError> {
         author_report(conn, "epigraph.author_narrowing_report", |_| true).await
+    }
+
+    /// What the take-back that just ran on this transaction did with the
+    /// documents an act had opened with its claims (migration 570's report);
+    /// empty when there was none, and on a database below 570. The narrowing
+    /// clears the report of an earlier one itself.
+    ///
+    /// # Errors
+    /// As [`Self::author_outcomes_conn`].
+    pub async fn narrowed_document_outcomes_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<DocumentOutcome>, DbError> {
+        act_report(conn, "epigraph.document_narrowing_report").await
     }
 
     /// Saved revisions of `claim_ids` (the `supersedes` neighbours and the

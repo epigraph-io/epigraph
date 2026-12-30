@@ -177,6 +177,14 @@ pub async fn do_link_alternative(
     if let Some(r) = &params.rationale {
         props.insert("rationale".to_string(), Value::String(r.clone()));
     }
+    let mut props = Value::Object(props);
+    let withheld = epigraph_db::withhold_link_words_conn(
+        &mut tx,
+        [(a, endpoint_type), (b, endpoint_type)],
+        Some(&mut props),
+    )
+    .await
+    .map_err(internal_error)?;
 
     // Attested at INSERT by this server's key (R-49/R-50); a dedup hit
     // returns the existing edge unchanged.
@@ -187,7 +195,7 @@ pub async fn do_link_alternative(
         b,
         endpoint_type,
         "alternative_of",
-        Value::Object(props),
+        props,
     )
     .await
     .map_err(|e| {
@@ -220,6 +228,8 @@ pub async fn do_link_alternative(
     success_json(&LinkAlternativeResponse {
         edge_id: edge_id.to_string(),
         created,
+        properties_withheld: (withheld && created)
+            .then_some(epigraph_db::PROPERTIES_WITHHELD_NOTICE),
     })
 }
 

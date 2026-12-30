@@ -30,6 +30,7 @@ struct Cast {
     scoped: ScopedPool,
     team: Uuid,
     writer_agent: Uuid,
+    admin_agent: Uuid,
     outsider: Uuid,
     /// A team writer's token, and a live `claims:admin` one whose agent writes
     /// no team.
@@ -126,6 +127,7 @@ async fn cast(pool: PgPool) -> Cast {
         scoped,
         team,
         writer_agent: writer,
+        admin_agent: z,
         outsider,
     };
     let mut plan = extraction(&["First", "Second"], 0);
@@ -753,14 +755,16 @@ async fn two_opposite_ingests_at_once_store_one_alternative(pool: PgPool) {
 /// `decision` says, and then stated by the plan of a `claims:admin` caller who
 /// does not write the team: that is a statement of its own, so a live link
 /// stands beside the reviewed row, which stays as it is. A repeat adds none.
-async fn stated_beside_the_reviewed_link(pool: PgPool, decision: Option<&str>) {
+/// Beside a REJECTED one the answer names it, and so does one audit row, once.
+async fn stated_beside_the_reviewed_link(pool: PgPool, decision: Option<&str>, by_admin: bool) {
     let c = cast(pool).await;
+    let caller = if by_admin { &c.admin } else { &c.writer };
     let (first, second) = (c.claim("First").await, c.claim("Second").await);
     let staged = json!({"source_id": first, "target_id": second, "relationship": "supports"});
     let (status, body) = c.post("/api/v1/candidates/edges", &c.writer, &staged).await;
     assert!(status.is_success(), "PREMISE: staged: {status} {body}");
+    let id = serde_json::from_str::<Value>(&body).expect("json")["id"].clone();
     if let Some(decision) = decision {
-        let id = serde_json::from_str::<Value>(&body).expect("json")["id"].clone();
         let act = json!({"ids": [id], "decision": decision, "reason": "a test"});
         let (status, body) = c
             .post("/api/v1/candidates/edges/decide", &c.writer, &act)
@@ -794,22 +798,71 @@ async fn stated_beside_the_reviewed_link(pool: PgPool, decision: Option<&str>) {
 
     for generation in [1, 2] {
         let plan = stating(&["First", "Second"], generation, (0, 1, "supports"));
-        let (status, body) = c.post(INGEST, &c.admin, &plan).await;
+        let (status, body) = c.post(INGEST, caller, &plan).await;
         assert_eq!(status, StatusCode::OK, "generation {generation}: {body}");
         assert_eq!(
             links().await,
             [reviewed.clone(), live.clone()],
             "generation {generation}"
         );
+
+        let said = serde_json::from_str::<Value>(&body).expect("json");
+        let said = said.get("restores_rejected_links").cloned();
+        let recorded: Vec<(Value, Uuid, String)> = sqlx::query_as(
+            "SELECT details->'links', agent_id, details->>'workflow_id' FROM security_events \
+              WHERE event_type = 'workflows.rejected_link_restated'",
+        )
+        .fetch_all(&c.pool)
+        .await
+        .expect("the records");
+        if decision.is_none() {
+            assert_eq!(said, None, "a link that waits was not rejected: {body}");
+            assert!(recorded.is_empty(), "{recorded:?}");
+            continue;
+        }
+        let live_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+                AND relationship = 'supports' AND candidate_state = 'committed'",
+        )
+        .bind(first)
+        .bind(second)
+        .fetch_one(&c.pool)
+        .await
+        .expect("the live link");
+        let named = json!([{
+            "edge_id": live_id, "rejected_edge_id": id, "source_id": first,
+            "target_id": second, "relationship": "supports",
+        }]);
+        assert_eq!(recorded.len(), 1, "generation {generation}: {recorded:?}");
+        assert_eq!(recorded[0].0, named, "generation {generation}");
+        if generation == 1 {
+            assert_eq!(said, Some(named), "{body}");
+            let answer = serde_json::from_str::<Value>(&body).expect("json");
+            assert_eq!(answer["workflow_id"], json!(recorded[0].2));
+            let author: Uuid = if by_admin {
+                c.admin_agent
+            } else {
+                c.writer_agent
+            };
+            assert_eq!(recorded[0].1, author, "the caller is on record");
+        } else {
+            assert_eq!(said, None, "it wrote no link, so it restored none: {body}");
+        }
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_staged_link_stated_by_the_admins_plan_is_live(pool: PgPool) {
-    stated_beside_the_reviewed_link(pool, None).await;
+    stated_beside_the_reviewed_link(pool, None, true).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_rejected_staged_link_stated_by_the_admins_plan_is_live(pool: PgPool) {
-    stated_beside_the_reviewed_link(pool, Some("reject")).await;
+    stated_beside_the_reviewed_link(pool, Some("reject"), true).await;
+}
+
+/// The same by a writer of the team, whose link is an ordinary insert.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rejected_staged_link_stated_by_a_team_writers_plan_is_live(pool: PgPool) {
+    stated_beside_the_reviewed_link(pool, Some("reject"), false).await;
 }

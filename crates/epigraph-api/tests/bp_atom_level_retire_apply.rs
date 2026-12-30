@@ -1213,3 +1213,79 @@ fn bearer(
         delegated_by: None,
     })
 }
+
+// ── derives_from is neutral (migration 572) ────────────────────────────────
+
+/// `target` hears from a supported claim, and derives from `source`, whose
+/// evidence is strong. A derivation is no evidence, so no engine moves `target`
+/// for it: each gives it the number it has without the link. Before migration
+/// 572 the link had a factor and `target` moved with it
+/// (`DERIVES_FROM_MOVED`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_derives_from_link_moves_no_belief(pool: PgPool) {
+    let (agent, group) = seed_agent_with_group(&pool, "bp-derives-from").await;
+    let frame = binary_frame(&pool).await;
+    let source = claim(&pool, agent, group, "source", 0.9).await;
+    let target = claim(&pool, agent, group, "target", 0.5).await;
+    let other = claim(&pool, agent, group, "other", 0.7).await;
+    bba(&pool, source, frame, agent, 0.8).await;
+    bba(&pool, other, frame, agent, 0.4).await;
+    evidential_factor(&pool, other, target, None).await;
+    let state = state_default(&pool).await;
+    let mut without = Vec::new();
+    for mode in ENGINES {
+        without.push(diagnose(&pool, &state, agent, mode).await.0[&target]);
+    }
+
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'derives_from') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a derives_from edge");
+    let mut with = Vec::new();
+    for mode in ENGINES {
+        with.push(diagnose(&pool, &state, agent, mode).await.0[&target]);
+    }
+    for (mode, (a, b)) in ENGINES.iter().zip(without.iter().zip(&with)) {
+        assert!((a - b).abs() < SAME, "{mode}: {without:?} -> {with:?}");
+    }
+
+    // The factor the mint wrote before 572: the control that the engines read
+    // such a row, and the numbers they gave then.
+    sqlx::query(
+        "INSERT INTO factors (factor_type, variable_ids, potential, properties) \
+         VALUES ('directional_support', $1, $2, $3)",
+    )
+    .bind(vec![source.min(target), source.max(target)])
+    .bind(json!({"forward_strength": 0.5, "reverse_strength": 0.15,
+                 "source_var": source.to_string()}))
+    .bind(
+        json!({"source_edge_id": edge, "relationship": "derives_from",
+                 "edge_source_id": source, "edge_target_id": target}),
+    )
+    .execute(&pool)
+    .await
+    .expect("seed the factor of before 572");
+    for (at, mode) in ENGINES.iter().enumerate() {
+        let old = diagnose(&pool, &state, agent, mode).await.0[&target];
+        let want = DERIVES_FROM_MOVED[at];
+        assert!(
+            (old - want.1).abs() < 5e-4 && (without[at] - want.0).abs() < 5e-4,
+            "{mode}: {} -> {old}, expected {want:?}",
+            without[at]
+        );
+    }
+}
+
+/// Per engine, what `target` has without the factor of a `derives_from` link,
+/// and what it had with it.
+const DERIVES_FROM_MOVED: [(f64, f64); 4] = [
+    (0.7391, 0.8768),
+    (0.4809, 0.4214),
+    (0.4809, 0.4214),
+    (0.4809, 0.8768),
+];

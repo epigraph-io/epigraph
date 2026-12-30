@@ -831,8 +831,9 @@ async fn seal_for_real(pool: &PgPool, claim: Uuid, group: Uuid) {
 /// `supersede_claim` refuses it: `INVALID_REQUEST`, kind `conflict`, code
 /// `SEAL01`, for an ordinary writer on the application role, with neither
 /// source retired and no merged claim, edge or cascade deferral written. The
-/// same writer merges the open sources, and an abstraction, which retires
-/// nothing, accepts the sealed one.
+/// same writer merges the open sources. An abstraction, which retires nothing
+/// but states its sources in plaintext, refuses the sealed one with the code
+/// `claim_sealed`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_merge_does_not_retire_a_sealed_source_into_plaintext(pool: PgPool) {
     const MERGED: &str = "one synthesized claim";
@@ -867,15 +868,20 @@ async fn a_merge_does_not_retire_a_sealed_source_into_plaintext(pool: PgPool) {
     };
     let before = edges().await;
 
-    for sources in [[sealed, open], [open, sealed]] {
-        let err = consolidate("merge", sources, MERGED)
+    for (mode, code, sources) in [
+        ("merge", "SEAL01", [sealed, open]),
+        ("merge", "SEAL01", [open, sealed]),
+        ("abstract", "claim_sealed", [sealed, open]),
+        ("abstract", "claim_sealed", [open, sealed]),
+    ] {
+        let err = consolidate(mode, sources, MERGED)
             .await
-            .expect_err("a sealed source is not merged into plaintext");
+            .expect_err("a sealed source is not restated in plaintext");
         assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
         assert_eq!(
             err.data,
-            Some(serde_json::json!({ "kind": "conflict", "code": "SEAL01" })),
-            "{err:?}"
+            Some(serde_json::json!({ "kind": "conflict", "code": code })),
+            "{mode}: {err:?}"
         );
         assert!(err.message.contains(&sealed.to_string()), "{err:?}");
         assert_nothing_written(&pool, sealed, "the sealed source").await;
@@ -888,10 +894,10 @@ async fn a_merge_does_not_retire_a_sealed_source_into_plaintext(pool: PgPool) {
         assert_eq!((merged, edges().await), (0, before), "no claim and no edge");
     }
 
-    consolidate("abstract", [sealed, open], "a more general claim")
+    consolidate("abstract", [open, other], "a more general claim")
         .await
-        .expect("an abstraction retires nothing");
-    assert!(is_current(&pool, sealed).await && is_current(&pool, open).await);
+        .expect("control: an abstraction of open sources retires nothing");
+    assert!(is_current(&pool, open).await && is_current(&pool, other).await);
 
     consolidate("merge", [open, other], MERGED)
         .await

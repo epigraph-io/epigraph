@@ -2063,7 +2063,7 @@ pub struct BatchedContext {
 /// and whenever two ingest principals ingest one paper (the ingest keeps one
 /// marked row of a fact per principal, `epigraph_db::ingest_written`). The
 /// attribution is now ONE paper per neighbour, picked by a lateral subquery
-/// (the oldest visible in-force asserting row, else the oldest visible one),
+/// (the oldest visible asserting row in force; a retired one names no paper),
 /// so a neighbour's asserting rows no longer multiply it in the list or in
 /// `total`; a claim two papers assert shows one of their DOIs. This is about
 /// the attribution join only: the `neighbors` CTE still yields one row per
@@ -2151,9 +2151,9 @@ pub async fn fetch_batched_context(
     // Supersession (and the dedup / merge cascades) re-points `decomposes_to`
     // and `corroborates` onto the replacement, so a superseded claim still
     // hanging off a parent is a stale row whose successor is returned instead.
-    // The `decomposes_to` legs (3-6 and 10), the CORROBORATES leg, leg 7b and
-    // the atom-atom leg (9) also apply `EDGE_IN_FORCE` to the edge: a retracted
-    // edge (`delete_edge` sets `valid_to`) is not live context. Leg 1
+    // Every leg that reads `edges` (2-10) also applies `EDGE_IN_FORCE` to the
+    // edge, the paper attributions included: a retracted edge (`delete_edge`
+    // sets `valid_to`) is not live context. Leg 1
     // (`paragraph_meta`) deliberately has no `is_current`: `claim_context`
     // pins a claim by id and must still resolve a superseded one.
 
@@ -2419,14 +2419,12 @@ pub async fn fetch_batched_context(
                     WHERE asserts_e.target_id = c.id
                       AND asserts_e.relationship = 'asserts'
                       AND asserts_e.source_type = 'paper'
+                      AND (asserts_e.valid_to IS NULL OR asserts_e.valid_to > now())
                       AND ($3::bool OR asserts_e.visibility = 'public'
                            OR (asserts_e.owner_group_id = ANY($4::uuid[])
                                AND (asserts_e.co_owner_group_id IS NULL
                                     OR asserts_e.co_owner_group_id = ANY($4::uuid[]))))
-                    -- An in-force row first: a retracted attribution
-                    -- (valid_to past) is the representative only alone.
-                    ORDER BY (asserts_e.valid_to IS NOT NULL AND asserts_e.valid_to <= now()),
-                             asserts_e.created_at, asserts_e.id
+                    ORDER BY asserts_e.created_at, asserts_e.id
                     LIMIT 1
                 ) p ON true
             ),
@@ -2595,6 +2593,7 @@ pub async fn fetch_batched_context(
             FROM edges e
             JOIN claims cn ON cn.id = e.target_id
             WHERE e.source_id = ANY($1) AND e.relationship = 'continues_argument'
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND cn.is_current
               AND ($2::bool OR cn.visibility = 'public'
                    OR cn.owner_group_id = ANY($3::uuid[]))
@@ -2607,6 +2606,7 @@ pub async fn fetch_batched_context(
             FROM edges e
             JOIN claims cn ON cn.id = e.source_id
             WHERE e.target_id = ANY($1) AND e.relationship = 'continues_argument'
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND cn.is_current
               AND ($2::bool OR cn.visibility = 'public'
                    OR cn.owner_group_id = ANY($3::uuid[]))
@@ -2804,6 +2804,7 @@ pub async fn fetch_batched_context(
             WHERE e.target_id = ANY($1)
               AND e.relationship = 'asserts'
               AND e.source_type = 'paper'
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND ($2::bool OR c.visibility = 'public'
                    OR c.owner_group_id = ANY($3::uuid[]))
               AND ($2::bool OR e.visibility = 'public'

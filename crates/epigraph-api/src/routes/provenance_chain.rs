@@ -1,5 +1,5 @@
 //! `GET /api/v1/claims/:id/provenance-chain` — the HTTP surface of
-//! [`epigraph_db::ProvenanceChainRepository::chain_conn`], the claim→claim
+//! [`epigraph_db::ProvenanceChainRepository::chain_marked_conn`], the claim→claim
 //! derivation walk that MCP `get_provenance_chain` exposes.
 //!
 //! It is NOT a view of `GET /api/v1/claims/:id/provenance`
@@ -59,6 +59,10 @@ pub struct ProvenanceChainQuery {
     /// `serde_urlencoded`, which is why this is a `String`.
     #[serde(default)]
     pub relationships: Option<String>,
+    /// Also follow retired links (`edges.valid_to` reached), each marked
+    /// `retired: true` in `edges` (default: false).
+    #[serde(default)]
+    pub include_retired: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,6 +84,9 @@ pub struct ChainEdge {
     pub source: Uuid,
     pub target: Uuid,
     pub relationship: String,
+    /// A retired link; only with `include_retired`, and absent on a live one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 /// Named `ProvenanceChainResponse`, not `ProvenanceChain`: `routes::edges`
@@ -138,12 +145,13 @@ pub async fn claim_provenance_chain(
         }
     })?;
 
-    let chain = epigraph_db::ProvenanceChainRepository::chain_conn(
+    let chain = epigraph_db::ProvenanceChainRepository::chain_marked_conn(
         &mut read,
         &viewer,
         claim_id,
         max_depth,
         relationships.as_deref(),
+        params.include_retired,
     )
     .await?;
 
@@ -185,6 +193,7 @@ pub async fn claim_provenance_chain(
             source: e.source,
             target: e.target,
             relationship: e.relationship,
+            retired: e.retired,
         })
         .collect();
 

@@ -34,6 +34,17 @@ pub struct ExperimentResultRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// A public experiment, its hypothesis, and what it carries.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct PublishedExperiment {
+    pub experiment_id: Uuid,
+    pub hypothesis_id: Uuid,
+    /// Whether it has a protocol, as text or as its source.
+    pub has_protocol: bool,
+    /// How many results it has, among those the viewer reads.
+    pub results: i64,
+}
+
 pub struct ExperimentRepository;
 
 impl ExperimentRepository {
@@ -103,6 +114,41 @@ impl ExperimentRepository {
         .fetch_all(executor)
         .await?;
         Ok(rows)
+    }
+
+    /// The PUBLIC experiments of `hypothesis_ids`, among those the viewer
+    /// reads, at most `limit`: the ones with a protocol (its text or its
+    /// source) first, then by id. An experiment has its hypothesis's
+    /// visibility, and a result its experiment's (migration 426), so a preview
+    /// asks this after its trial published the hypotheses.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a database failure.
+    pub async fn public_of<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        hypothesis_ids: &[Uuid],
+        limit: i64,
+    ) -> Result<Vec<PublishedExperiment>, DbError> {
+        let sql = viewer.splice(
+            "SELECT x.id AS experiment_id, x.hypothesis_id, \
+                    (COALESCE(x.protocol, '') <> '' OR x.protocol_source IS NOT NULL) \
+                        AS has_protocol, \
+                    (SELECT count(*) FROM experiment_results r \
+                      WHERE r.experiment_id = x.id /* {VISIBILITY:r} */) AS results \
+               FROM experiments x \
+              WHERE x.hypothesis_id = ANY($1) AND x.visibility = 'public' \
+                    /* {VISIBILITY:x} */ \
+              ORDER BY has_protocol DESC, x.id LIMIT $2",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, PublishedExperiment>(&sql)
+            .bind(hypothesis_ids)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
     }
 
     /// The hypothesis an experiment tests, read through `viewer`: its id and

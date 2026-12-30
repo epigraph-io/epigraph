@@ -426,6 +426,174 @@ async fn a_feeder_leaves_and_comes_back(w: &World, act: Move) {
     );
 }
 
+/// The successor of a superseded claim counts the support that moved to it, and
+/// loses it and gets it back with its supporter as any claim does. The supporter
+/// believes 0.6 and passes on 0.56 of it: 1 - (1 - 0.336) / 2 = 0.668. The old
+/// rule left the successor with no number at all.
+async fn support_that_moved_follows(w: &World, act: Move) {
+    let public = act == Move::Restrict;
+    let moved = claim(w, "supporter", public).await;
+    let old = if public {
+        fixture::seed_public_claim(&w.pool, w.operator, "superseded").await
+    } else {
+        fixture::seed_group_claim(&w.pool, w.operator, w.home, "superseded").await
+    };
+    derive(w, moved, old).await;
+    let supported = 1.0 - (1.0 - PASSED_ON * OWN) / 2.0;
+    expect(w, old, supported, "PREMISE").await;
+    let (new, _) = epigraph_db::ClaimRepository::supersede(
+        &w.pool,
+        epigraph_core::ClaimId::from_uuid(old),
+        "superseded, restated",
+        epigraph_core::TruthValue::clamped(0.5),
+        "restated",
+        epigraph_db::SupersedeActor::new(w.operator, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede");
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let mut conn = w.pool.acquire().await.expect("acquire");
+    let report =
+        epigraph_engine::retraction_cascade::cascade_after_supersede(&mut conn, &bypass, old, new)
+            .await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    drop(conn);
+    expect(w, new, supported, "superseded").await;
+
+    let manifest = apply(w, act, &[moved], 500).await;
+    expect(w, new, 0.5, "its supporter left").await;
+    replay(w).await;
+    expect(w, new, 0.5, "after the replay").await;
+    reverse(w, act, &manifest, &[moved]).await;
+    expect(w, new, supported, "its supporter is back").await;
+    replay(w).await;
+    expect(w, new, supported, "after the second replay").await;
+}
+
+/// The successor itself moves, between the supporter it counts and a claim it
+/// supports. Restricted, its readers may still read the public supporter, so it
+/// keeps 0.668; regrouped, they may not, and it has nothing. The claim it
+/// supports loses it either way. The reversal gives the successor its number
+/// back.
+async fn a_successor_that_moves(w: &World, act: Move) {
+    let public = act == Move::Restrict;
+    let seed = |name: &'static str| async move {
+        if public {
+            fixture::seed_public_claim(&w.pool, w.operator, name).await
+        } else {
+            fixture::seed_group_claim(&w.pool, w.operator, w.home, name).await
+        }
+    };
+    let supporter = claim(w, "supporter of what is superseded", public).await;
+    let (old, next) = (seed("superseded").await, seed("supported by it").await);
+    derive(w, supporter, old).await;
+    derive(w, old, next).await;
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let (new, _) = epigraph_db::ClaimRepository::supersede(
+        &w.pool,
+        epigraph_core::ClaimId::from_uuid(old),
+        "superseded, restated",
+        epigraph_core::TruthValue::clamped(0.5),
+        "restated",
+        epigraph_db::SupersedeActor::new(w.operator, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede");
+    let cascade = || async {
+        let mut conn = w.pool.acquire().await.expect("acquire");
+        let report = epigraph_engine::retraction_cascade::cascade_after_supersede(
+            &mut conn, &bypass, old, new,
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
+    let supported = 1.0 - (1.0 - PASSED_ON * OWN) / 2.0;
+    let passed_on = 1.0 - (1.0 - PASSED_ON * PASSED_ON * OWN) / 2.0;
+    let away = if public { supported } else { 0.5 };
+    cascade().await;
+    expect(w, new, supported, "superseded").await;
+    expect(w, next, passed_on, "superseded").await;
+
+    let manifest = apply(w, act, &[new], 500).await;
+    for when in ["moved", "after a replay"] {
+        expect(w, new, away, when).await;
+        expect(w, next, 0.5, when).await;
+        replay(w).await;
+    }
+    reverse(w, act, &manifest, &[new]).await;
+    for when in ["back", "back, after a replay"] {
+        expect(w, new, supported, when).await;
+        // Public again, it passes its support on: 0.59408.
+        if public {
+            expect(w, next, passed_on, when).await;
+        }
+        // The supersession's own cascade, run once more, changes nothing.
+        cascade().await;
+        replay(w).await;
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_successor_is_restricted_and_comes_back(pool: PgPool) {
+    a_successor_that_moves(&world(pool).await, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_successor_is_regrouped_and_comes_back(pool: PgPool) {
+    a_successor_that_moves(&world(pool).await, Move::Regroup).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restriction_and_its_reversal_reach_a_successors_moved_support(pool: PgPool) {
+    support_that_moved_follows(&world(pool).await, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_regroup_and_its_reversal_reach_a_successors_moved_support(pool: PgPool) {
+    support_that_moved_follows(&world(pool).await, Move::Regroup).await;
+}
+
+/// A claim that only derives from the one that moves keeps its number through the
+/// move, the reversal and the replay: 0.8 throughout.
+async fn a_derivation_carries_nothing(w: &World, act: Move) {
+    let public = act == Move::Restrict;
+    let moved = claim(w, "source", public).await;
+    let derived = claim(w, "derived", public).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'derives_from') RETURNING id",
+    )
+    .bind(moved)
+    .bind(derived)
+    .fetch_one(&w.pool)
+    .await
+    .expect("derives_from");
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    let mut conn = w.pool.acquire().await.expect("acquire");
+    let (by, rel) = (w.operator, "derives_from");
+    let wired = auto_wire_ds_for_edge(&mut conn, &bypass, edge, by, moved, derived, rel).await;
+    assert_eq!(wired, Ok(EdgeFactorOutcome::NonEpistemic));
+    refold(w, derived).await;
+    expect(w, derived, ALONE, "beside its source").await;
+    let manifest = apply(w, act, &[moved], 500).await;
+    expect(w, derived, ALONE, "its source left").await;
+    replay(w).await;
+    expect(w, derived, ALONE, "after the replay").await;
+    reverse(w, act, &manifest, &[moved]).await;
+    replay(w).await;
+    expect(w, derived, ALONE, "its source is back").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restriction_moves_no_claim_over_a_derivation(pool: PgPool) {
+    a_derivation_carries_nothing(&world(pool).await, Move::Restrict).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_regroup_moves_no_claim_over_a_derivation(pool: PgPool) {
+    a_derivation_carries_nothing(&world(pool).await, Move::Regroup).await;
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_public_claim_stops_counting_a_restricted_one_until_it_is_back(pool: PgPool) {
     a_feeder_leaves_and_comes_back(&world(pool).await, Move::Restrict).await;
@@ -434,6 +602,24 @@ async fn a_public_claim_stops_counting_a_restricted_one_until_it_is_back(pool: P
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_group_claim_stops_counting_one_regrouped_away_until_it_is_back(pool: PgPool) {
     a_feeder_leaves_and_comes_back(&world(pool).await, Move::Regroup).await;
+}
+
+/// How often a dry run, an apply and a reversal each say that 555 is not there.
+async fn says_555_is_absent(w: &World, act: Move, times: usize) {
+    let c = claim(w, "asked about", act == Move::Restrict).await;
+    let (args, _) = args_of(w, act, &[c], 500);
+    let dry: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--apply")
+        .collect();
+    let (_, dry) = run_op(w, &dry).await;
+    let (manifest, applied) = apply_said(w, act, &[c], 500).await;
+    let (_, reversed) = reverse_what_may(w, &manifest).await;
+    for (what, said) in [("dry", dry), ("apply", applied), ("reverse", reversed)] {
+        let lines = said.lines().filter(|l| l.contains("migration 555")).count();
+        assert_eq!(lines, times, "{what}: {said}");
+    }
 }
 
 /// The operator's commands are installed before the migrations: without 555 a
@@ -449,6 +635,7 @@ async fn without_555(w: &World, act: Move) {
         .expect("undo 555");
     a_feeder_leaves_and_comes_back(w, act).await;
     replay(w).await;
+    says_555_is_absent(w, act, 1).await;
     let open: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM security_events e WHERE e.event_type = $1 AND NOT EXISTS ( \
            SELECT 1 FROM security_events a WHERE a.event_type = $2 AND a.success \
@@ -460,6 +647,13 @@ async fn without_555(w: &World, act: Move) {
     .await
     .expect("the batches' records");
     assert_eq!(open, 0, "every batch is followed up");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn with_555_no_command_says_that_it_is_absent(pool: PgPool) {
+    let w = world(pool).await;
+    says_555_is_absent(&w, Move::Restrict, 0).await;
+    says_555_is_absent(&w, Move::Regroup, 0).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]

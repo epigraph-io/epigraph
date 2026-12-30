@@ -478,3 +478,41 @@ async fn a_private_root_is_the_same_404_as_a_root_that_does_not_exist(pool: PgPo
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(node_ids(&body), vec![root.to_string()]);
 }
+
+/// A retired link is left out unless `include_retired=true`, which marks it; a
+/// live edge never has the key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_link_is_served_only_on_request_and_marked(pool: PgPool) {
+    let root = common::seed_claim(&pool, "root conclusion").await;
+    let live = common::seed_claim(&pool, "live premise").await;
+    let past = common::seed_claim(&pool, "withdrawn premise").await;
+    supports(&pool, live, root).await;
+    supports(&pool, past, root).await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 second' WHERE source_id = $1")
+        .bind(past)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    let app = router(&pool).await;
+    for (query, shown) in [
+        ("", false),
+        ("?include_retired=false", false),
+        ("?include_retired=true", true),
+    ] {
+        let path = format!("/api/v1/claims/{root}/provenance-chain{query}");
+        let (status, body) = get(&app, &path, Some(&reader())).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let mark = |id: Uuid| {
+            let edges = body["edges"].as_array().expect("edges");
+            let edge = edges.iter().find(|e| e["source"] == id.to_string());
+            edge.map(|e| e.get("retired").cloned())
+        };
+        assert_eq!(mark(live), Some(None), "{query}");
+        assert_eq!(
+            mark(past),
+            shown.then_some(Some(Value::Bool(true))),
+            "{query}"
+        );
+        assert_eq!(node_ids(&body).contains(&past.to_string()), shown);
+    }
+}

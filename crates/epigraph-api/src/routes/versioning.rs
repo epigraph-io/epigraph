@@ -204,6 +204,11 @@ pub struct SupersessionResponse {
     /// backfill covers a `false`). `#[serde(default)]` as for the two above.
     #[serde(default)]
     pub embedded: bool,
+    /// How many links that contradict or refute the superseded claim, that you
+    /// can read, stayed on it: the new claim starts without them.
+    /// `#[serde(default)]` as above.
+    #[serde(default)]
+    pub contradictions_left: i64,
 }
 
 /// A single version entry in a claim's history
@@ -451,6 +456,13 @@ pub async fn supersede_claim(
         });
     };
     let mut tx = state.write_as(&viewer, "supersede_claim").await?;
+    // Read before the act, through the caller's viewer.
+    let contradictions_left =
+        epigraph_db::EdgeRepository::count_contradictions(&mut *tx, &viewer, claim_id)
+            .await
+            .map_err(|e| ApiError::DatabaseError {
+                message: format!("Failed to count what contradicts the claim: {e}"),
+            })?;
     //
     //    Migration 117: this is the supersession's ACT only (retire, insert the
     //    replacement and the `supersedes` edge). Re-pointing the old claim's
@@ -582,6 +594,7 @@ pub async fn supersede_claim(
             cascade,
             belief_cascade,
             embedded,
+            contradictions_left,
         }),
     ))
 }

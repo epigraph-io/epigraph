@@ -955,6 +955,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_targets_in_force",
+        "`lock_in_force` over a list of edges, returning the id and the target of each one in \
+         force. Its caller is the supersede cascade, about to count those links on the claims \
+         they point at, on the privileged maintenance connection.",
+    ),
+    (
+        "edge.rs",
         "reaches_in_force_conn",
         "READ of `edges` only, returning one boolean: whether one node reaches another along \
          in-force edges of the named relationships (backlog 41d7b27a, the cycle guard for \
@@ -3018,6 +3025,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "act_report",
+        "The shared body of `author_report` and `narrowed_document_outcomes_conn`, private to the \
+         repo: a READ of a transaction setting, no table.",
+    ),
+    (
+        "claim_visibility.rs",
+        "narrowed_document_outcomes_conn",
+        "READ of migration 570's transaction setting, the documents the narrowing that just ran on \
+         this transaction reported; no table is read. `epigraph_engine::visibility_act::\
+         narrow_claims` is the only caller.",
+    ),
+    (
+        "claim_visibility.rs",
         "set_agent_default_conn",
         "WRITE through 209's definer `epigraph_set_agent_default_group` on a STAMPED \
          transaction: one agent's `default_group_id` / `default_private`, authority decided in the \
@@ -3123,6 +3143,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow_visibility.rs",
+        "publicize_rows_conn",
+        "WRITE through 568's definer `epigraph_publicize_workflow_rows` on a STAMPED \
+         transaction: as `share_rows_conn`, for a live admin of the rows' group, and only once \
+         every plan claim the session reads is public. The viewer is spent on the stamp.",
+    ),
+    (
+        "workflow_visibility.rs",
         "return_rows_conn",
         "WRITE through 524's definer `epigraph_return_workflow_rows` on a STAMPED transaction: \
          as `share_rows_conn`, and only for the principal's own audited share. The viewer is \
@@ -3204,6 +3231,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `oauth_clients` reads only decide whether the row is written (registration and grant); \
          the caller learns that one bit. 439's restrictive policy refuses an application \
          session.",
+    ),
+    (
+        "security_event.rs",
+        "rejected_link_restated",
+        "WRITE of one `security_events` row, attributed to the session principal as 077's \
+         `security_events_append` requires: the links a plan wrote where a reviewer had rejected \
+         the same one, on the ingest's own transaction. There is no read to filter; the links \
+         are the ones that transaction just wrote.",
     ),
     (
         "person_team_group.rs",
@@ -3656,6 +3691,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "supersede_delta.rs",
+        "moved_support",
+        "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs a supersession left on the claim it retired, keyed on edges that now target another claim, and the successor's own unwired copies of links that stayed. Read by the supersede cascade alone, on the privileged maintenance connection: a scoped viewer would make it leave other groups' support uncounted on the successor. Ids and the relationship; nothing of the supporters' content or belief.",
+    ),
+    (
+        "supersede_delta.rs",
+        "reached_from",
+        "READ of `edges`: which of the given claims the given claims lead to, so that the supersede cascade does not feed a retired claim's own evidence back to its successor. Read by that cascade alone, on the privileged maintenance connection: a scoped viewer would miss a loop through another group's claim. Ids and one boolean.",
+    ),
+    (
+        "supersede_delta.rs",
         "supersedes_edge_bbas",
         "READ of `mass_functions` joined to `edges` and `claims`: the live BBAs keyed on a `supersedes` edge (K12(b)), measured, never removed, by the supersede belief fixes' dry-run delta (supersede SPEC §11 K0), moved out of epigraph-engine's supersede_delta by backlog c6a964f8. It runs on the privileged maintenance connection; a scoped viewer would under-count.",
     ),
@@ -3705,6 +3750,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          author-name loops' check that a document never adopts a registered system agent as its \
          author. An authority record with no tenancy columns and no row security; nothing for \
          a viewer to filter.",
+    ),
+    (
+        "mass_function.rs",
+        "refuse_own_words_on_sealed_claim",
+        "WRITE path: the claim of the ONE BBA the caller is about to retract or restore, and \
+         whether it is sealed, on the act's own transaction. A row this session cannot read \
+         yields no answer here, and the act then answers it as missing. It projects no row \
+         content.",
     ),
     (
         "mass_function.rs",
@@ -4062,6 +4115,41 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "sealed_advice",
+        "WRITE path: the read of `refuse_sealed_edit_conn` above, shared with \
+         `refuse_restating_sealed_conn`: two booleans of ONE claim the act already holds.",
+    ),
+    (
+        "claim.rs",
+        "refuse_restating_sealed_conn",
+        "WRITE path: as `refuse_sealed_edit_conn`, for a claim made from the named one \
+         (`evolve_step_conn` with `revises`, an abstraction in `consolidate_act_conn`), under \
+         the row lock the act took. It projects no row content.",
+    ),
+    (
+        "claim.rs",
+        "refuse_challenge_of_unopened_conn",
+        "WRITE path: two booleans about ONE claim and the caller's own membership, on the \
+         transaction of the caller's challenge of that claim: may it still be read, and does \
+         the caller hold a key of its group. Read under the caller's row security; it projects \
+         no row content.",
+    ),
+    (
+        "claim.rs",
+        "withhold_link_words_conn",
+        "WRITE path: one boolean about the claims at the two ends of a link, on the transaction \
+         that is about to write it: is either sealed. It decides which of the caller's own \
+         properties are stored. Read under the caller's row security; it projects no row \
+         content.",
+    ),
+    (
+        "claim.rs",
+        "withhold_patched_link_words_conn",
+        "WRITE path: the ends of the ONE link the caller's patch names, read under the caller's \
+         row security for `withhold_link_words_conn` above and not returned.",
+    ),
+    (
+        "claim.rs",
         "refuse_uncommitted_claims",
         "WRITE path: under the claims' row locks, on the transaction of the act that is about to \
          supersede or consolidate them (supersede_act_conn, evolve_step_conn, \
@@ -4241,9 +4329,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "match_candidate.rs",
         "clear_words_of_sealed_conn",
-        "WRITE: clears the verifier's words from the candidates of the claims a seal covers, and \
-         returns a count. Called only by `seal_claims_conn`, bounded to the claims it sealed, in \
-         its maintenance transaction.",
+        "WRITE: clears the verifier's words from the candidates of the claims a seal covers and \
+         from the links the matcher wrote to them, and returns a count. Called only by \
+         `seal_claims_conn`, bounded to the claims it sealed, in its maintenance transaction.",
+    ),
+    (
+        "match_candidate.rs",
+        "clear_link_words_conn",
+        "WRITE: the part of `clear_words_of_sealed_conn` that covers the links, for the same \
+         claims, in the same transaction; it returns a count.",
     ),
     (
         "match_candidate.rs",
@@ -5870,6 +5964,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "READ of `security_events` and `pg_locks`: the publicize and share acts whose replay waits \
          for an open client transaction, and its server processes. Maintenance connection only, \
          like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "unfollowed_feeders_defined",
+        "READ of `pg_proc` through `to_regprocedure`: whether migration 555's function is there. \
+         No tenant table is read and no claim is named.",
     ),
     (
         "admin_cascade.rs",

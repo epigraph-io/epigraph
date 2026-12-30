@@ -141,7 +141,9 @@ sealing the other claim, which that side may not be able to read, changes
 nothing that side can read. From the record, which only readers of both claims
 see, the copied earlier answers on the sealed claim go. A resolution being
 written about one of these while the seal runs is waited for, and its words go
-too. Who decided what, and which resolution stands, stay. The trigger is on the
+too. Who decided what, and which resolution stands, stay, and of its labels the
+server's own two, `resolution` and `telemetry`: they keep the blanked text out of
+embeddings, so of recall by meaning, and out of decomposition. The trigger is on the
 ciphertext row, so no sealing path can leave it out, an older binary's included.
 Unsealing does not bring the words back; the seal preview says so. An outsider's
 own challenge keeps its text, as on the claim itself.

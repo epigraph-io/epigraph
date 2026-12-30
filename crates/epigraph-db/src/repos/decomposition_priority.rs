@@ -18,6 +18,8 @@
 //!   deliberately NOT marked, exactly as in `list_undecomposed`: they are
 //!   exclusion tests, and filtering them would make an invisible
 //!   `decomposes_to` edge stop excluding its claim — widening the result.
+//!   They count only edges in force: a claim whose decomposition was retired
+//!   waits for a new one.
 //! * Every POSITIVE selection over `edges` (a conflict edge we count, return or
 //!   join through) carries `/* {EDGE_VISIBILITY:<alias>} */`, never the claim
 //!   spelling: `edges` has two owning groups (migration 072).
@@ -158,10 +160,12 @@ impl DecompositionPriorityRepository {
                   AND NOT EXISTS (
                       SELECT 1 FROM edges d
                       WHERE d.source_id = c.id AND d.relationship = 'decomposes_to'
+                        AND (d.valid_to IS NULL OR d.valid_to > now())
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM edges d
                       WHERE d.target_id = c.id AND d.relationship = 'decomposes_to'
+                        AND (d.valid_to IS NULL OR d.valid_to > now())
                   )
                   /* {VISIBILITY:c} */
                 ORDER BY __ORDER_BY__
@@ -225,10 +229,12 @@ impl DecompositionPriorityRepository {
                   AND NOT EXISTS (
                       SELECT 1 FROM edges d
                       WHERE d.source_id = c.id AND d.relationship = 'decomposes_to'
+                        AND (d.valid_to IS NULL OR d.valid_to > now())
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM edges d
                       WHERE d.target_id = c.id AND d.relationship = 'decomposes_to'
+                        AND (d.valid_to IS NULL OR d.valid_to > now())
                   )
                   /* {VISIBILITY:c} */
                 ORDER BY k.n DESC, k.newest DESC, c.id ASC
@@ -277,10 +283,12 @@ impl DecompositionPriorityRepository {
                   AND NOT EXISTS (
                       SELECT 1 FROM edges d
                       WHERE d.source_id = c.id AND d.relationship = 'decomposes_to'
+                        AND (d.valid_to IS NULL OR d.valid_to > now())
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM edges d
                       WHERE d.target_id = c.id AND d.relationship = 'decomposes_to'
+                        AND (d.valid_to IS NULL OR d.valid_to > now())
                   )
                   /* {VISIBILITY:c} */
                 ORDER BY want.ord
@@ -540,8 +548,7 @@ impl DecompositionPriorityRepository {
     /// edge retired with `valid_to` (PATCH /api/v1/edges/:id can set it)
     /// removes that atom from the decomposition, so it is neither shown to the
     /// LLM nor accepted as a retarget destination. The undecomposed
-    /// population's `NOT EXISTS` probes deliberately keep counting retired
-    /// edges, as `list_undecomposed` does.
+    /// population's `NOT EXISTS` probes apply the same rule.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the query fails.

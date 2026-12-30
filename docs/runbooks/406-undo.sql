@@ -39,7 +39,8 @@
 --   * 406's `_sqlx_migrations` row. Delete it as well if 406 is to be
 --     re-applied by `epigraph-migrate`:
 --       DELETE FROM _sqlx_migrations WHERE version = 406;
--- ORDER: after 475's undo (it REFUSES while 475 stands).
+-- ORDER: after 570's undo (whose narrowing reads what this drops) and 475's (it REFUSES
+-- while 475 stands).
 -- AFTER IT: publicize and share move claims only, and a maintenance
 -- re-tenant may narrow any paper (the pre-406 behaviour). Idempotent.
 -- ===================================================================

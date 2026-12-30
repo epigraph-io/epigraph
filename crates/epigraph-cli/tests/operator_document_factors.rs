@@ -1249,6 +1249,99 @@ async fn a_cross_group_factor_belongs_to_the_target_and_a_run_is_reversed(pool: 
     login.drop(&pool).await;
 }
 
+/// A row of a sealed claim is retracted only with the reason `withheld`: the dry
+/// run says how many rows need it, a run with another reason retracts the rest and
+/// lists those at the first try, and a run with it retracts them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claims_factor_is_reversed_with_the_fixed_reason_only(pool: PgPool) {
+    let author = author(&pool).await;
+    let chain = [('A', '+', 'B'), ('B', '+', 'C'), ('C', '+', 'D')];
+    ingest(&author, "sealed", &chain).await;
+    strip_factors(&pool).await;
+    let login = login(&pool).await;
+    let (run, manifest) = login.apply(&login.plan(), &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    for end in ['C', 'D'] {
+        let sealed = claim(&pool, "sealed", end).await;
+        let group: Uuid = sqlx::query_scalar(
+            "UPDATE claims SET visibility = 'group' WHERE id = $1 RETURNING owner_group_id",
+        )
+        .bind(sealed)
+        .fetch_one(&pool)
+        .await
+        .expect("restrict the claim");
+        sqlx::query(
+            "INSERT INTO group_key_epochs (group_id, epoch, wrapped_key, status) \
+             VALUES ($1, 1, '\\x00', 'active') ON CONFLICT DO NOTHING",
+        )
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("key epoch");
+        change(
+            &pool,
+            "INSERT INTO claim_encryption \
+                 (claim_id, group_id, epoch, encrypted_content, privacy_tier) \
+             SELECT id, owner_group_id, 1, '\\x00', 'fully_private' FROM claims WHERE id = $1",
+            sealed,
+        )
+        .await;
+    }
+
+    let dry = ["reverse-document-factors", "--manifest", p(&manifest)];
+    let warning = "WARNING: 2 of them are on sealed claims";
+    for (reason, warned) in [("", true), ("undo", true), ("withheld", false)] {
+        let mut args = dry.to_vec();
+        args.extend(["--reason", reason]);
+        let run = login.run(Some(READ_ONLY), &args);
+        assert_eq!(run.code, 0, "{}", run.show());
+        assert_eq!(
+            run.stdout.contains(warning),
+            warned,
+            "{reason}: {}",
+            run.show()
+        );
+    }
+
+    let reverse = |reason: &str| {
+        let mut args = dry.to_vec();
+        args.extend(["--apply", "--reason", reason, "--allow-mode-skew"]);
+        args.extend(["--confirm-calibration", &CALIBRATION]);
+        login.run(None, &args)
+    };
+    let began = std::time::Instant::now();
+    let refused = reverse("undo");
+    // Tried five times, each of the two would wait three seconds.
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(5),
+        "tried again"
+    );
+    assert_eq!(refused.code, 3, "{}", refused.show());
+    assert!(
+        refused
+            .stdout
+            .contains("factors retracted: 1; already retracted: 0; never stored: 0; failed: 2")
+            && refused.stdout.matches("claim_sealed: ").count() == 2,
+        "{}",
+        refused.show()
+    );
+    let rest = reverse("withheld");
+    assert_eq!(rest.code, 0, "{}", rest.show());
+    assert!(
+        rest.stdout
+            .contains("factors retracted: 2; already retracted: 1;"),
+        "{}",
+        rest.show()
+    );
+    // Nothing is left to retract, so there is nothing to warn about.
+    let mut args = dry.to_vec();
+    args.extend(["--reason", "undo"]);
+    let after = login.run(Some(READ_ONLY), &args);
+    assert_eq!(after.code, 0, "{}", after.show());
+    assert!(!after.stdout.contains("WARNING"), "{}", after.show());
+    login.drop(&pool).await;
+}
+
 /// A manifest whose last line was cut off still reverses its run. The line is
 /// named, and a factor it may have described is looked for in the database: one
 /// that stands is reported and left. A line that is broken elsewhere is refused.

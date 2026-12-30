@@ -90,6 +90,9 @@ pub struct LineageParams {
     pub include_evidence: Option<bool>,
     /// Include reasoning traces for each claim (default: true)
     pub include_traces: Option<bool>,
+    /// Also follow retired links (`edges.valid_to` reached), each marked
+    /// `retired: true` in `edges` (default: false)
+    pub include_retired: Option<bool>,
 }
 
 // ============================================================================
@@ -184,6 +187,10 @@ pub struct LineageEdge {
     pub target_id: Uuid,
     /// Relationship type (e.g., "supports", "derives_from", "refines")
     pub relationship: String,
+    /// No edge in force gives this link; only with `include_retired`, and
+    /// absent on a live link
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 // ============================================================================
@@ -225,6 +232,7 @@ pub struct TraceNode {
 /// - `direction` - Direction of traversal: "ancestors", "descendants", or "both" (default: "ancestors")
 /// - `include_evidence` - Include evidence items (default: true)
 /// - `include_traces` - Include reasoning traces (default: true)
+/// - `include_retired` - Also follow retired links, marked (default: false)
 ///
 /// # Responses
 /// - 200: LineageResponse with nodes and edges
@@ -290,6 +298,7 @@ pub async fn get_lineage(
     let direction = params.direction.unwrap_or_default();
     let include_evidence = params.include_evidence.unwrap_or(true);
     let include_traces = params.include_traces.unwrap_or(true);
+    let include_retired = params.include_retired.unwrap_or(false);
 
     // THE ERROR SHAPE IS PART OF THE TEMPLATE (see `routes/conflicts.rs::classify_conflict`).
     // `read_as`'s refusal reason is a paragraph of internal design prose aimed
@@ -340,6 +349,7 @@ pub async fn get_lineage(
                 max_nodes as usize,
                 include_evidence,
                 include_traces,
+                include_retired,
             )
             .await?
         }
@@ -353,6 +363,7 @@ pub async fn get_lineage(
                 max_nodes as usize,
                 include_evidence,
                 include_traces,
+                include_retired,
             )
             .await?
         }
@@ -369,6 +380,7 @@ pub async fn get_lineage(
                 max_nodes as usize,
                 include_evidence,
                 include_traces,
+                include_retired,
             )
             .await?;
             // ONE budget for the merged response. The ancestor walk served at
@@ -389,6 +401,7 @@ pub async fn get_lineage(
                 descendant_budget,
                 include_evidence,
                 include_traces,
+                include_retired,
             )
             .await?;
 
@@ -411,9 +424,21 @@ pub async fn get_lineage(
                 .iter()
                 .map(|e| (e.source_id, e.target_id))
                 .collect();
+            // The two walks follow different relationships, so one link can be
+            // retired in the first and in force in the second: it is in force.
+            let live_below: HashSet<_> = descendants
+                .edges
+                .iter()
+                .filter(|e| !e.retired)
+                .map(|e| (e.source_id, e.target_id))
+                .collect();
             let merged_edges: Vec<_> = ancestors
                 .edges
                 .into_iter()
+                .map(|mut e| {
+                    e.retired &= !live_below.contains(&(e.source_id, e.target_id));
+                    e
+                })
                 .chain(
                     descendants
                         .edges
@@ -520,14 +545,16 @@ async fn get_ancestor_lineage(
     max_nodes: usize,
     include_evidence: bool,
     include_traces: bool,
+    include_retired: bool,
 ) -> Result<WalkOut, ApiError> {
     // Use LineageRepository for ancestor traversal
-    let lineage_result = LineageRepository::get_lineage_conn(
+    let lineage_result = LineageRepository::get_lineage_marked_conn(
         &mut *conn,
         viewer,
         claim_id,
         Some(max_depth),
         Some(max_nodes),
+        include_retired,
     )
     .await?;
 
@@ -623,6 +650,7 @@ async fn get_ancestor_lineage(
                 source_id: *parent_id,
                 target_id: *id,
                 relationship: "supports".to_string(),
+                retired: lineage_result.retired_links.contains(&(*id, *parent_id)),
             });
         }
     }
@@ -656,14 +684,16 @@ async fn get_descendant_lineage(
     max_nodes: usize,
     include_evidence: bool,
     include_traces: bool,
+    include_retired: bool,
 ) -> Result<WalkOut, ApiError> {
     // Use LineageRepository for descendant traversal
-    let lineage_result = LineageRepository::get_descendants_conn(
+    let lineage_result = LineageRepository::get_descendants_marked_conn(
         &mut *conn,
         viewer,
         claim_id,
         Some(max_depth),
         Some(max_nodes),
+        include_retired,
     )
     .await?;
 
@@ -759,6 +789,7 @@ async fn get_descendant_lineage(
                 source_id: *parent_id,
                 target_id: *id,
                 relationship: "supports".to_string(),
+                retired: lineage_result.retired_links.contains(&(*id, *parent_id)),
             });
         }
     }
@@ -909,9 +940,11 @@ mod tests {
             source_id,
             target_id,
             relationship: "supports".to_string(),
+            retired: false,
         };
 
         let json = serde_json::to_string(&edge).unwrap();
+        assert!(!json.contains("retired"), "absent on a live link: {json}");
         assert!(json.contains("source_id"));
         assert!(json.contains("target_id"));
         assert!(json.contains("relationship"));

@@ -1211,6 +1211,78 @@ async fn share_a_workflow_over_http_and_take_it_back(pool: PgPool) {
     assert_eq!(tenancy(&pool, step).await, ("group".to_string(), home));
 }
 
+/// The REST twin of the MCP workflow publish (migration 568): the claims alone
+/// leave the row in its group; `workflow_ids` publishes it, and may come alone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publish_a_workflow_over_http_only_by_naming_it(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-pub-alice").await;
+    let step = private_claim(&pool, alice, home, "http published step").await;
+    let wf: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, owner_group_id, \
+                                visibility, metadata) \
+         VALUES (gen_random_uuid(), 'http-published-plan', 0, 'goal', $1, 'group', \
+                 jsonb_build_object('epigraph_submitted_by', $2::text)) RETURNING id",
+    )
+    .bind(home)
+    .bind(alice)
+    .fetch_one(&pool)
+    .await
+    .expect("workflow");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes')",
+    )
+    .bind(wf)
+    .bind(step)
+    .execute(&pool)
+    .await
+    .expect("executes edge");
+    let visibility = || async {
+        sqlx::query_scalar::<_, String>("SELECT visibility::text FROM workflows WHERE id = $1")
+            .bind(wf)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+    };
+    let path = "/api/v1/claims/publicize";
+    let post = |body: serde_json::Value| send(addr, reqwest::Method::POST, path, alice, body);
+
+    let many: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
+    let (status, body) = post(json!({"workflow_ids": many, "reason": "too many"})).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("at most 500 workflow ids"),
+        "{body}"
+    );
+
+    let (status, body) =
+        post(json!({"workflow_ids": [wf], "dry_run": false, "reason": "too early"})).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains(&step.to_string()), "{body}");
+    let (status, body) =
+        post(json!({"claim_ids": [step], "dry_run": false, "reason": "the claims"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["workflows"][0]["outcome"], "refused_not_named",
+        "{body}"
+    );
+    assert_eq!(visibility().await, "group");
+
+    let (status, body) = post(json!({"workflow_ids": [wf], "reason": "look first"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["plan"]["effects"]["workflows"][0]["outcome"], "publicized",
+        "{body}"
+    );
+    assert_eq!(visibility().await, "group", "a dry run moves nothing");
+    let (status, body) =
+        post(json!({"workflow_ids": [wf], "dry_run": false, "reason": "the workflow"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workflows"][0]["outcome"], "publicized", "{body}");
+    assert_eq!(visibility().await, "public");
+}
+
 /// A share that met a claim joined to it while it ran, and held by another
 /// change, is a 409 with the code and the words of a lost lock conflict, the
 /// preview too; nothing moved, and the retry goes through.

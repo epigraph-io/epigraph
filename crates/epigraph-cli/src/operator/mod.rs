@@ -588,6 +588,22 @@ impl BeliefsLeft {
     }
 }
 
+/// Say, once per command, that the database has no migration 555: the acts then do
+/// not derive anew what other acts have yet to follow up.
+async fn say_without_555(
+    conn: &mut PgConnection,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    if !epigraph_db::repos::admin_cascade::unfollowed_feeders_defined(&mut *conn).await? {
+        writeln!(
+            out,
+            "NOTE\twithout-555\tmigration 555 is not applied: a link from a claim that another \
+             act has yet to follow up is not derived anew here, but when that act is followed up"
+        )?;
+    }
+    Ok(())
+}
+
 /// Refold what a batch of `restrict-claims`, `regroup-claims` or their reversal
 /// left to refold (`epigraph_engine::admin_cascade::follow_operator_move`). Call
 /// it once the batch has committed. A `BELIEFS` line follows each part. What cannot

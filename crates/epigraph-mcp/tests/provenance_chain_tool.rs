@@ -99,6 +99,7 @@ async fn tool_returns_mixed_direction_chain_in_topological_order(pool: PgPool) {
             claim_id: root.to_string(),
             max_depth: Some(4),
             relationships: None,
+            include_retired: None,
         },
     )
     .await
@@ -158,6 +159,7 @@ async fn relationships_filter_narrows_the_walk(pool: PgPool) {
             claim_id: root.to_string(),
             max_depth: Some(4),
             relationships: Some(vec!["supports".to_string()]),
+            include_retired: None,
         },
     )
     .await
@@ -198,6 +200,7 @@ async fn invalid_uuid_is_rejected(pool: PgPool) {
             claim_id: "not-a-uuid".to_string(),
             max_depth: None,
             relationships: None,
+            include_retired: None,
         },
     )
     .await
@@ -239,6 +242,7 @@ fn provenance(
         shape: shape.map(str::to_string),
         max_depth: None,
         relationships: rels,
+        include_retired: None,
         max_nodes: None,
         max_content_chars: None,
         max_output_chars: None,
@@ -250,6 +254,7 @@ fn chain_params(claim_id: Uuid, rels: Option<Vec<String>>) -> GetProvenanceChain
         claim_id: claim_id.to_string(),
         max_depth: None,
         relationships: rels,
+        include_retired: None,
     }
 }
 
@@ -579,6 +584,76 @@ async fn the_served_alias_refuses_from_2027_01_31_before_resolving_the_caller(po
             data["replacement"],
             json!("get_provenance shape=chain"),
             "{err:?}"
+        );
+    }
+}
+
+/// Both shapes leave out a retired link and what lies past it, and
+/// `include_retired` returns them marked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_link_is_served_only_on_request_and_marked(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let root = seed_claim(&pool, agent, "retired: conclusion").await;
+    let live = seed_claim(&pool, agent, "retired: live support").await;
+    let past = seed_claim(&pool, agent, "retired: withdrawn support").await;
+    seed_edge(&pool, live, root, "supports").await;
+    seed_edge(&pool, past, root, "supports").await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 second' WHERE source_id = $1")
+        .bind(past)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    let server = build_test_server(pool);
+    for include in [None, Some(false), Some(true)] {
+        let ask = |shape: Option<&str>| GetProvenanceParams {
+            include_retired: include,
+            ..provenance(root, shape, None)
+        };
+        let shown = include == Some(true);
+        let chain = json_of(
+            &get_provenance(&server, &viewer, ask(Some("chain")))
+                .await
+                .expect("chain"),
+        );
+        let mut edges: Vec<(String, Option<bool>)> = chain["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .map(|e| {
+                (
+                    e["source"].as_str().unwrap().to_string(),
+                    e.get("retired").map(|r| r.as_bool().unwrap()),
+                )
+            })
+            .collect();
+        edges.sort();
+        let mut want = vec![(live.to_string(), None)];
+        if shown {
+            want.push((past.to_string(), Some(true)));
+        }
+        want.sort();
+        assert_eq!(edges, want, "{include:?}");
+
+        let bundle = json_of(
+            &get_provenance(&server, &viewer, ask(None))
+                .await
+                .expect("bundle"),
+        );
+        let entity = bundle["entities"]
+            .as_array()
+            .expect("entities")
+            .iter()
+            .find(|e| e["@id"] == json!(format!("claim:{root}")))
+            .expect("the target");
+        assert_eq!(
+            entity["parent_ids"].as_array().unwrap().len(),
+            if shown { 2 } else { 1 }
+        );
+        assert_eq!(
+            entity.get("retired_parent_ids"),
+            shown.then_some(&json!([format!("claim:{past}")])),
+            "{include:?}"
         );
     }
 }

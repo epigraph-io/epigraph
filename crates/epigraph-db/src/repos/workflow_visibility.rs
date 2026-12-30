@@ -21,6 +21,16 @@ use crate::repos::claim_visibility::{map_vis_error, refusal_text};
 use crate::repos::workflow::WorkflowRepository;
 use crate::visibility::Viewer;
 
+/// An outcome report that moved with its workflow, filed by someone other than
+/// the caller.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReportByAnother {
+    /// The report.
+    pub report_id: Uuid,
+    /// The agent or person who filed it; `null` when the report names nobody.
+    pub reporter_id: Option<Uuid>,
+}
+
 /// What a share, or its undo, did with one generation of a workflow.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowRowOutcome {
@@ -32,20 +42,30 @@ pub struct WorkflowRowOutcome {
     /// Its generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<i32>,
-    /// `shared` / `returned`: the row moved. `already_there`: it needed no
-    /// move (public, or already in the group). `refused_*`: it stayed, and
+    /// `shared` / `returned` / `publicized`: the row moved. `already_there`: it
+    /// needed no move (public, or already in the group). `refused_*`: it stayed, and
     /// [`Self::detail`] says why.
     pub outcome: String,
     /// The reason in words, for a row that stayed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<&'static str>,
     /// For `refused_plan_behind`: the plan claims that are still in another
-    /// group, among those the caller reads.
+    /// group, and for `refused_plan_private` those that are not public; among
+    /// those the caller reads.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub claims_behind: Vec<Uuid>,
     /// Execution records and outcome reports that moved with the row (240,
     /// 363). One its reporter owns stays the reporter's and is not counted.
     pub records_moved: i64,
+    /// How many of them are outcome reports filed by someone other than the
+    /// caller, or by nobody named, as far as the caller reads. An execution
+    /// record keeps no author, so none is counted here.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reports_by_others: i64,
+    /// The first of those reports, at most [`MAX_REPORTS_NAMED`] of each
+    /// generation, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reports_by_others_named: Vec<ReportByAnother>,
     /// For `refused_records_since`: how many execution records and outcome
     /// reports the workflow has that its share did not list.
     #[serde(skip_serializing_if = "is_zero")]
@@ -59,6 +79,9 @@ pub struct WorkflowRowOutcome {
     #[serde(skip)]
     pub parts_unread: bool,
 }
+
+/// The most reports of one generation [`WorkflowRowOutcome`] names.
+pub const MAX_REPORTS_NAMED: i64 = 100;
 
 /// Whether an act that moved workflows left parts of them out because the
 /// caller may not read them: yes or no, never how many or which. `None` when
@@ -76,10 +99,16 @@ fn is_zero(n: &i64) -> bool {
 }
 
 impl WorkflowRowOutcome {
-    /// Whether the row changed group.
+    /// Whether the row changed group, or became public.
     #[must_use]
     pub fn moved(&self) -> bool {
-        matches!(self.outcome.as_str(), "shared" | "returned")
+        matches!(self.outcome.as_str(), "shared" | "returned") || self.publicized()
+    }
+
+    /// Whether the row became public.
+    #[must_use]
+    pub fn publicized(&self) -> bool {
+        self.outcome == "publicized"
     }
 
     /// Whether the row is where the act wanted it.
@@ -126,6 +155,8 @@ fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
                     outcome,
                     claims_behind,
                     records_moved,
+                    reports_by_others: 0,
+                    reports_by_others_named: Vec::new(),
                     records_since,
                     records_since_ids,
                     parts_unread,
@@ -193,6 +224,23 @@ fn workflow_refusal_text(outcome: &str) -> &'static str {
              was not one. If your own share moved it, name it in workflow_ids on your own \
              sign-in; otherwise an operator moves it"
         }
+        "refused_plan_private" => {
+            "part of its plan is not public (claims_behind), and a workflow is published only \
+             with its whole plan; publish those claims in the same call"
+        }
+        "refused_row_not_admin" => {
+            "only a live admin of the group that owns the workflow may publish it"
+        }
+        "refused_not_named" => {
+            "the workflow's own row (its name and goal), its run records and its outcome \
+             reports are not published with its claims; to publish them too, name it in \
+             workflow_ids"
+        }
+        "refused_stays_public" => {
+            "the workflow stays public, though plan claims of it were taken back: everyone still \
+             reads its own row (its name and goal), its run records and its outcome reports; \
+             narrow_claims does not take a public workflow back, an operator does"
+        }
         "refused_no_home" => "you have no home group to take the workflow back into",
         _ => refusal_text(outcome),
     }
@@ -219,6 +267,7 @@ pub fn workflow_refusal(act: &str, rows: &[WorkflowRowOutcome]) -> Option<DbErro
             "refused_not_private"
                 | "refused_sealed_edge"
                 | "refused_plan_behind"
+                | "refused_plan_private"
                 | "refused_generation_behind"
                 | "refused_no_home"
         )
@@ -573,6 +622,138 @@ impl WorkflowRepository {
         .await
         .map_err(map_vis_error)?;
         Ok(outcomes(rows))
+    }
+
+    /// Make the rows of the lineages of `workflow_ids` public, each lineage
+    /// only once its whole plan is (`epigraph_publicize_workflow_rows`). One
+    /// outcome per generation the caller reads. Call it after the claims were
+    /// published, on their transaction.
+    ///
+    /// # Errors
+    /// As [`Self::share_rows_conn`].
+    pub async fn publicize_rows_conn(
+        conn: &mut PgConnection,
+        workflow_ids: &[Uuid],
+        reason: &str,
+    ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
+        let rows = sqlx::query_as::<_, Row>(
+            "SELECT workflow_id, canonical_name, generation, outcome, claims_behind, \
+                    records_moved, 0::bigint, ARRAY[]::uuid[], parts_unread \
+               FROM public.epigraph_publicize_workflow_rows($1, $2)",
+        )
+        .bind(workflow_ids)
+        .bind(reason)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_vis_error)?;
+        Ok(outcomes(rows))
+    }
+
+    /// The rows among `workflow_ids` that are not public, as outcomes that say
+    /// a publicize which did not name them left them (`refused_not_named`).
+    /// Only rows the caller reads. It moves nothing.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn rows_not_public(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_ids: &[Uuid],
+    ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
+        let sql = viewer.splice(
+            "SELECT w.id, w.canonical_name::text, w.generation::integer, \
+                    'refused_not_named'::text, ARRAY[]::uuid[], 0::bigint, 0::bigint, \
+                    ARRAY[]::uuid[], false \
+               FROM workflows w \
+              WHERE w.id = ANY($1) AND w.visibility = 'group' /* {VISIBILITY:w} */ \
+              ORDER BY 2, 3, 1",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql).bind(workflow_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(outcomes(q.fetch_all(&mut *conn).await?))
+    }
+
+    /// The rows among `workflow_ids` that are public, as outcomes that say a
+    /// take-back of their plan claims left them so (`refused_stays_public`).
+    /// Only rows the caller reads. It moves nothing.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn rows_still_public(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_ids: &[Uuid],
+    ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
+        let sql = viewer.splice(
+            "SELECT w.id, w.canonical_name::text, w.generation::integer, \
+                    'refused_stays_public'::text, ARRAY[]::uuid[], 0::bigint, 0::bigint, \
+                    ARRAY[]::uuid[], false \
+               FROM workflows w \
+              WHERE w.id = ANY($1) AND w.visibility = 'public' /* {VISIBILITY:w} */ \
+              ORDER BY 2, 3, 1",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql).bind(workflow_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(outcomes(q.fetch_all(&mut *conn).await?))
+    }
+
+    /// Fill in, on the rows of `rows` that moved, the outcome reports of
+    /// others that moved with them
+    /// ([`WorkflowRowOutcome::reports_by_others`]). Call it after the move, on
+    /// its transaction: it reads where the reports are now.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn name_reports_by_others(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        rows: &mut [WorkflowRowOutcome],
+    ) -> Result<(), DbError> {
+        let moved: Vec<Uuid> = rows
+            .iter()
+            .filter(|r| r.moved() && r.records_moved > 0)
+            .map(|r| r.workflow_id)
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let sql = viewer.splice(
+            "SELECT x.workflow_id, x.id, x.reporter_id, x.of_them \
+               FROM (SELECT r.workflow_id, r.id, r.reporter_id, \
+                            count(*) OVER (PARTITION BY r.workflow_id) AS of_them, \
+                            row_number() OVER (PARTITION BY r.workflow_id \
+                                               ORDER BY r.created_at, r.id) AS nth \
+                       FROM workflow_outcome_reports r \
+                      WHERE r.workflow_id = ANY($1) AND NOT r.reporter_owned \
+                        AND ($2::uuid IS NULL OR r.reporter_id IS DISTINCT FROM $2) \
+                            /* {VISIBILITY:r} */) x \
+              WHERE x.nth <= $3 \
+              ORDER BY x.workflow_id, x.nth",
+            4,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, i64)>(&sql)
+            .bind(&moved)
+            .bind(viewer.principal())
+            .bind(MAX_REPORTS_NAMED);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        for (workflow_id, report_id, reporter_id, of_them) in q.fetch_all(&mut *conn).await? {
+            if let Some(row) = rows.iter_mut().find(|r| r.workflow_id == workflow_id) {
+                row.reports_by_others = of_them;
+                row.reports_by_others_named.push(ReportByAnother {
+                    report_id,
+                    reporter_id,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Take back the caller's own [`Self::share_rows_conn`]: the rows go home

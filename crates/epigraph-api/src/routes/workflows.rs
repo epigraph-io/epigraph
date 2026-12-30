@@ -789,8 +789,10 @@ pub async fn store_workflow(
 /// Say in a workflow write's answer where what it created landed
 /// (`visibility`, `owner_group_id`, in the `tenancy` parameter's words) and,
 /// when nothing was declared and it fell back to private, why
-/// (`visibility_note`). Nothing is added when nothing was created. The MCP
-/// twins return the same three fields.
+/// (`visibility_note`). Nothing is added when nothing was created. Then the
+/// links it wrote where a reviewer had rejected the same one
+/// (`restores_rejected_links`), when there are any. The MCP twins return the
+/// same fields.
 #[cfg(feature = "db")]
 fn report_workflow_tenancy(
     body: &mut serde_json::Value,
@@ -802,6 +804,9 @@ fn report_workflow_tenancy(
     }
     if let Some(note) = &result.visibility_note {
         body["visibility_note"] = note.as_str().into();
+    }
+    if !result.restored_links.is_empty() {
+        body["restores_rejected_links"] = serde_json::json!(result.restored_links);
     }
 }
 
@@ -2337,7 +2342,8 @@ pub struct EvolveStepResponse {
 /// parent that does not exist or that the caller cannot see; 409 for
 /// `supersedes` on a parent that is no longer current, is sealed (`SEAL01`),
 /// waits for review or was rejected in review
-/// (`revises` may still branch from any of them), and for a call that gave way to
+/// (`revises` may still branch from any of them but a sealed one, which it
+/// refuses with `claim_sealed`), and for a call that gave way to
 /// another change of the same steps (the text says to retry); 403 for a
 /// `supersedes` whose retire of the parent changed no row.
 #[cfg(feature = "db")]
@@ -2479,7 +2485,7 @@ pub async fn evolve_step(
         e @ (epigraph_db::DbError::InvalidData { .. } | epigraph_db::DbError::Conflict { .. }) => {
             ApiError::from(e)
         }
-        // `supersedes` on a sealed step (SEAL01): a 409 with its reason.
+        // A sealed step (SEAL01, `claim_sealed`): a 409 with its reason.
         e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
         // A `supersedes` parent whose retire changed no row (backlog
         // d34f5096): a denial, 403 as `From<DbError>` maps it, not a server

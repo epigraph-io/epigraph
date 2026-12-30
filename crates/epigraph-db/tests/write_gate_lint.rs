@@ -305,6 +305,12 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
     // are listed so the argument is re-read whenever the set changes, not
     // because a marker is missing.
     (
+        "match_candidate.rs::clear_link_words_conn",
+        "privatization apply: the seal's own statement, called by `clear_words_of_sealed_conn` \
+         inside `seal_claims_conn` on the maintenance transaction. A link of a sealed claim may \
+         belong to another group, and a write gate would leave the matcher's words on it",
+    ),
+    (
         "privatization.rs::remeet_conn",
         "privatization apply",
     ),

@@ -166,6 +166,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::regenerate_superseded_edge_factors_conn",
             "failed",
+            "keep_belief_step_pending",
             "record_belief",
         ],
     ),
@@ -467,6 +468,40 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "cascade_after_supersede",
         &["supersede_delta::retired_source_edge_bbas"],
     ),
+    // maintenance: the support a supersession moved, read, then deleted from
+    // the retired claim before it is wired onto the successor.
+    (
+        "retraction_cascade.rs",
+        "move_support",
+        &["is_compound_target", "supersede_delta::moved_support"],
+    ),
+    (
+        "retraction_cascade.rs",
+        "move_round",
+        &[
+            "EdgeRepository::lock_targets_in_force",
+            "supersede_delta::reached_from",
+        ],
+    ),
+    (
+        "retraction_cascade.rs",
+        "move_one",
+        &["MassFunctionRepository::delete_for_edge"],
+    ),
+    // maintenance: a trial fold, always rolled back.
+    (
+        "retraction_cascade.rs",
+        "interval_without",
+        &[
+            "MassFunctionRepository::delete_for_edge",
+            "claim_holds_belief_cache",
+        ],
+    ),
+    (
+        "retraction_cascade.rs",
+        "rederive_outgoing",
+        &["is_compound_target"],
+    ),
     // write: the cascade's invalidations and repairs.
     (
         "retraction_cascade.rs",
@@ -761,6 +796,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::return_rows_conn",
             "lock_plans",
             "ClaimRepository::narrowed_author_outcomes_conn",
+            "ClaimRepository::narrowed_document_outcomes_conn",
         ],
     ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
@@ -833,6 +869,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claims_taken",
             "lock_plans",
         ],
+    ),
+    // write: 568's definer, which decides on the session's principal and answers
+    // about rows the session reads. The rows it left, and the reports it names,
+    // are read through the viewer.
+    (
+        "visibility_act.rs",
+        "publicize_rows",
+        &["WorkflowRepository::publicize_rows_conn"],
+    ),
+    // session: the rows' lock, taken before a claim's. It answers nothing.
+    (
+        "visibility_act.rs",
+        "publicize_with_workflows",
+        &["lock_plans"],
     ),
     // session: the locks of a share that names a workflow, taken before its plan
     // is read. They return nothing to the caller.

@@ -20,6 +20,9 @@
 //! Direction is therefore a property OF THE RELATIONSHIP, not a caller
 //! parameter — exposing it as a knob would only let callers ask for
 //! incoherent walks.
+//!
+//! A retired link (`edges.valid_to` reached) is not followed, unless the caller
+//! asks for retired links; those edges are then marked.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -61,6 +64,10 @@ pub struct ProvenanceEdge {
     pub source: Uuid,
     pub target: Uuid,
     pub relationship: String,
+    /// The edge is retired (`valid_to` reached), and no other edge of the same
+    /// source, target and relationship is in force. Only a walk that was asked
+    /// to include retired links returns such an edge.
+    pub retired: bool,
 }
 
 /// Result of a provenance-chain traversal.
@@ -128,6 +135,24 @@ impl ProvenanceChainRepository {
         max_depth: u8,
         relationships: Option<&[String]>,
     ) -> Result<ProvenanceChain, DbError> {
+        Self::chain_marked_conn(conn, viewer, claim_id, max_depth, relationships, false).await
+    }
+
+    /// [`Self::chain_conn`], with `include_retired` to follow retired links as
+    /// well, each marked by [`ProvenanceEdge::retired`].
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the traversal or hydration query
+    /// fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn chain_marked_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        max_depth: u8,
+        relationships: Option<&[String]>,
+        include_retired: bool,
+    ) -> Result<ProvenanceChain, DbError> {
         let depth = i32::from(max_depth.clamp(1, 8));
 
         let (incoming, outgoing) = match relationships {
@@ -188,7 +213,8 @@ impl ProvenanceChainRepository {
                        false AS is_cycle,
                        NULL::uuid AS e_source,
                        NULL::uuid AS e_target,
-                       NULL::varchar AS e_rel
+                       NULL::varchar AS e_rel,
+                       false AS e_retired
                 UNION ALL
                 SELECT nxt.id,
                        c.depth + 1,
@@ -196,7 +222,8 @@ impl ProvenanceChainRepository {
                        nxt.id = ANY(c.path),
                        e.source_id,
                        e.target_id,
-                       e.relationship
+                       e.relationship,
+                       COALESCE(e.valid_to <= now(), false)
                 FROM chain c
                 JOIN edges e
                   ON e.source_type = 'claim'
@@ -208,6 +235,7 @@ impl ProvenanceChainRepository {
                                 THEN e.source_id ELSE e.target_id END AS id
                 ) nxt
                 WHERE c.depth < $4 AND NOT c.is_cycle
+                  AND ($7::bool OR e.valid_to IS NULL OR e.valid_to > now())
                   AND ($5::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($6::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -220,7 +248,8 @@ impl ProvenanceChainRepository {
                   )
             )
             SELECT node AS "node!", depth AS "depth!", is_cycle AS "is_cycle!",
-                   path AS "path!", e_source, e_target, e_rel
+                   path AS "path!", e_source, e_target, e_rel,
+                   e_retired AS "e_retired!"
             FROM chain
             LIMIT 20000
             "#,
@@ -230,13 +259,16 @@ impl ProvenanceChainRepository {
             depth,
             viewer.bypass_bind(),
             viewer.group_bind().unwrap_or(&[]),
+            include_retired,
         )
         .fetch_all(&mut *conn)
         .await?;
 
         // Fewest-hops depth per node, the stored edge set, and any cycles.
         let mut min_depth: HashMap<Uuid, i32> = HashMap::new();
-        let mut edges: HashSet<ProvenanceEdge> = HashSet::new();
+        // Whether every stored edge of one (source, target, relationship) is
+        // retired: one in force makes the link live.
+        let mut links: HashMap<(Uuid, Uuid, String), bool> = HashMap::new();
         let mut cycles: Vec<Vec<Uuid>> = Vec::new();
 
         for r in &rows {
@@ -249,13 +281,21 @@ impl ProvenanceChainRepository {
                 .and_modify(|d| *d = (*d).min(r.depth))
                 .or_insert(r.depth);
             if let (Some(s), Some(t), Some(rel)) = (r.e_source, r.e_target, r.e_rel.as_ref()) {
-                edges.insert(ProvenanceEdge {
-                    source: s,
-                    target: t,
-                    relationship: rel.clone(),
-                });
+                links
+                    .entry((s, t, rel.clone()))
+                    .and_modify(|retired| *retired &= r.e_retired)
+                    .or_insert(r.e_retired);
             }
         }
+        let mut edges: HashSet<ProvenanceEdge> = links
+            .into_iter()
+            .map(|((source, target, relationship), retired)| ProvenanceEdge {
+                source,
+                target,
+                relationship,
+                retired,
+            })
+            .collect();
 
         // Node cap. Keep the shallowest nodes: they are the ones closest to the
         // conclusion the caller actually asked about.

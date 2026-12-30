@@ -605,7 +605,7 @@ impl BehavioralExecutionRepository {
     /// supplied embedding, aggregating across workflow lineages.
     ///
     /// Unlike `behavioral_affinity` which groups by individual `workflow_id`,
-    /// this method walks `variant_of` / `supersedes` edges to find each
+    /// this method walks the `variant_of` / `supersedes` edges in force to find each
     /// execution's lineage root and groups by root. The walk is computed once
     /// per workflow and stops at a cycle. This means a workflow variant inherits goal
     /// affinity from its parent/ancestors (but NOT success rate — that's
@@ -665,7 +665,8 @@ impl BehavioralExecutionRepository {
                 JOIN edges e ON e.source_id = l.root_id
                     AND e.relationship IN ('variant_of', 'supersedes')
                     AND e.source_type = 'claim' AND e.target_type = 'claim'
-                WHERE NOT e.target_id = ANY(l.path) /* {EDGE_VISIBILITY:e} */
+                WHERE NOT e.target_id = ANY(l.path)
+                  AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
             ),
             -- The true root per workflow: the ancestor with no outgoing variant_of or supersedes
             roots AS (
@@ -676,6 +677,7 @@ impl BehavioralExecutionRepository {
                     WHERE e.source_id = l.root_id
                       AND e.relationship IN ('variant_of', 'supersedes')
                       AND e.source_type = 'claim' AND e.target_type = 'claim'
+                      AND (e.valid_to IS NULL OR e.valid_to > now())
                       /* {EDGE_VISIBILITY:e} */
                 )
             ),

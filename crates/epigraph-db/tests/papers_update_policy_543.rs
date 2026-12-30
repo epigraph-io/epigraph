@@ -438,7 +438,8 @@ async fn a_public_import_of_a_document_another_team_holds_privately(pool: PgPool
 
 /// Every function of the migrated catalog whose body writes `papers`. With the
 /// two Rust registers this is the whole list of writers; each of these runs as
-/// the maintenance role, whose arm the policy keeps. A new one fails here.
+/// the maintenance role, whose arm the policy keeps: as a definer, or, for
+/// 570's step, inside one (`epigraph_narrow_claims`). A new one fails here.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_sql_functions_that_write_papers(pool: PgPool) {
     let found: Vec<(String, bool, String)> = sqlx::query_as(
@@ -454,14 +455,15 @@ async fn the_sql_functions_that_write_papers(pool: PgPool) {
     .expect("catalog");
     let maintenance = "epigraph_maintenance";
     let expected: Vec<(String, bool, String)> = [
-        "epigraph_correct_paper_doi",
-        "epigraph_correct_paper_metadata",
-        "epigraph_revert_paper_merge",
-        "epigraph_set_paper_licence",
-        "epigraph_widen_act_papers",
+        ("epigraph_correct_paper_doi", true),
+        ("epigraph_correct_paper_metadata", true),
+        ("epigraph_narrow_act_papers", false),
+        ("epigraph_revert_paper_merge", true),
+        ("epigraph_set_paper_licence", true),
+        ("epigraph_widen_act_papers", true),
     ]
     .into_iter()
-    .map(|f| (f.to_string(), true, maintenance.to_string()))
+    .map(|(f, definer)| (f.to_string(), definer, maintenance.to_string()))
     .collect();
     assert_eq!(found, expected);
 }

@@ -26,6 +26,7 @@ use crate::errors::{
 use crate::server::EpiGraphMcpFull;
 use crate::tools::link_epistemic::{
     check_link_request, record_link_edge, screen_compound_target, upsert_link_edge,
+    withhold_link_words,
 };
 use crate::types::{
     DecideCandidatesParams, LinkEpistemicParams, ListCandidatesParams, SubmitClaimParams,
@@ -188,7 +189,7 @@ pub async fn stage_candidate_edge(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     const TOOL: &str = "stage_candidate_edge";
-    let link = check_link_request(
+    let mut link = check_link_request(
         &params.source_claim_id,
         &params.target_claim_id,
         &params.relationship,
@@ -218,6 +219,7 @@ pub async fn stage_candidate_edge(
     let partial_contradiction_risk =
         screen_compound_target(server, &mut tx, &link, &target_content, TOOL, actor_id).await?;
 
+    let withheld = withhold_link_words(&mut tx, &mut link).await?;
     let edge_key = server.edge_signing_key().await?;
     CandidateStateRepository::arm_candidate_writes(&mut tx)
         .await
@@ -251,6 +253,9 @@ pub async fn stage_candidate_edge(
     });
     if let Some(risk) = &partial_contradiction_risk {
         out["partial_contradiction_risk"] = serde_json::to_value(risk).map_err(internal_error)?;
+    }
+    if let Some(notice) = withheld {
+        out[epigraph_db::PROPERTIES_WITHHELD_KEY] = notice.into();
     }
     success_json(&out)
 }

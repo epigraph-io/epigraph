@@ -651,6 +651,212 @@ async fn a_publicize_selection_stops_at_a_claim_the_caller_does_not_administer(p
     assert_eq!(audited_ids(&rows[0].1), set(&[r, a]), "{rows:?}");
 }
 
+/// The preview of a publicize names each experiment that becomes public with
+/// its hypothesis, with how many results and whether a protocol goes with it,
+/// and asks the caller to read a protocol first. An experiment of a claim that
+/// does not move, and a share, are not such a case.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_preview_names_the_experiments_that_go_with_it(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "protocol-team").await;
+    let (eve, home) = fixture::seed_human_operator(&pool, "sel-protocols").await;
+    add_member(&pool, t, eve, "admin").await;
+    let experiment = |hypothesis: Uuid, protocol: Option<&'static str>, source: bool| {
+        let pool = pool.clone();
+        async move {
+            epigraph_db::ExperimentRepository::create(
+                &pool,
+                hypothesis,
+                eve,
+                None,
+                protocol,
+                source.then(|| serde_json::json!({"steps": 1})).as_ref(),
+            )
+            .await
+            .expect("experiment")
+        }
+    };
+    let hypothesis = claim(&pool, eve, t, "group", "the hypothesis").await;
+    let stays = claim(&pool, eve, t, "group", "another hypothesis").await;
+    let public = claim(&pool, eve, t, "public", "a public hypothesis").await;
+    let text = experiment(hypothesis, Some("restates a private claim"), false).await;
+    let source = experiment(hypothesis, None, true).await;
+    let results_only = experiment(hypothesis, None, false).await;
+    let empty = experiment(hypothesis, Some(""), false).await;
+    experiment(stays, Some("stays"), false).await;
+    experiment(public, Some("public already"), false).await;
+    for of in [text, results_only, results_only] {
+        sqlx::query(
+            "INSERT INTO experiment_results \
+                    (experiment_id, data_source, raw_measurements, measurement_count) \
+             VALUES ($1, 'instrument', '[{\"v\": 1}]'::jsonb, 1)",
+        )
+        .bind(of)
+        .execute(&pool)
+        .await
+        .expect("result");
+    }
+
+    let ask = |claims: Vec<Uuid>, dry_run: bool| {
+        let (pool, s) = (&pool, &s);
+        async move {
+            let v = viewer(pool, eve).await;
+            let params = PublicizeClaimsParams {
+                claim_ids: claims.iter().map(ToString::to_string).collect(),
+                dry_run: Some(dry_run),
+                reason: "a test".to_string(),
+                ..PublicizeClaimsParams::default()
+            };
+            let out = publicize_claims(&s.server, &v, params, Some(&token(eve)))
+                .await
+                .expect("publicize");
+            first_text(&out)
+        }
+    };
+    // `(experiment, hypothesis, has a protocol, results)`.
+    type Named = BTreeSet<(String, String, bool, i64)>;
+    let named = |body: &serde_json::Value| -> Named {
+        body["plan"]["effects"]["experiments_published"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .map(|p| {
+                (
+                    p["experiment_id"].as_str().expect("id").to_string(),
+                    p["hypothesis_id"].as_str().expect("id").to_string(),
+                    p["has_protocol"].as_bool().expect("has_protocol"),
+                    p["results"].as_i64().expect("results"),
+                )
+            })
+            .collect()
+    };
+    let body = ask(vec![hypothesis, public], true).await;
+    let of = |experiment: Uuid, protocol: bool, results: i64| {
+        (
+            experiment.to_string(),
+            hypothesis.to_string(),
+            protocol,
+            results,
+        )
+    };
+    assert_eq!(
+        named(&body),
+        BTreeSet::from([
+            of(text, true, 1),
+            of(source, true, 0),
+            of(results_only, false, 2),
+            of(empty, false, 0),
+        ]),
+        "{body}"
+    );
+    assert!(
+        !body.to_string().contains("restates a private claim"),
+        "it names them and repeats no text: {body}"
+    );
+    let next = body["next_step"].as_str().expect("next step");
+    for part in [
+        "plan.effects.experiments_published",
+        "with their results",
+        "read each one first",
+    ] {
+        assert!(next.contains(part), "{part:?} is missing: {next}");
+    }
+    let visible = || async {
+        sqlx::query_as::<_, (String, String, bool, i64)>(
+            "SELECT x.id::text, x.hypothesis_id::text, \
+                    (COALESCE(x.protocol, '') <> '' OR x.protocol_source IS NOT NULL), \
+                    (SELECT count(*) FROM experiment_results r \
+                      WHERE r.experiment_id = x.id AND r.visibility = 'public') \
+               FROM experiments x WHERE x.visibility = 'public' AND x.hypothesis_id = $1",
+        )
+        .bind(hypothesis)
+        .fetch_all(&pool)
+        .await
+        .expect("experiments")
+        .into_iter()
+        .collect::<Named>()
+    };
+    assert!(visible().await.is_empty(), "a preview publishes nothing");
+
+    // Results without a protocol: named, and nothing to read first.
+    let measured = claim(&pool, eve, t, "group", "a measured hypothesis").await;
+    let run = experiment(measured, None, false).await;
+    let body_of_run = ask(vec![measured], true).await;
+    assert_eq!(
+        named(&body_of_run),
+        BTreeSet::from([(run.to_string(), measured.to_string(), false, 0)])
+    );
+    let next = body_of_run["next_step"].as_str().expect("next step");
+    assert!(next.contains("experiments_published"), "{next}");
+    assert!(!next.contains("protocol"), "{next}");
+
+    let bare = claim(&pool, eve, t, "group", "no experiment").await;
+    let without = ask(vec![bare], true).await;
+    assert!(named(&without).is_empty(), "{without}");
+    let next = without["next_step"].as_str().expect("next step");
+    assert!(!next.contains("experiment"), "{next}");
+    assert!(!next.contains("team"), "a publicize is no share: {next}");
+
+    let own = claim(&pool, eve, home, "group", "a private hypothesis").await;
+    experiment(own, Some("shared, not published"), false).await;
+    let shared = share(&pool, &s, eve, selection(own), t, true)
+        .await
+        .expect("a share's preview");
+    assert!(named(&shared).is_empty(), "{shared}");
+
+    ask(vec![hypothesis, public], false).await;
+    assert_eq!(visible().await, named(&body), "the act does what it said");
+}
+
+/// More experiments than a preview lists: it says the list was cut, and the
+/// one with a protocol is in it, whatever its id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cut_experiment_list_says_so_and_keeps_the_protocols(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, home) = fixture::seed_human_operator(&pool, "sel-many").await;
+    let hypothesis = claim(&pool, eve, home, "group", "a much tested hypothesis").await;
+    sqlx::query(
+        "INSERT INTO experiments (hypothesis_id, created_by) \
+         SELECT $1, $2 FROM generate_series(1, 5000)",
+    )
+    .bind(hypothesis)
+    .bind(eve)
+    .execute(&pool)
+    .await
+    .expect("experiments");
+    let last = Uuid::max();
+    sqlx::query(
+        "INSERT INTO experiments (id, hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, $3, 'read me')",
+    )
+    .bind(last)
+    .bind(hypothesis)
+    .bind(eve)
+    .execute(&pool)
+    .await
+    .expect("the one with a protocol");
+    let params = PublicizeClaimsParams {
+        claim_ids: vec![hypothesis.to_string()],
+        dry_run: Some(true),
+        reason: "a test".to_string(),
+        ..PublicizeClaimsParams::default()
+    };
+    let out = publicize_claims(
+        &s.server,
+        &viewer(&pool, eve).await,
+        params,
+        Some(&token(eve)),
+    )
+    .await
+    .expect("preview");
+    let body = first_text(&out);
+    let effects = &body["plan"]["effects"];
+    assert_eq!(effects["truncated"], true);
+    let listed = effects["experiments_published"].as_array().expect("list");
+    assert_eq!(listed.len(), 5000);
+    assert_eq!(listed[0]["experiment_id"], last.to_string());
+}
+
 /// A dry run names no group the caller is not in (review of 02d9e9a1).
 ///
 /// Carol administers team CT and owns two public claims, P and Q, with an
@@ -804,6 +1010,108 @@ async fn a_dry_run_names_no_group_the_caller_is_not_in(pool: PgPool) {
     let rows = audits(&pool, "claim.publicized").await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(audited_ids(&rows[0].1), set(&[m]), "{rows:?}");
+}
+
+/// Hide `claim` in `group` after its links were made: its links keep the
+/// tenancy they had, as they do until they are met again.
+async fn hide_behind_its_links(pool: &PgPool, claim: Uuid, group: Uuid) {
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("past the triggers");
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(&mut *tx)
+        .await
+        .expect("hide");
+    tx.commit().await.expect("commit");
+}
+
+/// A preview, of a publicize and of a share, lists a link only when the caller
+/// reads both of its ends: not a link TO a claim the caller cannot read, nor
+/// one FROM it, though the caller reads the link's own row. It says so
+/// whether or not there is such a link, so the sentence tells nobody that one
+/// is there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_preview_lists_a_link_only_when_both_its_ends_are_readable(pool: PgPool) {
+    const SAID: &str = "A link is listed only when you can read both of its ends. Links with an \
+                        end you cannot read are not listed, and the act may change them too.";
+    let s = app_role(&pool).await;
+    let theirs = team(&pool, "ends-theirs").await;
+    let hers = team(&pool, "ends-hers").await;
+    let (eve, home) = fixture::seed_human_operator(&pool, "ends-eve").await;
+    add_member(&pool, hers, eve, "admin").await;
+    let mine = claim(&pool, eve, home, "group", "eve's claim").await;
+    let plain = claim(&pool, eve, home, "group", "eve's claim without links").await;
+    let open = claim(&pool, eve, theirs, "public", "a public claim").await;
+    let hidden = claim(&pool, eve, theirs, "public", "a claim hidden later").await;
+    let shown = [
+        edge(&pool, mine, open, "supports").await,
+        edge(&pool, open, mine, "contradicts").await,
+    ];
+    let unlisted = [
+        edge(&pool, mine, hidden, "supports").await,
+        edge(&pool, hidden, mine, "contradicts").await,
+    ];
+    hide_behind_its_links(&pool, hidden, theirs).await;
+    assert!(!reads(&pool, &s, eve, hidden).await);
+    let rows_read: i64 = {
+        let v = viewer(&pool, eve).await;
+        let mut conn = s.scoped.acquire_as(&v).await.expect("stamped connection");
+        sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1)")
+            .bind(unlisted)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("link rows")
+    };
+    assert_eq!(rows_read, 2, "she reads the rows of the links themselves");
+
+    for of in [mine, plain] {
+        let published = publicize_claims(
+            &s.server,
+            &viewer(&pool, eve).await,
+            PublicizeClaimsParams {
+                claim_ids: vec![of.to_string()],
+                dry_run: Some(true),
+                reason: "probe".to_string(),
+                ..PublicizeClaimsParams::default()
+            },
+            Some(&token(eve)),
+        )
+        .await
+        .map(|r| first_text(&r))
+        .expect("publicize preview");
+        let shared = share_claims_with_team(
+            &s.server,
+            &viewer(&pool, eve).await,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![of.to_string()],
+                group_id: hers.to_string(),
+                dry_run: Some(true),
+                reason: "probe".to_string(),
+                ..ShareClaimsWithTeamParams::default()
+            },
+            Some(&token(eve)),
+        )
+        .await
+        .map(|r| first_text(&r))
+        .expect("share preview");
+        for body in [published, shared] {
+            let next = body["next_step"].as_str().expect("next step");
+            assert!(next.contains(SAID), "{next}");
+            assert!(next.contains("dry_run: false"), "{next}");
+            let effects = &body["plan"]["effects"];
+            let listed: BTreeSet<Uuid> = edge_ids(&effects["edges_widened"])
+                .union(&edge_ids(&effects["edges_kept"]))
+                .copied()
+                .collect();
+            let want = if of == mine { set(&shown) } else { set(&[]) };
+            assert_eq!(listed, want, "{body}");
+            assert!(!body.to_string().contains(&hidden.to_string()), "{body}");
+        }
+    }
 }
 
 /// A superseded root is a `not_current` boundary, as a superseded child is:

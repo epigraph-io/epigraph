@@ -28,9 +28,9 @@
 //! | `A2_unparseable_source_edge` | has a `source_edge_id` that is not a uuid |
 //! | `B_dangling_edge` | names an edge that does not exist |
 //! | `C1_pair_mismatch` | is not exactly its edge's sorted claim pair (or the edge is not claim-to-claim) |
-//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads, or would be `OK` but names a `refines` or `derived_from` edge (which mints none since migration 518); the last two only when not D2 |
+//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads, or would be `OK` but names a `refines` or `derived_from` edge (which mints none since migration 518) or a `derives_from` edge (none since 572); the last two only when not D2 |
 //! | `C3_potential_mismatch` | has a potential other than today's mapping (with the cross-source matcher's score override) |
-//! | `D2_edge_retracted_pair_live` | would be C3 or D, or C2 because its edge mints none (`decomposes_to`, `refines`, `derived_from`); names such an edge or one no longer in force; and another in-force edge that mints a factor maps to the same type on the same pair |
+//! | `D2_edge_retracted_pair_live` | would be C3 or D, or C2 because its edge mints none (`decomposes_to`, `refines`, `derived_from`, `derives_from`); names such an edge or one no longer in force; and another in-force edge that mints a factor maps to the same type on the same pair |
 //! | `D_edge_retracted` | names an edge that is no longer in force |
 //! | `OK` | matches its edge |
 //!
@@ -60,11 +60,11 @@
 //!   in-force edge's only coupling and deleting it would decouple that edge
 //!   (backlog fc6578c3). `--class D` therefore never selects it
 //!   (`MEASURED-AS D2_... D_edge_retracted <n>`).
-//! * A factor of a `refines` or `derived_from` edge was `OK` to the
-//!   measurement, which ran before migration 518. Here it is C2, or D2 when it
+//! * A factor of a `refines`, `derived_from` or `derives_from` edge was `OK` to
+//!   the measurement, which ran before migrations 518 and 572. Here it is C2, or D2 when it
 //!   holds the slot of an in-force edge that does mint, and `kit_class` says
-//!   C2 for both (as an E row does in `E-FROM`). Counts taken before 518 are
-//!   lower by these rows.
+//!   C2 for both (as an E row does in `E-FROM`). Counts taken before 518, or
+//!   before 572 for `derives_from`, are lower by these rows.
 //!
 //! The
 //! expected `(type, pair, potential)` is the edge INSERT trigger's mapping, as
@@ -434,9 +434,9 @@ pub struct Classified {
     /// arms, and no E. It differs from `class` for E rows, for a factor
     /// keyed to a `decomposes_to` edge whose own key names another
     /// relationship (measurement X, here C2 or D2), and for a legacy unkeyed
-    /// row on a decomposition pair (measurement A, here X). A factor of a `refines`
-    /// or `derived_from` edge is C2 here, though the measurement, older than
-    /// migration 518, counted it `OK`.
+    /// row on a decomposition pair (measurement A, here X). A factor of a `refines`,
+    /// `derived_from` or `derives_from` edge is C2 here, though the measurement,
+    /// older than migrations 518 and 572, counted it `OK`.
     pub kit_class: String,
     pub source_edge_id: Option<Uuid>,
     /// `trigger`, `migration_011`, `other` or `none` (from `description`).
