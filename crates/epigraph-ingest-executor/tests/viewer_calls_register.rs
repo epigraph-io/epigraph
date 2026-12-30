@@ -129,7 +129,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // * a link out of a reused claim (migration 482): authority
     //   `link_sources_not_written` (which of the plan's claims the stamp does
     //   not write for, ids only), and write `create_plan_claim_link_signed_conn`
-    //   (its definer re-checks the caller's authority).
+    //   (its definer re-checks the caller's authority);
+    // * a link that says what a reviewer rejected (reviewed 2026-12-30): write
+    //   `rejected_link_restated`, one INSERT into `security_events` attributed
+    //   to the session principal. It reads nothing; the links it records come
+    //   from `rejected_beside`, which is handed the caller's viewer.
     (
         "workflow.rs",
         "execute_plan",
@@ -151,6 +155,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "IngestAuthorRepository::lock_identities_conn",
             "IngestAuthorRepository::public_name_node_conn",
             "IngestAuthorRepository::public_name_node_conn",
+            "SecurityEventRepository::rejected_link_restated",
             "SystemAgentRepository::registered_agent_ids",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::find_root_by_canonical",
